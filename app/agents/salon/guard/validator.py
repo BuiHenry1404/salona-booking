@@ -20,14 +20,21 @@ from pydantic import BaseModel
 from app.agents.salon.guard.clocks import Reading, clocks_in_text, is_known
 from app.agents.salon.guard.planner import PlanAct, ReplyPlan
 from app.agents.salon.guard.results import TurnResults
-from app.agents.salon.shared.text_scan import digits_in, scan_money, split_sentences, words
+from app.agents.salon.shared.text_scan import (
+    digits_in,
+    is_money_unit,
+    is_range_word,
+    scan_money,
+    split_sentences,
+    words,
+)
 from app.agents.salon.shared.tool_names import CONTROL_TOOLS, SUBAGENT_TOOLS
 from app.core.text import normalize_for_match
 
 # Mọi mã vi phạm — thứ tự cố định dùng để sắp `Verdict.codes`.
 CODES = ("bad_tool_call", "pending_undecided", "plan_missing", "unknown_time", "unknown_price",
-         "wrong_service", "taken_mentioned", "machine_time", "missing_question", "missing_phone",
-         "phone_not_allowed", "empty", "foreign_script", "repeat")
+         "wrong_service", "taken_mentioned", "machine_time", "machine_price", "missing_question",
+         "missing_phone", "phone_not_allowed", "empty", "foreign_script", "repeat")
 
 REPEAT_RATIO = 0.85
 REPEAT_MIN_WORDS = 6
@@ -148,6 +155,119 @@ def _has_machine_time(text: str) -> bool:
     return False
 
 
+_RANGE_DASHES = "-–"
+
+
+def _skip_spaces(text: str, i: int) -> int:
+    n = len(text)
+    while i < n and text[i].isspace():
+        i += 1
+    return i
+
+
+def _alpha_run_at(text: str, i: int) -> str:
+    """Chữ cái liên tiếp bắt đầu ĐÚNG ở `i` (rỗng nếu `i` không phải chữ)."""
+    j = i
+    while j < len(text) and text[j].isalpha():
+        j += 1
+    return text[i:j]
+
+
+def _machine_number_at(text: str, start: int) -> Optional[int]:
+    """Vị trí kết thúc của một số kiểu máy bắt đầu ở `start` (`text[start]` là
+    chữ số, chữ trước `start` không phải chữ số): hoặc ≥ 5 chữ số liền, hoặc
+    một nhóm số rồi một hay nhiều nhóm `[.,]` + ĐÚNG 3 chữ số (kiểu dấu ngăn
+    hàng nghìn, như số điện thoại viết `0901.234.567`). `None` nếu không phải
+    kiểu nào trong hai dạng trên (một số thập phân như "1,5" hay một ngày
+    "15.11.2026" không khớp)."""
+    n = len(text)
+    end = start
+    while end < n and text[end].isdigit():
+        end += 1
+    first_len = end - start
+    chained = False
+    i = end
+    while i < n and text[i] in ".,":
+        group_start = i + 1
+        group_end = group_start
+        while group_end < n and text[group_end].isdigit():
+            group_end += 1
+        if group_end - group_start != 3:
+            break
+        chained = True
+        end = group_end
+        i = end
+    if chained or first_len >= 5:
+        return end
+    return None
+
+
+def _price_range_connector_end(text: str, end: int) -> Optional[int]:
+    """Vị trí ngay sau dấu nối khoảng (`-`, `–`, `đến`, `tới`) bắt đầu ở `end`
+    (sau khi bỏ khoảng trắng), hay `None` nếu không có."""
+    j = _skip_spaces(text, end)
+    if j < len(text) and text[j] in _RANGE_DASHES:
+        return j + 1
+    word = _alpha_run_at(text, j)
+    if is_range_word(word.lower()):
+        return j + len(word)
+    return None
+
+
+def _has_valid_unit_after(text: str, end: int) -> bool:
+    j = _skip_spaces(text, end)
+    return is_money_unit(_alpha_run_at(text, j).lower())
+
+
+def _excluded_as_phone(text: str, start: int, end: int, phone_digits: str) -> bool:
+    """Bỏ số nếu toàn bộ chữ số của nó là chuỗi con của SĐT tiệm, hoặc — khi
+    đứng ngay sau `+84` — chuỗi con của SĐT tiệm bỏ số `0` đầu (so phần sau mã
+    nước, vì chữ số của mã nước dính liền số sau khi không có khoảng trắng)."""
+    digits = "".join(ch for ch in text[start:end] if ch.isdigit())
+    if not digits:
+        return False
+    if phone_digits and digits in phone_digits:
+        return True
+    if start >= 1 and text[start - 1] == "+" and digits[:2] == "84":
+        no_zero = phone_digits[1:] if phone_digits.startswith("0") else phone_digits
+        if no_zero and digits[2:] in no_zero:
+            return True
+    return False
+
+
+def _has_machine_price(text: str, shop_phone_digits: str) -> bool:
+    """Giá viết kiểu chữ số máy: một số kiểu máy (`_machine_number_at`) mà sau
+    nó (bỏ khoảng trắng, hay sau vế phải của một khoảng nó mượn đơn vị) không
+    phải một đơn vị tiền (`_MONEY_UNITS`) — trừ khi toàn bộ chữ số của nó
+    thuộc SĐT tiệm (`_excluded_as_phone`)."""
+    n = len(text)
+    candidates: list[tuple[int, int]] = []
+    i = 0
+    while i < n:
+        if text[i].isdigit() and (i == 0 or not text[i - 1].isdigit()):
+            end = _machine_number_at(text, i)
+            if end is not None:
+                candidates.append((i, end))
+                i = end
+                continue
+        i += 1
+
+    own_ok = [_has_valid_unit_after(text, end) for _, end in candidates]
+    for idx, (start, end) in enumerate(candidates):
+        valid = own_ok[idx]
+        if not valid:
+            after = _price_range_connector_end(text, end)
+            if after is not None:
+                right_at = _skip_spaces(text, after)
+                for ridx, (rstart, _) in enumerate(candidates):
+                    if rstart == right_at:
+                        valid = own_ok[ridx]
+                        break
+        if not valid and not _excluded_as_phone(text, start, end, shop_phone_digits):
+            return True
+    return False
+
+
 def _phone_digits(phone: Optional[str]) -> str:
     return "".join(digits_in(phone or ""))
 
@@ -221,6 +341,8 @@ def validate(text: str, plan: ReplyPlan, results: TurnResults, *,
         found.add("taken_mentioned")
     if _has_machine_time(text):
         found.add("machine_time")
+    if _has_machine_price(text, _phone_digits(results.shop_phone)):
+        found.add("machine_price")
 
     asks = plan.ask is not None or any(act.act in ("proposal", "offer") for act in plan.acts)
     if asks and "?" not in text:

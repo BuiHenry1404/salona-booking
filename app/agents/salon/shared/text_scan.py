@@ -50,6 +50,16 @@ _MONEY_UNITS = {
     "tr": 1_000_000,
 }
 _RANGE_WORDS = frozenset({"tới", "đến"})
+
+
+def is_money_unit(word: str) -> bool:
+    """`word` (đã thường hoá) có phải một đơn vị tiền (`_MONEY_UNITS`)."""
+    return word in _MONEY_UNITS
+
+
+def is_range_word(word: str) -> bool:
+    """`word` (đã thường hoá) có phải từ nối khoảng (`"tới"` / `"đến"`)."""
+    return word in _RANGE_WORDS
 _MILLION = 1_000_000
 _THOUSAND = 1_000
 # Đơn vị giờ ("3 giờ", "3h", "3g") và "rưỡi" (nửa đơn vị: "3 giờ rưỡi", "1 triệu

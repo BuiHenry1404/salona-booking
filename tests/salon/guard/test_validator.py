@@ -4,6 +4,8 @@ character script, tool calls) — guard rebuild, Task 7. No grammar word lists.
 """
 from __future__ import annotations
 
+import pytest
+
 from app.agents.salon.guard import templates, validator
 from app.agents.salon.guard.planner import ReplyPlan, build_plan
 from app.agents.salon.guard.results import TurnResults
@@ -215,6 +217,39 @@ def test_machine_time():
     assert "machine_time" not in _codes("Dạ tỉ số 3:125 ạ.", greeting)
     assert "machine_time" not in _codes("Dạ mã 25:00 ạ.", greeting)
     assert "machine_time" not in _codes("Dạ mã 123:45 ạ.", greeting)
+
+
+_MACHINE_PRICE_SHOP_PHONE = "0901234567"
+
+
+@pytest.mark.parametrize("text", [
+    "Dạ giá 100000-150000 ạ",
+    "Dạ giá 100.000-150.000 ạ",
+    "Dạ 1.200.000 ạ",
+    "Dạ giá 100.000 VND ạ",  # "vnd" không phải đơn vị
+])
+def test_machine_price_cases_bad(text):
+    results = turn_results(shop_phone=_MACHINE_PRICE_SHOP_PHONE)
+    assert "machine_price" in _codes(text, results)
+
+
+@pytest.mark.parametrize("text", [
+    "Dạ 350.000 - 700.000đ ạ",
+    "Dạ 350.000 – 700.000đ ạ",  # gạch dài
+    "Dạ 100.000 đến 150.000 đồng ạ",
+    "Dạ 120 đến 150 nghìn ạ",
+    "Anh chị gọi 0901.234.567 ạ",
+    "Anh chị gọi 0901234567 ạ",
+    "Dạ không đặt được ạ, anh chị gọi 0901234567 ạ",  # có hành động `failed`
+    "Anh chị gọi +84901234567 ạ",
+    "Anh chị gọi +84 901 234 567 ạ",  # so phần sau mã nước với SĐT bỏ số 0 đầu
+    "Dạ ngày 15.11.2026 ạ",
+    "Dạ năm 2026 ạ",
+    "Dạ 14/11 ạ",
+])
+def test_machine_price_cases_ok(text):
+    results = turn_results(shop_phone=_MACHINE_PRICE_SHOP_PHONE)
+    assert "machine_price" not in _codes(text, results)
 
 
 def test_repeat():

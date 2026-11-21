@@ -66,8 +66,9 @@ Reply plan:
 - The `ask` block lists the fields the waiting agent still needs: ask the
   customer for all of them in one question, offering only the options given.
 - Prices are ranges. When a price is not covered by a `price` act in the
-  reply plan, say the range or one amount inside it; when it is covered by a
-  `price` act, say it exactly as that act writes it.
+  reply plan, say it exactly as the price string this turn's facts give it;
+  when it is covered by a `price` act, say it exactly as that act writes it.
+  Never write a price as raw digits.
 - Give the shop phone number only when a `failed` act reports it.
 
 Tools:

@@ -71,6 +71,8 @@ HINTS = {
                        "already told.",
     "machine_time": "Write times the way the reply plan writes them (the spoken hour with the "
                     "part of day), never as 15:00 or a date-time code.",
+    "machine_price": "Write prices exactly as the price strings in the facts or the reply plan "
+                     "say them; never as raw digits.",
     "missing_question": "End with the question of the Reply plan: whether they agree to the "
                         "proposal, which offered time they choose, or the ask fields.",
     # `{phone}`: số tiệm của hành động `failed` (`plan.phone`).
