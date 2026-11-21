@@ -210,6 +210,11 @@ code báo, xưng hô "cô/chú/bác", "hấp dầu" không bị hỏi lại, kh�
 1. **Subagents** (một agent chính điều phối, agent con là tool), không Handoffs (agent con sẽ tự nói
    với khách), không Router làm lõi (không trạng thái, docs không khuyên cho hội thoại nhiều lượt).
    Router bằng code chỉ ở cửa vào: nút bấm đi thẳng `apply_decision`.
+   **Ngoại lệ hẹp (21/11, Đợt 1 — spec `2026-11-21-booking-request-and-machine-price-design.md`
+   P10.7):** ở **lần viết lại** của guard, khi plan còn `booking_pending` (model đã tự đánh dấu khách
+   muốn đặt / đổi lịch qua `for_booking` / `new_request` mà lượt chưa có đề xuất), code ép
+   `tool_choice = appointment_task` **một lần mỗi lượt**. Code không đọc chữ khách để chọn agent, chỉ
+   bắt model làm nốt intent nó đã khai; mọi lần gọi model khác vẫn tự chọn tool.
 2. Bám sát docs LangChain; chỉ tự viết phần docs không lo.
 3. Thêm agent **Dịch vụ & giá**; Hồ sơ khách / Hỏi đáp chính sách / Chuyển cho chủ tiệm để sau, và
    nếu làm thì là tool của agent đã có, không phải agent mới.
