@@ -15,6 +15,7 @@ from app.agents.salon.shared.context import (
     UNTRUSTED_LABEL,
     CustomerView,
     SnapshotHolder,
+    _render_fact,
     address_phrase,
     load_snapshot,
     render_context,
@@ -439,6 +440,15 @@ async def test_facts_this_turn_and_known_services_render_for_orchestrator(test_d
     assert "approved" in text
     assert "Facts this turn:" in text
     assert moment.iso in text
+
+
+def test_render_fact_service_includes_spoken_price():
+    fact = ServiceFact(service_id="toc-nhuom", name="Nhuộm", price_min=100000, price_max=150000,
+                       duration_minutes=120, identified=True)
+
+    line = _render_fact(fact)
+
+    assert "price=100 đến 150 nghìn" in line
 
 
 async def test_holder_sees_a_session_opened_after_mark_stale(test_db):

@@ -13,8 +13,10 @@ from datetime import timedelta
 import structlog.testing
 from langchain_core.messages import ToolMessage
 
+from app.agents.salon.shared.schemas import Moment, ServiceFact, TimeFact
 from app.agents.salon.subagents.appointment.agent import APPOINTMENT
-from app.agents.salon.subagents.dispatch import run_subagent
+from app.agents.salon.subagents.dispatch import Extracted, SubagentSpec, run_subagent
+from app.agents.salon.subagents.dispatch import _summary as _build_summary
 from app.core.clock import now_utc
 from app.core.config import settings
 from app.models.waiting_session import SessionOption, SessionQuestion, WaitingSession
@@ -375,3 +377,21 @@ async def test_new_task_replaces_the_waiting_session(test_db, monkeypatch):
     assert session.memory.get("offered") == []
     assert session.memory.get("taken") == []
     assert session.opened_turn_id == TURN_ID
+
+
+def test_service_summary_shows_spoken_price_not_raw_numbers():
+    spec = SubagentSpec(name="service", prompt="", build_tools=lambda ctx: [],
+                        extract=lambda messages, ctx: None)
+    extracted = Extracted(facts=[
+        ServiceFact(service_id="toc-nhuom", name="Nhuộm", price_min=100000, price_max=150000,
+                   duration_minutes=120, identified=True),
+        TimeFact(role="asked", moment=Moment(iso="2026-11-10T15:00:00+07:00", spoken="3 giờ chiều mai")),
+    ])
+
+    summary = json.loads(_build_summary(spec, "ok", None, None, extracted))
+
+    [service_fact, time_fact] = summary["facts"]
+    assert service_fact["price"] == "100 đến 150 nghìn"
+    assert "price_min" not in service_fact
+    assert "price_max" not in service_fact
+    assert time_fact["kind"] == "time"

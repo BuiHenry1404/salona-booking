@@ -56,8 +56,10 @@ from app.agents.salon.shared.schemas import (
     AgentStatusFact,
     Moment,
     QuestionField,
+    ServiceFact,
     TurnFact,
 )
+from app.agents.salon.shared.text_scan import spoken_price
 from app.core.clock import now_utc
 from app.core.config import settings
 from app.core.logging import get_logger
@@ -342,6 +344,16 @@ def _service_identified(snapshot: TurnSnapshot, turn_facts: list[dict]) -> bool:
         fact.get("kind") == "service" and fact.get("identified") for fact in turn_facts)
 
 
+def _fact_summary(fact: TurnFact) -> dict[str, Any]:
+    """Dữ kiện cho JSON tóm tắt: `ServiceFact` đổi `price_min`/`price_max` ra
+    một khoá `price` chuỗi nói (`spoken_price`) — model không thấy số thô."""
+    if isinstance(fact, ServiceFact):
+        dumped = fact.model_dump(mode="json", exclude={"price_min", "price_max"})
+        dumped["price"] = spoken_price(fact.price_min, fact.price_max)
+        return dumped
+    return fact.model_dump(mode="json")
+
+
 def _summary(spec: SubagentSpec, status: str, result: Optional[SubagentResult],
              error: Optional[str], extracted: Extracted) -> str:
     """ToolMessage cho Orchestrator: JSON có cấu trúc, dữ kiện là của code."""
@@ -352,7 +364,7 @@ def _summary(spec: SubagentSpec, status: str, result: Optional[SubagentResult],
         "question_text": result.question_text if result else None,
         "error_code": error,
         "options": [option.spoken for option in extracted.options] if status == "need_info" else [],
-        "facts": [fact.model_dump(mode="json") for fact in extracted.facts],
+        "facts": [_fact_summary(fact) for fact in extracted.facts],
     }, ensure_ascii=False)
 
 
