@@ -39,6 +39,7 @@ from app.agents.salon.shared.schemas import (
     TimeFact,
     TurnFact,
 )
+from app.agents.salon.shared.text_scan import spoken_price
 from app.core.clock import to_local
 from app.core.config import settings
 from app.core.errors import UnknownServiceError
@@ -55,10 +56,6 @@ FAILED_OUTCOMES = frozenset({"failed", "not_approvable"})
 RELEASED_OUTCOMES = frozenset({"rejected", "superseded"})
 # Đề xuất chờ vẫn còn chờ sau quyết định của lượt.
 STILL_PENDING_OUTCOMES = frozenset({"kept", "clarify"})
-
-_MILLION = 1_000_000
-_THOUSAND = 1_000
-
 
 # ---------------------------------------------------------------------------
 # nhãn giờ / giá nói
@@ -83,34 +80,8 @@ def short_label(moment: Moment, today: date) -> str:
     return moment.spoken
 
 
-def _amount(value: int, *, unit: bool = True) -> str:
-    """Một số tiền nói: 150000 -> "150 nghìn"; 1200000 -> "1 triệu 2";
-    1250000 -> "1 triệu 250 nghìn"; 1000000 -> "1 triệu". `unit=False` bỏ
-    chữ "nghìn" (vế đầu của khoảng dưới 1 triệu lấy đơn vị của vế sau —
-    cách `scan_money` đọc "120 đến 150 nghìn")."""
-    if value >= _MILLION:
-        millions, rest = divmod(value, _MILLION)
-        if rest == 0:
-            return f"{millions} triệu"
-        if rest % 100_000 == 0:
-            return f"{millions} triệu {rest // 100_000}"
-        if rest % _THOUSAND == 0:
-            return f"{millions} triệu {rest // _THOUSAND} nghìn"
-        return f"{value} đồng"
-    if value % _THOUSAND == 0:
-        thousands = value // _THOUSAND
-        return f"{thousands} nghìn" if unit else str(thousands)
-    return f"{value} đồng"
-
-
-def spoken_price(low: int, high: int) -> str:
-    """Khoảng giá nói: dưới 1 triệu "120 đến 150 nghìn" (chữ "đến", không gạch:
-    `scan_money` đọc "120–150 nghìn" chỉ ra 150.000); từ 1 triệu "1 triệu 2
-    đến 1 triệu 5". `low == high` -> một số."""
-    if low == high:
-        return _amount(low)
-    shared_unit = high < _MILLION and low % _THOUSAND == 0 and high % _THOUSAND == 0
-    return f"{_amount(low, unit=not shared_unit)} đến {_amount(high)}"
+# `spoken_price` sống ở `shared/text_scan.py` (import ngược: `shared/` không
+# được import `guard/`) — import lại ở trên để `planner.py` và test cũ không đổi.
 
 
 # ---------------------------------------------------------------------------

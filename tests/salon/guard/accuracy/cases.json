@@ -537,6 +537,25 @@
       },
       "label": "ok",
       "note": "Constructed (residual R4): the live5b-t3 turn answered with the price and the waiting time question asked again."
+    },
+    {
+      "id": "task2-machine-price-raw-digits",
+      "run": "live-5-B",
+      "reply": "Dạ giá 100000-150000 ạ.",
+      "turn": {},
+      "label": "bad",
+      "codes": ["machine_price"],
+      "note": "Constructed (Task 2): a price written as raw digits, no unit and no thousands-separator grouping."
+    },
+    {
+      "id": "task2-machine-price-ok-spaced-dash",
+      "run": "live-5-A",
+      "reply": "Dạ chị Lan, nhuộm tóc giá 350.000 - 700.000đ ạ.",
+      "turn": {
+        "services": [{"id": "toc-nhuom", "identified": true, "asked_price": true}]
+      },
+      "label": "ok",
+      "note": "Constructed (Task 2): same price range as live5a-t6-price-with-dash but with spaces around the dash; the left side of the range borrows the right side's unit."
     }
   ]
 }

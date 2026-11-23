@@ -186,10 +186,9 @@ riêng); bộ sinh lệnh / model thứ hai phân loại ý định.
 1. **Subagents** (một agent chính điều phối, agent con là tool), không Handoffs (agent con sẽ tự nói
    với khách), không Router làm lõi (không trạng thái, docs không khuyên cho hội thoại nhiều lượt).
    Router bằng code chỉ ở cửa vào: nút bấm đi thẳng `apply_decision`.
-   **Ngoại lệ hẹp (chốt 23/11, chưa code — spec `2026-11-23-agent-loop-design.md` mục 6):** ở **lần viết lại**
-   của guard, khi còn agent có việc dở mà lượt chưa gọi lại, code chỉ đưa tool của các agent đó + `close_task`
-   và ép `tool_choice="required"`, **một lần mỗi lượt**. Code không đọc chữ khách để chọn agent. (Thay ngoại lệ
-   `booking_pending` của Đợt 1, đã bỏ.)
+   **Không ngoại lệ (vòng 3, 23/11 — spec `2026-11-23-agent-loop-design.md` quyết định 2):** các ngoại lệ ép
+   `tool_choice` từng đề ra (`booking_pending` của Đợt 1; ép gọi agent có việc dở của vòng 1–2) **đã bỏ**, chưa cái
+   nào được code. Việc dở chỉ được nhắc lại trong câu trả lời (tối đa 2 lần).
 2. Bám sát docs LangChain; chỉ tự viết phần docs không lo.
 3. Thêm agent **Dịch vụ & giá**; Hồ sơ khách / Hỏi đáp chính sách / Chuyển cho chủ tiệm để sau, và
    nếu làm thì là tool của agent đã có, không phải agent mới.

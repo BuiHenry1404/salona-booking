@@ -74,7 +74,9 @@ async def test_search_returns_service_facts_with_catalogue_prices(test_db, monke
     }]
     assert _status(command) == "ok"
     summary = json.loads(command.update["messages"][0].content)
-    assert summary["facts"][0]["price_min"] == 350000
+    assert summary["facts"][0]["price"] == "350 đến 700 nghìn"
+    assert "price_min" not in summary["facts"][0]
+    assert "price_max" not in summary["facts"][0]
     # `ok` không để phiên chờ nào.
     assert await WaitingSessionService(test_db).active(str(user.id), now=now_utc()) == {}
 

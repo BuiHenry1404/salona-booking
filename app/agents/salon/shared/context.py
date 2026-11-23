@@ -23,6 +23,7 @@ from motor.motor_asyncio import AsyncIOMotorDatabase
 from pydantic import BaseModel
 
 from app.agents.salon.shared.schemas import Moment, PendingView, ServiceFact, TurnFact, UnannouncedDecision
+from app.agents.salon.shared.text_scan import spoken_price
 from app.core.clock import now_utc, to_local
 from app.core.errors import UnknownServiceError
 from app.core.text import single_line
@@ -405,7 +406,8 @@ def _render_fact(fact: TurnFact) -> str:
         error = f" error={fact.error}" if fact.error else ""
         return f"decision {fact.outcome} {fact.proposal_kind} at {fact.at.spoken} ({fact.at.iso}){error}"
     if fact.kind == "service":
-        return f"service {fact.name} ({fact.service_id})"
+        price = spoken_price(fact.price_min, fact.price_max)
+        return f"service {fact.name} ({fact.service_id}) price={price}"
     return f"agent_status {fact.agent} {fact.status}"
 
 

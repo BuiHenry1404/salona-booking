@@ -50,6 +50,18 @@ _MONEY_UNITS = {
     "tr": 1_000_000,
 }
 _RANGE_WORDS = frozenset({"tới", "đến"})
+
+
+def is_money_unit(word: str) -> bool:
+    """`word` (đã thường hoá) có phải một đơn vị tiền (`_MONEY_UNITS`)."""
+    return word in _MONEY_UNITS
+
+
+def is_range_word(word: str) -> bool:
+    """`word` (đã thường hoá) có phải từ nối khoảng (`"tới"` / `"đến"`)."""
+    return word in _RANGE_WORDS
+_MILLION = 1_000_000
+_THOUSAND = 1_000
 # Đơn vị giờ ("3 giờ", "3h", "3g") và "rưỡi" (nửa đơn vị: "3 giờ rưỡi", "1 triệu
 # rưỡi") — cùng bộ từ con số mà các hàm đọc giờ dưới đây vẫn dùng.
 _CLOCK_UNITS = ("giờ", "gio", "h", "g")
@@ -449,3 +461,33 @@ def scan_money(text: str) -> List[int]:
 
         i += 1
     return out
+
+
+def _amount(value: int, *, unit: bool = True) -> str:
+    """Một số tiền nói: 150000 -> "150 nghìn"; 1200000 -> "1 triệu 2";
+    1250000 -> "1 triệu 250 nghìn"; 1000000 -> "1 triệu". `unit=False` bỏ
+    chữ "nghìn" (vế đầu của khoảng dưới 1 triệu lấy đơn vị của vế sau —
+    cách `scan_money` đọc "120 đến 150 nghìn")."""
+    if value >= _MILLION:
+        millions, rest = divmod(value, _MILLION)
+        if rest == 0:
+            return f"{millions} triệu"
+        if rest % 100_000 == 0:
+            return f"{millions} triệu {rest // 100_000}"
+        if rest % _THOUSAND == 0:
+            return f"{millions} triệu {rest // _THOUSAND} nghìn"
+        return f"{value} đồng"
+    if value % _THOUSAND == 0:
+        thousands = value // _THOUSAND
+        return f"{thousands} nghìn" if unit else str(thousands)
+    return f"{value} đồng"
+
+
+def spoken_price(low: int, high: int) -> str:
+    """Khoảng giá nói: dưới 1 triệu "120 đến 150 nghìn" (chữ "đến", không gạch:
+    `scan_money` đọc "120–150 nghìn" chỉ ra 150.000); từ 1 triệu "1 triệu 2
+    đến 1 triệu 5". `low == high` -> một số."""
+    if low == high:
+        return _amount(low)
+    shared_unit = high < _MILLION and low % _THOUSAND == 0 and high % _THOUSAND == 0
+    return f"{_amount(low, unit=not shared_unit)} đến {_amount(high)}"

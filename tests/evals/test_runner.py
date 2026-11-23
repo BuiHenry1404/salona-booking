@@ -1,0 +1,128 @@
+"""Runner với lượt chat GIẢ — không gọi model. Lượt giả ghi thẳng vào Mongo
+những gì `run_turn` thật sẽ để lại (đề xuất, lịch, ledger)."""
+from datetime import datetime, timedelta
+
+from bson import ObjectId
+
+from app.agents.salon.turn.events import AgentEvent
+from app.agents.salon.turn.ledger import LEDGER_COLLECTION
+from app.agents.salon.turn.run import ButtonReply
+from app.core.clock import TZ, now_utc, to_local
+from evals.runner import run_scenario
+from evals.scenarios import Scenario
+
+# Ngày THẬT: lịch chặn được tạo qua AppointmentService, giờ quá khứ bị từ chối.
+TODAY = to_local(now_utc()).date()
+TOMORROW_4PM = datetime.combine(TODAY + timedelta(days=1), datetime.min.time(), tzinfo=TZ).replace(hour=16)
+
+
+def _scenario(turns, blocked=None):
+    return Scenario.model_validate({
+        "id": "fake", "title": "t", "source": "s",
+        "customer": {"full_name": "Nguyễn Thị Lan"},
+        "blocked": blocked or [], "turns": turns})
+
+
+async def fake_turn(db, user, question):
+    user_id = str(user.id)
+    yield AgentEvent("turn_started")
+    if isinstance(question, ButtonReply):
+        proposal = await db["proposals"].find_one({"_id": ObjectId(question.proposal_id)})
+        if question.decision == "yes":
+            await db["appointments"].insert_one({
+                "user_id": user_id, "start_at": proposal["start_at"], "duration_minutes": 45,
+                "status": "booked", "slot_keys": [], "created_at": now_utc()})
+        answer, source = "Dạ em ghi nhận rồi ạ.", "code"
+    else:
+        yield AgentEvent("tool_started", {"name": "appointment_task"})
+        service = await db["services"].find_one({"name": "Sơn gel"})
+        await db["proposals"].insert_one({
+            "user_id": user_id, "kind": "book", "start_at": TOMORROW_4PM,
+            "service_ids": [service["id"]], "status": "pending",   # mã danh mục, như thật
+            "created_at": now_utc(), "expires_at": now_utc() + timedelta(minutes=10)})
+        answer, source = "Dạ em đề xuất sơn gel 4 giờ chiều mai, anh chị đồng ý không ạ?", "llm"
+    await db[LEDGER_COLLECTION].insert_one(
+        {"user_id": user_id, "asked_at": now_utc(), "answer_source": source})
+    yield AgentEvent("complete", {"answer": answer, "proposal": None})
+
+
+async def test_run_scenario_records_turns_and_passes(test_db):
+    scenario = _scenario(
+        turns=[
+            {"say": "đặt sơn gel 4 giờ chiều mai", "expect": {
+                "proposal": {"day": {"offset": 1}, "time": "16:00", "services": ["Sơn gel"]},
+                "asks": True}},
+            {"press": "yes", "expect": {"booked": {"day": {"offset": 1}, "time": "16:00"}}},
+        ],
+        blocked=[{"day": {"offset": 1}, "time": "10:00"}],
+    )
+    run = await run_scenario(test_db, scenario, turn_fn=fake_turn, today=TODAY)
+    failed = [(t.record.action, c) for t in run.turns for c in t.checks if not c.passed]
+    assert run.passed, failed
+    first, second = run.turns
+    assert first.record.tools == ["appointment_task"] and first.record.source == "llm"
+    assert second.record.action == "[nút yes]" and second.record.source == "code"
+    output = run.to_output()
+    assert output["passed"] and output["today"] == TODAY.isoformat()
+    # Lịch chặn thuộc khách khác: không lẫn vào lịch của khách kịch bản.
+    assert await test_db["appointments"].count_documents({}) == 2
+
+
+async def test_unmet_expectation_fails_and_db_is_reset_between_runs(test_db):
+    scenario = _scenario(turns=[{"say": "x", "expect": {"no_proposal": True}}])
+    first = await run_scenario(test_db, scenario, turn_fn=fake_turn, today=TODAY)
+    assert not first.passed
+    again = await run_scenario(test_db, scenario, turn_fn=fake_turn, today=TODAY)
+    assert await test_db["proposals"].count_documents({}) == 1   # DB dọn trước mỗi lần
+    assert len(again.turns[0].record.proposals_created) == 1
+
+
+async def test_button_without_pending_proposal_is_an_error_not_a_crash(test_db):
+    scenario = _scenario(turns=[{"press": "yes"}])
+    run = await run_scenario(test_db, scenario, turn_fn=fake_turn, today=TODAY)
+    assert not run.passed
+    assert "không có đề xuất chờ" in run.turns[0].record.error
+
+
+async def test_turn_exception_is_recorded(test_db):
+    async def broken(db, user, question):
+        raise RuntimeError("azure down")
+        yield  # pragma: no cover
+
+    run = await run_scenario(test_db, _scenario(turns=[{"say": "x"}]), turn_fn=broken, today=TODAY)
+    assert "azure down" in run.turns[0].record.error
+    assert not run.passed
+
+
+# Ngày nghỉ của test: không trùng ngày mai (lịch sẵn đặt ngày mai).
+CLOSED = (TODAY.weekday() + 3) % 7
+
+
+async def test_prepare_builds_own_appointments_closed_days_and_reads_state(test_db):
+    async def quiet(db, user, question):
+        yield AgentEvent("complete", {"answer": "Dạ chào anh chị ạ.", "proposal": None})
+
+    scenario = Scenario.model_validate({
+        "id": "own", "title": "t", "source": "s", "customer": {"full_name": "Trần Văn Hùng"},
+        "own": [{"day": {"offset": 1}, "time": "10:00", "service": "Cắt tóc nam"}],
+        "closed_weekdays": [CLOSED],
+        "turns": [{"say": "chào em", "expect": {
+            "booked": {"day": {"offset": 1}, "time": "10:00"}, "no_pending": True}}]})
+    run = await run_scenario(test_db, scenario, turn_fn=quiet, today=TODAY)
+    assert run.passed, [c for t in run.turns for c in t.checks if not c.passed]
+    hours = await test_db["shop_hours"].find_one({})
+    assert hours["closed_days"] == [(CLOSED + 1) % 7]       # tiệm: 0 = Chủ nhật
+    appt = await test_db["appointments"].find_one({})
+    service = await test_db["services"].find_one({"name": "Cắt tóc nam"})
+    assert appt["service_ids"] == [service["id"]]
+    assert run.turns[0].record.self_address is None
+
+
+async def test_unknown_own_service_is_a_scenario_error(test_db):
+    scenario = Scenario.model_validate({
+        "id": "bad", "title": "t", "source": "s", "customer": {"full_name": "A"},
+        "own": [{"day": {"offset": 1}, "time": "10:00", "service": "Không có"}],
+        "turns": [{"say": "x"}]})
+    import pytest
+    with pytest.raises(ValueError, match="không có trong danh mục"):
+        await run_scenario(test_db, scenario, turn_fn=fake_turn, today=TODAY)
