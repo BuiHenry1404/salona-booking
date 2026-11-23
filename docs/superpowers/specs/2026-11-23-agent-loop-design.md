@@ -142,8 +142,11 @@ chưa rõ loại). Code lưu vào memory phiên `appointment`. Code không đoá
 không nhắc dịch vụ nào" chỉ đến từ tham số này.
 
 **Dịch vụ sẵn sàng** (theo thứ tự ưu tiên):
-1. Orchestrator truyền `service_ids` vào `appointment_task` → dùng (lần truyền mới nhất thắng; `null` = giữ
-   nguyên id đã có, không xoá — test ca live run 4 của `_session_service_ids`, `subagents/dispatch.py:313-327`).
+1. Orchestrator truyền `service_ids` vào `appointment_task` → dùng, với luật (chủ dự án chốt 23/11, phương án
+   b): id truyền **khác** id đang lưu trong phiên chỉ thắng khi **chính lượt này** agent Dịch vụ vừa chốt đúng
+   id đó (`ServiceFact.identified`); không thì giữ id của phiên và ghi log cảnh báo. `null` = giữ nguyên. Lý do:
+   lỗi live run 4 (model truyền nhầm dịch vụ khách chỉ hỏi giá; `_session_service_ids`,
+   `subagents/dispatch.py:313-327`); khách đổi dịch vụ thật thì agent Dịch vụ sẽ chốt dịch vụ mới trong lượt.
 2. Phiên `service` mở **cho việc đặt này** (`memory.for_booking = true`, code đặt khi phiên `service` mở / được
    ghi trong lúc phiên `appointment` đang `waiting_service`) được **làm tiếp** và chốt ≥ 1 dịch vụ
    (`ServiceFact.identified` của chính lần gọi đó) → gắn **tất cả** dịch vụ được chốt ở lần đó. `identified` từ
