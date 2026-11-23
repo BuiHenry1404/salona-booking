@@ -81,7 +81,8 @@ một luật prompt hoặc một nhánh guard riêng (doc "Salona: Danh mục l�
 
 Thẻ đề xuất / xác nhận và nút chọn giờ; Redis gom tin + khoá; một chỗ cắt context, nén theo mục cố định,
 chuyển khối bối cảnh ra sau lịch sử (bẫy 9); mở rộng đặt nhiều lịch một tin (giữ `next_requests`); gộp hai
-lịch / dời lịch hỏi lại giờ (eval 21/11).
+lịch / dời lịch hỏi lại giờ (eval 21/11); câu chen **không có dữ liệu** (chỗ để xe, địa chỉ, thanh toán, mô tả dịch
+vụ, dịch vụ tiệm không làm) — đợt "ghi chú tiệm", CONTEXT mục Để sau.
 
 ## Anti-goals
 
@@ -396,7 +397,7 @@ ví dụ tiếng Việt; không bảo model "lặp lại câu hỏi" (bẫy 17) 
 | Lượt | Khách | Xảy ra | Việc dở sau lượt | Bot |
 |---|---|---|---|---|
 | 1 | "Mai chị muốn sơn gel" | Gọi song song: agent Dịch vụ (`for_booking="replace"`) `ok`, chốt Sơn gel → `BookingServiceFact`; agent Đặt lịch (`service_wanted=true`) `need_info` (giờ). Bộ ghép gắn Sơn gel vào bản nháp `appointment` | Đặt lịch: chờ giờ, `asks = 1` | "Dạ sơn gel khoảng 150 đến 200 nghìn ạ. Chị muốn làm lúc mấy giờ mai ạ?" |
-| 2 | "Tiệm có chỗ để xe không em?" | Orchestrator gọi Thông tin tiệm (context không có); **không** gọi Đặt lịch. Validator: còn việc dở → đòi câu hỏi | `asks = 2` | "Dạ có chỗ để xe trước tiệm ạ. Còn lịch sơn gel mai, chị muốn làm lúc mấy giờ ạ?" |
+| 2 | "Chủ nhật tiệm có nghỉ không em?" | Orchestrator trả lời từ context (ngày nghỉ có sẵn) hoặc gọi Thông tin tiệm; **không** gọi Đặt lịch. Validator: còn việc dở → đòi câu hỏi | `asks = 2` | "Dạ Chủ nhật tiệm vẫn mở ạ. Còn lịch sơn gel mai, chị muốn làm lúc mấy giờ ạ?" |
 | 3 | "Tiệm mở tới mấy giờ, 7h tối còn làm không em?" | Trả lời từ context, không gọi agent (khách hỏi, chưa chốt giờ); còn nhắc | `asks = 3` | "Dạ tiệm mở tới 8 giờ tối, 7 giờ tối vẫn kịp ạ. Chị muốn đặt 7 giờ tối mai hay giờ khác ạ?" |
 | 4 | "Làm sơn gel mất bao lâu em?" | Gọi Dịch vụ (`for_booking="none"`, chỉ hỏi thông tin → không gắn gì); `asks = 3` → không nhắc | Vẫn chờ giờ | "Dạ sơn gel dự kiến khoảng 1 tiếng ạ." |
 | 5 | "Vậy 7h tối mai nha em" (trong hạn) | Orchestrator gọi Đặt lịch làm tiếp → `hold_slot` 19:00 → bộ ghép: bản nháp đã có Sơn gel → đề xuất | Không (đề xuất chờ) | "Dạ em đề xuất sơn gel lúc 7 giờ tối thứ Ba 24/11, dự kiến khoảng 1 tiếng. Chị đồng ý không ạ?" |
@@ -459,7 +460,7 @@ việc dở giữ nguyên.
   hỏi → qua; thiếu câu hỏi → `missing_question`).
 - **Eval Langfuse** (hỏi chủ dự án — gọi Azure): mốc nền trên code hiện tại, mỗi kịch bản 4 lần (pass^1,
   pass^4, token / lượt, p95); thêm 9 kịch bản: hỏi xen giá khi đặt dở, hỏi chen chuyện tiệm khi đặt dở
-  (chỗ để xe), hỏi chen có giờ ("tiệm mở tới 8h tối không?") khi đang chờ giờ, hỏi chen 3 lần rồi trả lời giờ,
+  (ngày nghỉ: "Chủ nhật tiệm có nghỉ không?"), hỏi chen có giờ ("tiệm mở tới 8h tối không?") khi đang chờ giờ, hỏi chen 3 lần rồi trả lời giờ,
   trả lời sau 15 phút, chỉ hỏi giờ mở cửa, hỏi chỗ trống không đặt, "thôi khỏi em", đổi giờ khi model có thể gắn sai
   nhãn; đếm riêng số lượt khách trả lời mà Orchestrator không gọi agent (thước đo cho phương án B); `long-service-overlaps-taken` đổi kỳ vọng (có đề xuất 13:00).
 
