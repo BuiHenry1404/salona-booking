@@ -1,8 +1,10 @@
-# Vòng hỏi – gọi agent: Orchestrator chọn agent, việc dở luôn được làm tiếp, code ghép đề xuất
+# Vòng hỏi – gọi agent: Orchestrator chọn agent, việc dở không bị mất, code ghép đề xuất
 
 Ngày 23/11/2026. Chủ dự án chốt qua brainstorming 23/11 (mục Quyết định). Review Fable vòng 1
 (builder check, 7 điểm + 2 câu chủ dự án) và vòng 2 (6 điểm cao về bộ ghép, không còn câu cho chủ dự án) đã đưa
-vào. **Thay cho** bản nháp
+vào. **Sửa vòng 3 (brainstorming lại 23/11):** chủ dự án thấy luật "việc dở luôn bị gọi lại, guard ép" không ổn khi
+khách **hỏi chen chuyện khác** lúc agent đang hỏi dở → **bỏ ép gọi agent**; thay bằng **nhắc lại câu hỏi của việc
+dở, tối đa 2 lần**, guard kiểm (mục 6, quyết định 2, 8, 9). **Thay cho** bản nháp
 `2026-11-23-booking-state-design.md` và phần P10 / P11 của spec
 `2026-11-21-booking-request-and-machine-price-design.md` (Đợt 1 dừng sau Task 2, giữ giá dạng nói và
 `machine_price`).
@@ -16,19 +18,24 @@ một luật prompt hoặc một nhánh guard riêng (doc "Salona: Danh mục l�
 
 ## Cách hệ thống chạy (chủ dự án mô tả, 23/11)
 
-1. Mỗi tin khách: Orchestrator đọc tin, context, suy nghĩ, **tự chọn agent cần gọi**.
-2. **Agent nào còn việc dở** thì lượt này **chắc chắn được gọi lại**. Đây là luật cứng duy nhất, do guard
-   ép.
+1. Mỗi tin khách: Orchestrator đọc tin, context, suy nghĩ. **Context đã có câu trả lời thì tự trả lời; không có
+   thì gọi agent phù hợp.** Tin khách trả lời câu hỏi của một việc dở → gọi agent đó làm tiếp.
+2. **Việc dở không bị mất** khi khách hỏi chen: nó nằm yên (phiên chờ) tới khi xong, khách thôi, hoặc hết hạn
+   30 phút **tính từ tin cuối của khách**. Không ai ép gọi lại agent.
 3. Mỗi agent trả `ok`, `need_info`, `not_applicable` hoặc `failed`. Orchestrator **gom mọi thông tin còn
    thiếu thành một câu hỏi**.
-4. Khách trả lời → quay lại bước 1. Đủ thông tin thì **code ghép thành đề xuất** để khách xác nhận.
+4. Khách hỏi chen → bot trả lời câu chen **rồi nhắc lại câu hỏi của việc dở** trong cùng tin, **tối đa 2 lần**
+   cho mỗi việc dở; sau đó thôi nhắc nhưng **vẫn giữ việc dở**. Guard kiểm có nhắc (luật cứng duy nhất về việc
+   dở).
+5. Khách trả lời → quay lại bước 1. Đủ thông tin thì **code ghép thành đề xuất** để khách xác nhận.
 
 ## Quyết định chủ dự án 23/11
 
 1. Giữ 1 Orchestrator + 3 agent (Dịch vụ, Thông tin tiệm, Đặt lịch); Orchestrator chọn agent.
-2. Agent còn việc dở luôn được gọi lại; **guard chặn câu trả lời rồi ép ở lần viết lại** (không phải code
-   tự gọi agent).
-3. Trạng thái `not_applicable`; agent đang có việc dở **không** được trả `not_applicable`.
+2. ~~Agent còn việc dở luôn được gọi lại; guard ép ở lần viết lại~~ — **bỏ (vòng 3)**. Orchestrator chọn agent
+   theo context, kể cả agent có việc dở; **không ép tool**, quyết định 1 của CONTEXT giữ nguyên không ngoại lệ.
+3. Trạng thái `not_applicable`; agent có việc dở **được** trả `not_applicable` khi tin không trả lời việc của nó
+   (vòng 3) → việc dở và câu hỏi giữ nguyên.
 4. **Thời lượng dịch vụ chỉ là ước lượng:** mọi lịch chiếm một khung cố định `settings.booking_slot_minutes`
    (hiện 60). Lịch 12:00 chiếm 12:00–13:00; khách sau đặt 13:00 được dù dịch vụ dài hơn. **Sửa quyết định
    12.**
@@ -36,19 +43,27 @@ một luật prompt hoặc một nhánh guard riêng (doc "Salona: Danh mục l�
    đã có giờ giữ và dịch vụ đã rõ (hoặc khách không nhắc dịch vụ nào). Giữ quyết định 14 (dịch vụ khách
    nhắc mà chưa rõ thì chưa đề xuất).
 6. Hạn **phiên chờ** và hạn **đề xuất** cùng là **30 phút** (đề xuất từ 10 → 30). Quá hạn thì việc đó hết;
-   bot không tự nhắc lại.
+   bot không tự nhắc lại. **Vòng 3:** hạn phiên chờ tính **từ tin cuối của khách** (khách còn nói chuyện thì việc
+   dở còn); hạn đề xuất giữ 30 phút từ lúc tạo.
 7. Màn "Lịch của tôi" của khách và tin Telegram cho chủ tiệm hiện **"dự kiến khoảng X"** theo ước lượng
    dịch vụ; khung 60 phút chỉ dùng để chặn lịch. Dịch vụ dài vẫn đặt được vào giờ cuối ngày (chỉ kiểm khung
    60 phút với giờ đóng cửa).
+8. **Nhắc lại (vòng 3):** khách hỏi chen khi có việc dở → bot trả lời rồi hỏi lại **đúng câu đang dở**, ghép
+   cuối tin (không hỏi "có muốn tiếp tục không", vì tốn thêm một lượt). Tối đa **2 lần nhắc** mỗi việc dở.
+9. **Hết lượt nhắc (vòng 3):** thôi nhắc nhưng **không đóng** việc dở; nó còn tới hết hạn (30 phút từ tin cuối của khách), khách quay
+   lại trả lời thì đặt tiếp. (Thay luật "hỏi 2 lần khách lờ → đóng".)
 
 ## Mục tiêu
 
 1. Việc dở của mỗi agent là **dữ kiện code giữ** (phiên chờ trong Mongo); Orchestrator thấy, guard kiểm.
-2. Không lượt nào kết thúc mà bỏ qua việc dở (trừ khi khách thôi).
+2. Khách hỏi chen không làm mất việc dở; câu trả lời nhắc lại câu hỏi của việc dở (tối đa 2 lần); không agent
+   nào bị ép đọc câu chen như câu trả lời.
 3. Mọi thông tin còn thiếu được hỏi **gộp trong một câu**.
 4. **Đề xuất chỉ được tạo ở một chỗ, bằng code**, khi đủ giờ và dịch vụ.
 5. Eval: `p10-service-then-booking`, `missing-time-asks`, `change-time-while-pending` đạt **cả 4 lần**;
-   không kịch bản đang đạt nào bị trượt; các kịch bản mới (mục Kiểm chứng) đạt.
+   không kịch bản đang đạt nào bị trượt; các kịch bản mới (mục Kiểm chứng) đạt. **Chấm chặt** (chủ dự án, vòng
+   3): khách trả lời mà Orchestrator không gọi agent ngay lượt đó (bot nhắc lại, khách phải nói lại) là **trượt**,
+   dù cuối cùng vẫn đặt được. Trượt → làm phương án B (Approaches), không hạ chuẩn.
 
 ## Không làm (spec sau)
 
@@ -59,8 +74,11 @@ lịch / dời lịch hỏi lại giờ (eval 21/11).
 ## Anti-goals
 
 - Code đọc chữ khách để đoán ý (bẫy 21).
-- Hỏi chuyện đặt lịch khi khách chỉ hỏi thông tin; hỏi một thông tin quá 2 lần khi khách lờ; hỏi tiếp khi
+- Hỏi chuyện đặt lịch khi khách chỉ hỏi thông tin (không có việc dở); nhắc một việc dở quá 2 lần; hỏi tiếp khi
   khách đã nói thôi.
+- Ép gọi agent có việc dở khi khách hỏi chuyện khác; agent lấy câu chen làm câu trả lời ("tiệm mở tới 8h tối
+  không?" thành giữ 20:00).
+- Đóng việc dở chỉ vì khách hỏi chen.
 - Hai câu hỏi rời trong một tin.
 - Đề xuất không có dịch vụ khi khách đã nhắc dịch vụ; biến đặt mới thành dời lịch cũ; đề xuất dời không nêu
   lịch cũ.
@@ -71,8 +89,8 @@ lịch / dời lịch hỏi lại giờ (eval 21/11).
 
 0 regex trong `app/agents/salon`; không từ điển ý định; guard bằng code; prompt tiếng Anh không câu mẫu
 tiếng Việt; cổng ghi duy nhất `apply_decision`; không `interrupt()`; checkpoint không phải nguồn sự thật;
-không chạy Azure khi chưa hỏi; `veto` chỉ hạ nhãn (quyết định 17). **Đổi:** quyết định 1 (ngoại lệ ép tool,
-mục 6), 12 (khung cố định), 14 (luật code), 19 / bảng Chốt cứng "Phiên chờ" (30 phút), "Ghi lịch" (đề xuất
+không chạy Azure khi chưa hỏi; `veto` chỉ hạ nhãn (quyết định 17). Quyết định 1 **giữ nguyên** (vòng 3 bỏ ngoại
+lệ ép tool). **Đổi:** 12 (khung cố định), 14 (luật code), 19 / bảng Chốt cứng "Phiên chờ" (30 phút), "Ghi lịch" (đề xuất
 do code tạo, mục 4).
 
 ## Approaches đã xét
@@ -82,7 +100,9 @@ do code tạo, mục 4).
 | Orchestrator tự chọn agent, vá từng lỗi (hiện nay + Đợt 1) | Rút: mỗi lỗi một bản vá, vẫn quên |
 | Gọi cả ba agent mọi lượt | Rút: tốn; chủ dự án muốn Orchestrator chọn |
 | Trạng thái `booking` tính lại từ sổ lượt (bản nháp G) | Rút: thêm một khái niệm khó hiểu; việc dở đã có chỗ ở phiên chờ |
-| **Orchestrator chọn + việc dở luôn được làm tiếp (guard ép) + code ghép đề xuất** | **Chọn** |
+| Orchestrator chọn + việc dở luôn được làm tiếp (guard ép) + code ghép đề xuất (bản vòng 1–2) | Rút (vòng 3): khách hỏi chen thì bị hỏi dồn mỗi lượt, agent bị ép đọc câu chen như câu trả lời, hỏi chen 2 lần là mất việc dở |
+| B: như A, cộng ép gọi Đặt lịch khi tin khách có giờ / ngày / thứ (code quét dữ kiện) mà lượt không gọi | Để sau: chỉ thêm khi eval cho thấy Orchestrator hay quên gọi agent lúc khách trả lời giờ. Không phủ được dịch vụ |
+| **A: Orchestrator chọn theo context, việc dở nằm yên, guard đòi nhắc lại (tối đa 2 lần), code ghép đề xuất** | **Chọn (vòng 3)**. Rasa CALM (chồng việc, LLM phân biệt trả lời / hỏi chen), tutorial LangGraph (`CompleteOrEscalate`) đều để LLM phân biệt, code chỉ giữ việc dở; nghiên cứu "How Strongly Should Task State Influence an LLM Agent?" (arXiv 2609.25686): ép bằng code có lợi khi sai phạm nhìn trạng thái là biết, có hại khi phải phán đoán câu chữ tự do. Quên gọi agent chỉ tốn một câu nhắc, không ghi sai lịch |
 | Agent Đặt lịch tự tạo đề xuất, chạy sau agent Dịch vụ | Rút: hai agent cùng vòng không thấy kết quả của nhau (bẫy 12) → đề xuất thiếu dịch vụ hoặc hỏi lại dịch vụ vừa trả lời |
 | Đề xuất ra ngay, gắn dịch vụ sau | Rút: phải sửa đề xuất / lịch sau khi tạo, bỏ quyết định 14 |
 
@@ -96,8 +116,11 @@ do code tạo, mục 4).
   thuộc hai ca loại trừ: phiên chỉ chờ `confirm` (yêu cầu kế của "hai lịch một tin",
   `subagents/dispatch.py:302-306`); phiên `appointment` khi còn đề xuất chờ khách quyết (`snapshot.pending`
   sau quyết định của lượt — `kept` / `clarify`).
-- Hạn phiên **30 phút** (`salon_session_ttl_minutes`, `app/core/config.py:82`), tính lại mỗi lần hỏi câu
-  mới; hạn đề xuất **30 phút** (`app/services/proposal.py:42`).
+- Hạn phiên **30 phút** (`salon_session_ttl_minutes`, `app/core/config.py:82`), **tính từ tin cuối của khách**
+  (vòng 3, chủ dự án): đầu mỗi lượt chữ của khách (`TurnStart`, trước khi đọc snapshot), code gia hạn mọi phiên
+  `waiting` **còn hạn** của khách đó tới `now + 30 phút` (phiên đã quá hạn thì không hồi sinh — kiểm lúc đọc, bẫy
+  4). Vẫn tính lại khi agent hỏi câu mới như hiện nay. Lượt bấm nút cũng là tin của khách. Hạn đề xuất **30 phút**
+  từ lúc tạo (`app/services/proposal.py:42`), không gia hạn.
 - Phiên thêm trường: `opened_by: Literal["agent", "code"]`, `created_turn_id` (lượt tạo, không đổi khi cập
   nhật), `asks: int`, và các khoá code giữ trong `memory` (mục 2–4). **Ghi lại phiên không được làm mất
   chúng:** `_session()` (`subagents/dispatch.py:274-290`) chép `asks` và mọi khoá code giữ từ phiên cũ;
@@ -108,9 +131,21 @@ do code tạo, mục 4).
   `opened_by == "agent"`, **và** bỏ qua phiên có `memory.held` (phiên đang giữ giờ / chờ dịch vụ; nếu không, P10 quay
   lại khi lượt 1 rơi câu mẫu). Phiên do code mở và phiên cũ vừa được làm tiếp không bị đóng. `keep` thành danh
   sách (`$nin`), vì câu hỏi gộp giữ nhiều phiên.
-- **Gọi agent có việc dở với `continue_session=false` bị từ chối** (luật `ToolRulesMiddleware` mới
-  `session_open`): chỉ được làm tiếp hoặc `close_task`. Sửa dòng prompt tương ứng
-  (`orchestrator/prompt.py:123-127`).
+- **Gọi agent có việc dở với `continue_session=false` = gọi rời** (vòng 3, thay luật `session_open` của vòng 1–2):
+  agent không đọc phiên, kết quả **không** ghi phiên (không mở / đóng / đổi phiên đang dở), `ServiceFact.identified`
+  của lần gọi rời không gắn vào việc đặt (mục 3 luật 2). Dùng cho câu chen hỏi cùng agent ("gội đầu bao nhiêu?"
+  khi đang chờ "nữ hay nam"). Làm tiếp việc dở = `continue_session=true`; bỏ = `close_task`. Sửa dòng prompt
+  tương ứng (`orchestrator/prompt.py:123-127`).
+- **`asks`** = số lần câu hỏi của việc dở đã tới khách (câu hỏi đầu tính 1, mỗi lần nhắc +1). Còn nhắc khi
+  `asks < 3` (hỏi đầu + 2 lần nhắc); `asks >= 3` → **thôi nhắc**, phiên vẫn `waiting` tới hết hạn. **Về 0** (rồi
+  +1 khi câu được gửi) chỉ khi agent làm tiếp phiên và **câu hỏi đổi**: `question.fields` / `question.options` /
+  giá trị agent trích (giờ khách xin, `held`) khác trước. So sánh cả memory thì sai, vì `_session()`
+  (`subagents/dispatch.py:274-290`) ghi lại memory mỗi lần ghi.
+- **Tên trạng thái:** status phiên chỉ có `waiting` (cộng các status đóng hiện có). "Chờ ghép" (mục 2,
+  `waiting_assembly`) và "chờ dịch vụ" (mục 3, `waiting_service`) là **cùng một tình trạng** của phiên
+  `appointment`: status `waiting`, `memory.held` có, dịch vụ chưa sẵn sàng; spec gọi chung là `waiting_service`.
+- **Đóng dây chuyền hai chiều:** đóng phiên `service` → đóng phiên `appointment` đang `waiting_service` (mục 3);
+  đóng phiên `appointment` (`close_task`, hết hạn, bộ ghép xong) → đóng phiên `service` có `for_booking`.
 
 ### 2. Agent Đặt lịch chỉ giữ giờ
 
@@ -122,7 +157,7 @@ do code tạo, mục 4).
   `pending_proposal` (model phải `decide_pending` trước; không để đề xuất cũ và giờ giữ mới cùng sống).
 - `held` vào phiên theo đúng mẫu hiện có: `extract_appointment` trích `held` / `kind` / `target` từ
   ToolMessage `hold_slot`; `_write_session` (`subagents/dispatch.py:291-310`): `ok` + có `held` → **mở phiên**
-  ở trạng thái `waiting_assembly` (không đóng như `ok` thường), memory có `held`, `held_turn_id`, `kind`,
+  ở tình trạng `waiting_service` (mục 1 "Tên trạng thái"; không đóng như `ok` thường), memory có `held`, `held_turn_id`, `kind`,
   `target_appointment_id`; `reconcile_appointment` (`subagents/appointment/agent.py:227-242`) coi "có `held`"
   như "có đề xuất" hiện nay. Chỉ bộ ghép đóng phiên này.
 - `propose_cancel` giữ nguyên trong agent (huỷ không cần dịch vụ).
@@ -147,6 +182,11 @@ không nhắc dịch vụ nào" chỉ đến từ tham số này.
    id đó (`ServiceFact.identified`); không thì giữ id của phiên và ghi log cảnh báo. `null` = giữ nguyên. Lý do:
    lỗi live run 4 (model truyền nhầm dịch vụ khách chỉ hỏi giá; `_session_service_ids`,
    `subagents/dispatch.py:313-327`); khách đổi dịch vụ thật thì agent Dịch vụ sẽ chốt dịch vụ mới trong lượt.
+   **Phiên chưa lưu dịch vụ nào** (vòng 3, *quyết định của tác giả*): luật "khác id đang lưu" không áp; id truyền
+   được nhận nếu nằm trong `known_services` (dịch vụ agent Dịch vụ đã chốt trong cuộc trò chuyện,
+   `shared/context.py:119`), id lạ thì bỏ + log. Ca: lượt 1 gọi song song hai agent nên phiên `appointment` chưa có
+   id; khách hỏi chen vài lượt rồi chốt giờ, Orchestrator truyền dịch vụ đã chốt ở lượt 1. Rủi ro còn lại: id
+   khách chỉ hỏi giá cũng nằm trong `known_services` (live run 4) — chấp nhận, đề xuất vẫn qua bước khách đồng ý.
 2. Phiên `service` mở **cho việc đặt này** (`memory.for_booking = true`, code đặt khi phiên `service` mở / được
    ghi trong lúc phiên `appointment` đang `waiting_service`) được **làm tiếp** và chốt ≥ 1 dịch vụ
    (`ServiceFact.identified` của chính lần gọi đó) → gắn **tất cả** dịch vụ được chốt ở lần đó. `identified` từ
@@ -179,7 +219,7 @@ sàng (mục trên). `held` cũ từ lượt trước **không** tự ghép đ�
 **Phiên `waiting_service` không bị bỏ rơi:**
 - Mỗi lần ghi phiên `service` có `for_booking` → gia hạn phiên `appointment` đang `waiting_service` (hai hạn đi
   cùng nhau).
-- Phiên `service` đóng vì `ignored` / `customer_declined` → đóng luôn phiên `appointment` `waiting_service`.
+- Phiên `service` đóng vì `close_task` (`customer_declined` / `customer_paused`) → đóng luôn phiên `appointment` `waiting_service`.
 - `waiting_service` mà không có phiên `service` đang chờ → planner tự hỏi trường `service` (không để trạng thái
   không ai hỏi).
 
@@ -194,7 +234,8 @@ sàng (mục trên). `held` cũ từ lượt trước **không** tự ghép đ�
   `change`) → code mở phiên `appointment` (`opened_by="code"`, `task` và `question.text` tiếng Anh cố định,
   `fields=["time"]`) với memory: `previous_at`, `service_ids` của đề xuất cũ, `kind` / `target_appointment_id`
   nếu là đề xuất dời (`PendingOutcome` thêm `target_appointment_id`, chép `pending.target_id`,
-  `orchestrator/decide.py:175-188`). Khách nói "3 giờ" → guard ép gọi agent → `hold_slot` → bộ ghép đề xuất.
+  `orchestrator/decide.py:175-188`). Khách nói "3 giờ" → Orchestrator thấy việc dở trong context, gọi agent →
+  `hold_slot` → bộ ghép đề xuất (quên gọi thì câu trả lời phải nhắc lại câu hỏi giờ, mục 6).
   Phiên này mở **trong cùng transaction** của `apply_decision` (`orchestrator/decide.py:265-289`), để lượt bị huỷ
   giữa chừng không làm mất việc dở.
 - **Ghi lịch thất bại** (`approve` → `failed` vì giờ vừa bị người khác lấy, `not_approvable`): mở phiên
@@ -208,8 +249,8 @@ sàng (mục trên). `held` cũ từ lượt trước **không** tự ghép đ�
 ### 5. Trạng thái và đối chiếu
 
 - `SubagentResult.status` (`subagents/dispatch.py:84`) và `AgentStatusFact.status` (`shared/schemas.py:76`)
-  thêm `"not_applicable"`: không mở / đóng phiên, không fact. Agent có việc dở trả `not_applicable` → code
-  giữ phiên, báo `need_info` với câu hỏi cũ, **không** ghi đè memory.
+  thêm `"not_applicable"`: không mở / đóng phiên, không fact. Agent có việc dở **được** trả `not_applicable`
+  (vòng 3) → code giữ phiên, báo `need_info` với câu hỏi cũ, **không** ghi đè memory, không đổi `asks`.
 - Đối chiếu thêm (hiện chỉ Đặt lịch có `reconcile`): agent Dịch vụ `ok` hạ thành `need_info(service)` khi
   không dịch vụ nào được chốt và không tool tra / liệt kê nào trả kết quả (`search_services` rỗng →
   `need_info`; bảng giá, nhiều dịch vụ → giữ `ok`); agent Thông tin tiệm `ok` hạ thành `failed` chỉ khi
@@ -217,34 +258,43 @@ sàng (mục trên). `held` cũ từ lượt trước **không** tự ghép đ�
 
 ### 6. Guard
 
-- **`agent_pending`** (validator, ngay sau `pending_undecided`): cuối lượt (snapshot hiện tại) còn agent có
-  việc dở (mục 1) mà **sau lần mở / cập nhật cuối** của phiên đó không có lần gọi agent với
-  `continue_session=true` (`AgentStatusFact` thêm cờ `continued`; thứ tự trong `turn_facts` so với fact mở
-  phiên / `DecisionFact`), không `close_task` cho nó, và phiên không ở `waiting_service`. Phiên có `held` từ
-  lượt trước (chưa ghép) cũng là việc dở. Planner thêm act `agent_pending`. Không dựng khi `pending_undecided`;
-  không dựng cho phiên có `asks >= 2`, cho agent đã `failed` 2 lần trong lượt, hay cho agent Đặt lịch khi lượt đã
-  có đề xuất (khi đó lần ép không có tool nào chạy được). **Xoá**
-  `_earlier_session` (`guard/planner.py:194-213, 358-375`), vai của nó do `agent_pending` làm.
-- **Hỏi gộp:** planner dựng **một** `PlanAsk` từ câu hỏi của **mọi** phiên mở / cập nhật trong lượt (hiện chỉ
-  một phiên, `guard/planner.py:182-188`); `PlanAsk.agents: list[str]`; `asked_sessions` thành danh sách
-  (R12). Thứ tự trường: dịch vụ → ngày → giờ → lựa chọn khác. Phiên `appointment` ở `waiting_service` không
+- **Nhắc lại việc dở (vòng 3, thay `agent_pending` + ép tool của vòng 1–2):** cuối lượt (snapshot hiện tại),
+  mọi việc dở (mục 1) còn `asks < 3`, không bị `close_task` trong lượt, đều góp câu hỏi của nó vào `PlanAsk`
+  (dưới) — **dù agent của nó có chạy trong lượt hay không, dù agent khác có chạy hay không**. Không cần đọc chữ
+  khách: chỉ cần biết "còn việc dở". Phiên `appointment` ở `waiting_service` (có `held`, chưa ghép) là việc dở
+  nhưng **tự nó không góp câu hỏi**: câu hỏi dịch vụ đến từ phiên `service` `for_booking`, hoặc planner tự hỏi trường
+  `service` khi không còn phiên `service` (mục 3). Không góp khi có đề xuất chờ (luật `decide_pending` / `clarify`
+  quyết, như `_earlier_session` hiện nay). Giữ cổng hiện có `asks_already` (`guard/planner.py:361-364`): plan đã có
+  `offer` / `done` / `failed` mời giờ gần nhất thì không thêm câu nhắc (không hai câu hỏi một tin), và lượt đó
+  **không** tính vào `asks`. **Mở rộng** `_earlier_session` (`guard/planner.py:194-213, 358-375`) thành hàm này:
+  bỏ điều kiện "có agent khác đã chạy" và "agent của phiên không chạy", bỏ giới hạn `_REASK_AGENTS`, thêm điều
+  kiện `asks < 3`. **Không** ép tool, không `tool_choice`, không cờ `pending_retry_used`; lần viết lại giữ như
+  hiện nay (không tool).
+- **Chỉ ở plan lúc guard kiểm** (vòng 3, sửa theo review): `ContextMiddleware` dựng `ReplyPlan` cho **mọi** lần
+  gọi model (`orchestrator/middleware/context.py:142-149`). Nếu câu nhắc nằm trong plan ngay lần gọi đầu, model
+  thấy `ask: time` trước khi quyết gì và dễ hỏi lại thay vì gọi agent khi khách vừa trả lời "3h chiều nha" (đúng lỗi
+  P10). Vì vậy: plan đưa vào **context** cho model **không** có câu nhắc (giữ điều kiện "có agent đã chạy" như
+  `_earlier_session` hiện nay cho phần này); **validator** dùng plan có câu nhắc. Model biết việc dở và "còn nhắc"
+  qua dòng phiên chờ (mục 9), không qua `ask`.
+- **Hỏi gộp:** planner dựng **một** `PlanAsk` từ câu hỏi của **mọi** phiên mở / cập nhật trong lượt **và** mọi việc
+  dở còn nhắc (trên) (hiện chỉ một phiên, `guard/planner.py:182-188`); `PlanAsk.agents: list[str]`;
+  `asked_sessions` thành danh sách (R12). Thứ tự trường: dịch vụ → ngày → giờ → lựa chọn khác. Phiên `appointment` ở `waiting_service` không
   góp câu hỏi và **không dựng `offer`** (không mời giờ khi chỉ còn thiếu dịch vụ, `guard/planner.py:340-343`).
   `_ask_sentence` (`guard/templates.py:232-236`) ghép đủ các trường, không bỏ rơi `service`. Validator giữ
-  `missing_question` (dấu `?`); "hai câu hỏi rời" không kiểm được bằng code (Rủi ro).
-- **Lần viết lại (cách iii, sửa quyết định 1):** plan tính lại còn `agent_pending` → `offered_tools` đưa đúng
-  tool giao việc của các agent còn việc dở + `close_task`; `ContextMiddleware.awrap_model_call` đặt
-  `request.override(tool_choice="required")` (langchain 1.4.6). Model gọi được nhiều tool song song trong
-  lần đó. Một lần ép mỗi lượt (cờ `pending_retry_used`, đặt lại ở `TurnStart`). Sau tool: đặt
-  `guard_rewrites = 0` và **xoá lời nhắc guard cũ** (để `hint_codes` không còn mã cũ) — trả lại một lượt viết lại,
-  mọi tool trở lại như thường — nếu plan tính lại **hết**
-  `agent_pending`; còn → lần sai kế đi câu mẫu. `pending_undecided` cùng lúc → `decide_pending` trước như hiện
-  nay.
+  `missing_question` (dấu `?`, `guard/validator.py:347-349`); "hai câu hỏi rời" và "dấu hỏi có đúng là câu nhắc
+  không" không kiểm được bằng code (Rủi ro).
+- **Thiếu câu nhắc:** câu không có câu hỏi (validator `missing_question`, dấu `?`) → viết lại một lần như hiện
+  nay. Vẫn sai: nếu `plan.ask is not None` **và** `missing_question` là mã **duy nhất** (phần còn lại của câu đã
+  qua mọi luật) → code **nối câu hỏi mẫu** (`_ask_sentence`) vào sau câu model, để câu trả lời cho câu chen không
+  bị mất (*quyết định của tác giả*); khác đi (có mã khác, hoặc `missing_question` từ `proposal` / `offer` không có
+  `ask`) → câu mẫu cả câu như hiện nay. Nhánh nối được đối xử **như câu đã qua guard**: không đóng phiên mở trong
+  lượt (`reply_guard.py:165-167` chỉ chạy cho câu mẫu cả câu), đặt `announced_turn_ids` như thường, và các phiên
+  trong `ask` vào `asked_sessions` (tính `asks`).
 - **Câu mẫu** (sai lần hai, quá giờ, chạm trần — một hàm chung cho `reply_guard.py` và mọi `compose(plan)` ở
-  `turn/run.py`): `agent_pending` thành câu hỏi gộp của các phiên đó; không nói "đã đặt" / "đã đổi".
-- **Điểm dừng (`asks`):** guard ghi vào state danh sách phiên mà câu được gửi đã hỏi; sau `complete`, cạnh
-  `_mark_announced` (`turn/run.py:658`), code tăng `asks` của các phiên đó. Agent trả dữ kiện mới (status khác
-  `not_applicable` **và** `fields` / `options` / memory đổi) → `asks = 0`. `asks >= 2` → lượt kế không ép, không
-  đòi hỏi lại; lượt đó xong mà vẫn không có dữ kiện mới → đóng phiên (`reason="ignored"`).
+  `turn/run.py`): gồm câu hỏi gộp của mọi việc dở còn nhắc; không nói "đã đặt" / "đã đổi".
+- **Đếm `asks`:** guard ghi vào state danh sách phiên mà câu được gửi đã hỏi (`asked_sessions`); sau `complete`,
+  cạnh `_mark_announced` (`turn/run.py:658`), code tăng `asks` của các phiên đó. `asks >= 3` → không góp vào
+  `PlanAsk` nữa; phiên **không** bị đóng vì lờ (bỏ `reason="ignored"`), chỉ hết hạn / `close_task` / xong.
 - `_valid_clocks` / `_turn_service_ids` (`guard/results.py:152-174, 217-256`) thêm giờ và dịch vụ trong
   memory các phiên đang mở.
 - **Act `held`:** phiên `appointment` có `held` chờ dịch vụ → planner thêm act `held` (giờ đang giữ, "chờ dịch
@@ -272,7 +322,8 @@ tiếng Anh; luật `ToolRulesMiddleware`: `no_session` khi không agent nào tr
 ### 9. Context và lịch sử
 
 - Dòng phiên chờ trong context Orchestrator (`shared/context.py:374-384`) in từng việc dở: agent, đang chờ gì
-  (hoặc "chờ dịch vụ"), đã hỏi mấy lần, giữ những gì (giờ khách xin, giờ đang giữ, giờ đề xuất cũ).
+  (hoặc "chờ dịch vụ"), câu hỏi đang chờ, đã hỏi mấy lần và **còn nhắc hay đã thôi nhắc** (`asks >= 3`), giữ những
+  gì (giờ khách xin, giờ đang giữ, giờ đề xuất cũ).
 - **Giữ tool call và kết quả agent của các lượt trước** trong `history_for_model`
   (`orchestrator/middleware/context.py:70`) là **task cuối, sau cờ bật / tắt, đo riêng** (rủi ro: model nhắc giờ
   / giá cũ ngoài `valid_clocks`). Dữ kiện việc dở đã có trong dòng phiên chờ, nên phần còn lại không phụ thuộc
@@ -280,39 +331,58 @@ tiếng Anh; luật `ToolRulesMiddleware`: `no_session` khi không agent nào tr
 
 ### 10. Prompt (lớp phụ)
 
-Orchestrator: đọc các việc dở; **mỗi lượt gọi lại mọi agent có việc dở** (`continue_session=true`) cùng agent
-tin mới cần; khách nói giờ muốn đặt → gọi `appointment_task` kể cả khi dịch vụ chưa rõ, khai `service_wanted`;
+Orchestrator: đọc các việc dở; trả lời từ context khi đủ, không thì gọi agent tin mới cần; tin khách trả lời /
+đụng tới một việc dở → gọi lại agent đó (`continue_session=true`); khách hỏi chen → trả lời rồi hỏi lại câu của
+việc dở còn nhắc, trong cùng tin, không gọi agent của việc dở; khách nói giờ muốn đặt → gọi `appointment_task` kể cả khi dịch vụ chưa rõ, khai `service_wanted`;
 truyền vào `appointment_task` dịch vụ khách muốn **đặt** (không phải dịch vụ chỉ hỏi giá); còn đề xuất chờ mà
 khách đổi giờ → `decide_pending(change)` trước; gom mọi câu hỏi thành một câu;
 khách thôi → `close_task`; thời gian làm là ước lượng; không nói đã đổi / đã đặt khi chưa có đề xuất / lịch.
 Bỏ `orchestrator/prompt.py:105-106` ("do not ask for a booking until the service is clear") và luật P10 cũ
 (`:107-111`); sửa `:32` nếu task lịch sử bật. Agent Đặt lịch: `hold_slot` thay `propose_appointment`, không
-luật dịch vụ. Agent con: mô tả `not_applicable`. Không ví dụ tiếng Việt.
+luật dịch vụ. Agent con: mô tả `not_applicable` (kể cả khi đang có việc dở mà tin không trả lời việc đó). Không
+ví dụ tiếng Việt; không bảo model "lặp lại câu hỏi" (bẫy 17) — câu hỏi lấy từ dòng phiên chờ.
 
 ## Ví dụ (thứ Hai 23/11)
 
 | Lượt | Khách | Xảy ra | Việc dở sau lượt | Bot |
 |---|---|---|---|---|
 | 1 | "Cô muốn cắt tóc thứ 4 tuần sau lúc 2h chiều, giá bao nhiêu?" | Agent Dịch vụ: `need_info` (nữ / nam), phiên `for_booking`. Agent Đặt lịch (`service_wanted=true`): 14:00 thứ Tư trống → `hold_slot`. Bộ ghép: dịch vụ chưa sẵn sàng → chờ | Dịch vụ: chờ nữ / nam · Đặt lịch: giữ 14:00, chờ dịch vụ | Báo giá hai loại, "em giữ 2 giờ chiều thứ Tư", hỏi nữ hay nam (một câu, không mời giờ khác) |
-| 2 | "cắt tóc nữ" | Agent Dịch vụ (việc dở; quên thì guard ép): `identified`. Bộ ghép: giữ 14:00 + Cắt tóc nữ → **đề xuất** | Không (đề xuất chờ) | "Em đề xuất cắt tóc nữ 2 giờ chiều thứ Tư 2/12, dự kiến khoảng 45 phút; cô đồng ý không ạ?" |
-| 3 | "à đổi sang 3 giờ đi" | `decide_pending(change)` → code mở việc dở Đặt lịch (giờ cũ 14:00, Cắt tóc nữ) → agent Đặt lịch (quên thì guard ép): `hold_slot` 15:00 → bộ ghép: đề xuất | Không | Đề xuất 3 giờ chiều thứ Tư, cùng dịch vụ |
+| 2 | "cắt tóc nữ" | Orchestrator gọi agent Dịch vụ (việc dở; quên thì câu trả lời phải nhắc lại "nữ hay nam", khách nói lại): `identified`. Bộ ghép: giữ 14:00 + Cắt tóc nữ → **đề xuất** | Không (đề xuất chờ) | "Em đề xuất cắt tóc nữ 2 giờ chiều thứ Tư 2/12, dự kiến khoảng 45 phút; cô đồng ý không ạ?" |
+| 3 | "à đổi sang 3 giờ đi" | `decide_pending(change)` → code mở việc dở Đặt lịch (giờ cũ 14:00, Cắt tóc nữ) → Orchestrator gọi agent Đặt lịch: `hold_slot` 15:00 → bộ ghép: đề xuất | Không | Đề xuất 3 giờ chiều thứ Tư, cùng dịch vụ |
 | 4 | Bấm Đồng ý | `apply_decision` ghi lịch 15:00–16:00 | Không | Đã đặt |
+
+**Khách hỏi chen (vòng 3):**
+
+| Lượt | Khách | Xảy ra | Việc dở sau lượt | Bot |
+|---|---|---|---|---|
+| 1 | "Mai chị muốn sơn gel" | Gọi song song: agent Dịch vụ `ok`, chốt Sơn gel (vào `known_services`); agent Đặt lịch (`service_wanted=true`) `need_info` (giờ). Phiên `appointment` chưa có id dịch vụ | Đặt lịch: chờ giờ, `asks = 1` | "Dạ sơn gel khoảng 150 đến 200 nghìn ạ. Chị muốn làm lúc mấy giờ mai ạ?" |
+| 2 | "Tiệm có chỗ để xe không em?" | Orchestrator gọi Thông tin tiệm (context không có); **không** gọi Đặt lịch. Validator: còn việc dở → đòi câu hỏi | `asks = 2` | "Dạ có chỗ để xe trước tiệm ạ. Còn lịch sơn gel mai, chị muốn làm lúc mấy giờ ạ?" |
+| 3 | "Tiệm mở tới mấy giờ, 7h tối còn làm không em?" | Trả lời từ context, không gọi agent (khách hỏi, chưa chốt giờ); còn nhắc | `asks = 3` | "Dạ tiệm mở tới 8 giờ tối, 7 giờ tối vẫn kịp ạ. Chị muốn đặt 7 giờ tối mai hay giờ khác ạ?" |
+| 4 | "Làm sơn gel mất bao lâu em?" | Gọi Dịch vụ **rời** (`continue_session=false`); `asks = 3` → không nhắc | Vẫn chờ giờ | "Dạ sơn gel dự kiến khoảng 1 tiếng ạ." |
+| 5 | "Vậy 7h tối mai nha em" (trong hạn) | Orchestrator gọi Đặt lịch làm tiếp, truyền Sơn gel (phiên chưa có id, id nằm trong `known_services` → nhận, mục 3) → `hold_slot` 19:00 → bộ ghép | Không (đề xuất chờ) | "Dạ em đề xuất sơn gel lúc 7 giờ tối thứ Ba 24/11, dự kiến khoảng 1 tiếng. Chị đồng ý không ạ?" |
+
+Nếu ở lượt 2 khách hỏi "tiệm mở tới 8h tối không?" và Orchestrator lỡ gọi Đặt lịch → agent trả `not_applicable`,
+việc dở giữ nguyên.
 
 ## Rủi ro còn lại
 
-1. Lượt đầu Orchestrator không gọi agent Đặt lịch khi khách có xin giờ → chưa có việc dở để ép (prompt; đo
-   bằng eval).
+1. Lượt đầu Orchestrator không gọi agent Đặt lịch khi khách có xin giờ → chưa có việc dở (prompt; đo bằng eval).
 2. Có đề xuất chờ, khách đổi giờ, model gắn `none` / `reject` → "đã đổi" có thể lọt (đã chấp nhận).
-3. Lần ép, model chọn `close_task` dù khách không thôi → bỏ việc dở (kịch bản eval riêng).
+3. **Khách trả lời mà Orchestrator quên gọi agent** (P10 kiểu cũ) → không còn lưới ép; bot nhắc lại câu hỏi, khách
+   phải nói lại (tối đa 2 lần, rồi việc dở nằm yên). Đo bằng eval; nếu hay xảy ra → phương án B (Approaches).
+4. Model gọi `close_task` dù khách không thôi → bỏ việc dở (kịch bản eval riêng).
+5. Validator chỉ kiểm có dấu `?`: câu như "chị cần gì thêm không ạ?" qua mà không thật sự nhắc, vẫn tốn một lần nhắc
+   (đo bằng eval, đọc transcript).
 4. Validator không đọc nghĩa câu: câu "đã đặt" khi chưa có đề xuất, hay hai câu hỏi rời, vẫn có thể lọt
    (chỉ câu mẫu là chắc).
 5. Khung cố định: dịch vụ dài hơn khung có thể chồng khách sau (đã chấp nhận).
 
 ## Kiểm chứng
 
-- **Phiên:** loại trừ `confirm` và đề xuất chờ; 30 phút cho phiên và đề xuất; `opened_by` / `created_turn_id`;
+- **Phiên:** loại trừ `confirm` và đề xuất chờ; 30 phút cho phiên và đề xuất; phiên gia hạn mỗi tin khách (khách
+  hỏi chen 40 phút liền vẫn đặt tiếp được), phiên đã quá hạn không hồi sinh, đề xuất không gia hạn; `opened_by` / `created_turn_id`;
   ghi lại phiên giữ `asks` và khoá code; câu mẫu / lỗi / bị thay chỉ đóng phiên agent mới tạo; `continue=false`
-  khi có việc dở bị từ chối.
+  khi có việc dở là gọi rời (phiên không đổi).
 - **Giữ giờ & bộ ghép:** `hold_slot` không tạo đề xuất, từ chối khi còn đề xuất chờ; `held` vào phiên qua
   `extract`; bộ ghép chỉ chạy khi có `held` mới / sự kiện dịch vụ trong lượt, tạo đúng một lần, đặt mới / dời đúng
   loại, gắn dịch vụ và `note`, xoá `held`; bốn nhánh "sẵn sàng" theo thứ tự, hỏi xen giá **không** gắn dịch vụ,
@@ -322,28 +392,37 @@ luật dịch vụ. Agent con: mô tả `not_applicable`. Không ví dụ tiến
   `service`; write fence mới + test AST.
 - **Nguồn code mở:** `superseded` (kể cả `approve` bị hạ), dời giữ dời + nêu lịch cũ; thất bại mở một lần; hết
   hạn không mở.
-- **Status:** `not_applicable` khi có việc dở → giữ `need_info`, memory không đổi; đối chiếu Dịch vụ / Thông tin
-  tiệm theo mục 5.
-- **Guard:** `agent_pending` có / mất (kể cả agent bị gọi `continue=false` → từ chối); ép đúng một lần,
-  `tool_choice == "required"`, tools đúng (quan sát `bind_kwargs`, `tests/fakes.py:70-73`); hỏi gộp nhiều phiên
-  một `PlanAsk`, không `offer` khi chỉ chờ dịch vụ; điểm dừng; câu mẫu không có "đã đặt / đã đổi".
+- **Status:** `not_applicable` khi có việc dở → giữ `need_info`, memory và `asks` không đổi; đối chiếu Dịch vụ /
+  Thông tin tiệm theo mục 5.
+- **Guard:** việc dở góp câu hỏi vào `PlanAsk` khi agent của nó không chạy, khi không agent nào chạy, khi agent
+  khác chạy; không góp khi `asks >= 3`, khi có đề xuất chờ, khi vừa `close_task`; plan đưa vào context lần gọi đầu
+  **không** có câu nhắc, plan của validator có; plan có `offer` / `done` / `failed.nearest` → không nhắc, không
+  tính `asks`; `continue=false` với agent có việc dở = gọi rời, phiên không đổi, `identified` không gắn vào đặt;
+  `asks` không về 0 khi chỉ memory ghi lại mà câu hỏi không đổi; đóng `appointment` → đóng `service`
+  `for_booking`; phiên chưa có dịch vụ nhận id trong `known_services`, bỏ id lạ; **không** có `tool_choice` / ép tool nào (quan sát `bind_kwargs`, `tests/fakes.py:70-73`);
+  hỏi gộp nhiều phiên một `PlanAsk`, không `offer` khi chỉ chờ dịch vụ; `asks` tăng đúng theo câu đã gửi, về 1 khi
+  agent hỏi câu mới; phiên `asks >= 3` không bị đóng; thiếu câu nhắc lần hai chỉ với `missing_question` → nối câu
+  hỏi mẫu sau câu model; câu mẫu không có "đã đặt / đã đổi".
 - **Khung cố định & hiển thị:** lịch mới / dời dài `booking_slot_minutes`; kiểm giờ đóng cửa theo khung; thẻ lịch
   và Telegram hiện "dự kiến khoảng X".
-- **Nhiều lượt bằng model giả** (`tests/salon/turn/test_run.py`, ngày từ `now_utc()` thật): bảng Ví dụ; model
-  quên gọi agent Dịch vụ ở lượt 2 → guard ép → đề xuất; hỏi xen giá dịch vụ khác khi đang đặt dở → giá + lịch giữ
-  dịch vụ cũ; chỉ hỏi giờ mở cửa → không hỏi chuyện đặt; "thôi khỏi em" khi hai việc dở → `close_task` một lần;
-  lờ câu hỏi hai lần → thôi; khách nhắn hai tin liền khi đổi giờ → việc dở còn.
-- **Bộ đo câu** `cases.json`: 0/30 câu đúng bị chặn nhầm giữ nguyên; thêm ca `agent_pending`.
+- **Nhiều lượt bằng model giả** (`tests/salon/turn/test_run.py`, ngày từ `now_utc()` thật): hai bảng Ví dụ; model
+  quên gọi agent Dịch vụ ở lượt 2 → câu nhắc lại "nữ hay nam", lượt 3 gọi → đề xuất; hỏi xen giá dịch vụ khác khi
+  đang đặt dở → giá + nhắc giờ, lịch giữ dịch vụ cũ; chỉ hỏi giờ mở cửa (không việc dở) → không hỏi chuyện đặt;
+  hỏi chen 3 lần → nhắc 2 lần, lần 3 không nhắc, việc dở còn, khách trả lời giờ → đề xuất; "thôi khỏi em" khi hai
+  việc dở → `close_task` một lần; khách nhắn hai tin liền khi đổi giờ → việc dở còn.
+- **Bộ đo câu** `cases.json`: 0/30 câu đúng bị chặn nhầm giữ nguyên; thêm ca nhắc việc dở (trả lời câu chen + câu
+  hỏi → qua; thiếu câu hỏi → `missing_question`).
 - **Eval Langfuse** (hỏi chủ dự án — gọi Azure): mốc nền trên code hiện tại, mỗi kịch bản 4 lần (pass^1,
-  pass^4, token / lượt, p95); thêm 8 kịch bản: hỏi xen giá khi đặt dở, trả lời sau 15 phút, chỉ hỏi giờ mở
-  cửa, hỏi chỗ trống không đặt, "thôi khỏi em", lờ câu hỏi hai lần, đổi giờ khi model có thể gắn sai nhãn, lần
-  ép có thể chọn nhầm `close_task`; `long-service-overlaps-taken` đổi kỳ vọng (có đề xuất 13:00).
+  pass^4, token / lượt, p95); thêm 9 kịch bản: hỏi xen giá khi đặt dở, hỏi chen chuyện tiệm khi đặt dở
+  (chỗ để xe), hỏi chen có giờ ("tiệm mở tới 8h tối không?") khi đang chờ giờ, hỏi chen 3 lần rồi trả lời giờ,
+  trả lời sau 15 phút, chỉ hỏi giờ mở cửa, hỏi chỗ trống không đặt, "thôi khỏi em", đổi giờ khi model có thể gắn sai
+  nhãn; đếm riêng số lượt khách trả lời mà Orchestrator không gọi agent (thước đo cho phương án B); `long-service-overlaps-taken` đổi kỳ vọng (có đề xuất 13:00).
 
 ## Tài liệu cập nhật cùng đợt
 
-- `CONTEXT.md`: quyết định 1 (ngoại lệ ép: tool của agent còn việc dở + `close_task`, `tool_choice =
-  "required"`), 12, 14, 18, 19; bảng Chốt cứng hàng "Ghi lịch" (code tạo đề xuất), "Câu trả lời" (lần viết lại có
-  tool), "Phiên chờ" (30 phút); dòng "Lịch dài theo dịch vụ"; mục Trạng thái.
+- `CONTEXT.md`: quyết định 1 (**bỏ** ngoại lệ ép đã ghi 23/11), 12, 14, 18, 19, 22 (nhắc lại thay ép), 26 (bỏ
+  "hỏi 2 lần lờ → đóng", thay bằng nhắc tối đa 2 lần, giữ việc dở); bảng Chốt cứng hàng "Ghi lịch" (code tạo đề
+  xuất), "Phiên chờ" (30 phút); dòng "Lịch dài theo dịch vụ"; mục Trạng thái.
 - `docs/architech-agent.md`: luật 5, các chỗ ghi 10 phút (`:59, 112-115, 120`), sơ đồ (`hold_slot`, bộ ghép,
   `close_task`).
 - Spec 21/11 và bản nháp `2026-11-23-booking-state-design.md`: dòng đầu "thay bởi `2026-11-23-agent-loop-design.md`".
@@ -351,6 +430,6 @@ luật dịch vụ. Agent con: mô tả `not_applicable`. Không ví dụ tiến
 ## Để builder quyết
 
 - Câu chữ câu mẫu hỏi gộp, bản dời, và `task` / `question.text` của phiên do code mở.
-- Chia task: phiên (30 phút, trường mới, giữ memory, đóng đúng phiên, `session_open`) → `hold_slot` + bộ ghép +
-  write fence → nguồn code mở → status + đối chiếu → `close_task` → guard (`agent_pending`, hỏi gộp, ép, câu mẫu,
-  điểm dừng) → khung cố định + hiển thị → prompt → nhiều lượt → lịch sử (sau cờ) → eval.
+- Chia task: phiên (30 phút, trường mới, giữ memory, đóng đúng phiên, gọi rời, đóng dây chuyền) → `hold_slot` + bộ ghép +
+  write fence → nguồn code mở → status + đối chiếu → `close_task` → guard (nhắc việc dở, hỏi gộp, nối câu hỏi mẫu, câu mẫu,
+  đếm `asks`) → khung cố định + hiển thị → prompt → nhiều lượt → lịch sử (sau cờ) → eval.
