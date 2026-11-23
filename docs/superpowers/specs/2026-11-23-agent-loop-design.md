@@ -5,8 +5,9 @@ Ngày 23/11/2026. Chủ dự án chốt qua brainstorming 23/11 (mục Quyết �
 vào. **Sửa vòng 3 (brainstorming lại 23/11):** chủ dự án thấy luật "việc dở luôn bị gọi lại, guard ép" không ổn khi
 khách **hỏi chen chuyện khác** lúc agent đang hỏi dở → **bỏ ép gọi agent**; thay bằng **nhắc lại câu hỏi của việc
 dở, tối đa 2 lần**, guard kiểm (mục 6, quyết định 2, 8, 9). **Sửa vòng 4:** `appointment_task` không nhận dịch vụ;
-dịch vụ của lịch chỉ đến từ agent Dịch vụ (`service_task(for_booking)`), code gắn vào bản nháp (mục 3, quyết định
-10). Review Fable vòng 3 (spec 10 điểm, plan 9 điểm) đã đưa vào. **Thay cho** bản nháp
+dịch vụ của lịch chỉ đến từ agent Dịch vụ (`service_task(for_booking)` (`"none"` / `"add"` / `"replace"`)), code gắn vào bản nháp (mục 3, quyết định
+10). **Vòng 5:** `for_booking` ba giá trị; chỉ đổi dịch vụ khi có đề xuất chờ → đề xuất lại ở giờ cũ (quyết định
+11, 12). Review Fable vòng 3 (spec 10 điểm, plan 9 điểm) đã đưa vào. **Thay cho** bản nháp
 `2026-11-23-booking-state-design.md` và phần P10 / P11 của spec
 `2026-11-21-booking-request-and-machine-price-design.md` (Đợt 1 dừng sau Task 2, giữ giá dạng nói và
 `machine_price`).
@@ -55,9 +56,14 @@ một luật prompt hoặc một nhánh guard riêng (doc "Salona: Danh mục l�
 9. **Hết lượt nhắc (vòng 3):** thôi nhắc nhưng **không đóng** việc dở; nó còn tới hết hạn (30 phút từ tin cuối của khách), khách quay
    lại trả lời thì đặt tiếp. (Thay luật "hỏi 2 lần khách lờ → đóng".)
 10. **Đặt lịch không nhận dịch vụ (vòng 4):** bỏ tham số `service_ids` của `appointment_task`; dịch vụ của lịch chỉ
-   đến từ agent Dịch vụ, Orchestrator khai `service_task(for_booking=true)` khi đó là dịch vụ khách muốn làm; code gắn
+   đến từ agent Dịch vụ, Orchestrator khai `service_task(for_booking)` = `"replace"` / `"add"` khi đó là dịch vụ khách muốn làm (`"none"` khi
+   chỉ hỏi); code gắn
    vào bản nháp đặt lịch (hoặc mở bản nháp nếu chưa có). Hai agent gọi song song ở vòng đầu là ghép được ngay, không
    cần gọi lại Đặt lịch.
+11. **`for_booking` ba giá trị (vòng 5):** `"none"` / `"add"` / `"replace"` — Orchestrator nói thẳng khách thêm hay
+    đổi dịch vụ; code làm đúng như vậy (không luật cố định "luôn thay" hay "luôn cộng").
+12. **Chỉ đổi dịch vụ khi có đề xuất chờ (vòng 5):** "à cho chị đổi sang nhuộm" → đề xuất lại **ngay ở giờ cũ** với
+    dịch vụ mới; giờ cũ không còn trống → báo và mời 3 giờ gần nhất (mục 4).
 
 ## Mục tiêu
 
@@ -186,24 +192,27 @@ khách, bẫy 21):
 - `appointment_task(..., service_wanted: bool)` bắt buộc: `true` khi khách muốn làm một dịch vụ trong lịch này (đã
   chọn hay chưa rõ loại). Code lưu vào memory phiên `appointment`. Nhánh "khách không nhắc dịch vụ nào" chỉ đến từ
   tham số này.
-- `service_task(..., for_booking: bool)` bắt buộc: `true` khi dịch vụ đang hỏi là dịch vụ khách **muốn làm** trong
-  lịch (đặt mới, đổi dịch vụ của lịch đang đặt, dùng lại dịch vụ đã chọn ở lượt trước); `false` khi khách chỉ hỏi
-  giá / thông tin. Lần gọi `for_booking=true` cần hỏi thêm (`need_info`) → phiên `service` có `memory.for_booking`.
+- `service_task(..., for_booking: Literal["none", "add", "replace"])` bắt buộc (vòng 5, chủ dự án 23/11) — Orchestrator
+  nói thẳng điều nó hiểu: `"none"` khách chỉ hỏi giá / thông tin; `"add"` khách muốn **làm thêm** dịch vụ này vào lịch
+  ("dời sang thứ 5, làm thêm gội đầu" → cắt tóc + gội đầu); `"replace"` dịch vụ này **là** dịch vụ của lịch (lịch mới,
+  "đổi sang nhuộm", dùng lại dịch vụ đã chọn ở lượt trước). Lịch chưa có dịch vụ thì `add` và `replace` như nhau.
+  Lần gọi khác `"none"` cần hỏi thêm (`need_info`) → phiên `service` có `memory.for_booking` = chế độ đó.
 
 **Dịch vụ cho việc đặt** = `BookingServiceFact(service_ids)`, code phát khi một lần gọi agent Dịch vụ **không rời**
-(mục 1) chốt ≥ 1 dịch vụ (`ServiceFact.identified` của chính lần gọi đó) **và** (a) lần gọi có `for_booking=true`,
-hoặc (b) lần gọi `for_booking=false` làm tiếp phiên `service` có `memory.for_booking` và các id chốt nằm trong
-`memory.candidates` của phiên (candidates rỗng → mọi id). Gọi rời, hoặc `for_booking=false`, **không bao giờ** phát (khách hỏi xen giá).
+(mục 1) chốt ≥ 1 dịch vụ (`ServiceFact.identified` của chính lần gọi đó) **và** (a) lần gọi có `for_booking` khác
+`"none"` (fact mang chế độ của lần gọi), hoặc (b) lần gọi `"none"` làm tiếp phiên `service` có `memory.for_booking` và
+các id chốt nằm trong `memory.candidates` của phiên (candidates rỗng → mọi id; fact mang chế độ lưu trong phiên). Gọi
+rời, hoặc `"none"` không làm tiếp phiên đặt lịch, **không bao giờ** phát (khách hỏi xen giá).
 
 **Gắn dịch vụ vào bản nháp đặt lịch** (bộ ghép, dưới): `BookingServiceFact` mới trong lượt →
-- có phiên `appointment` (mọi stage) → ghi `memory.service_ids` = **hợp** id của các fact mới trong lần chạy (hai lần
-  gọi Dịch vụ cùng vòng đều được gắn; dịch vụ mới **thay** dịch vụ cũ:
-  khách đổi dịch vụ thì Orchestrator gọi lại `service_task(for_booking=true)`);
+- có phiên `appointment` (mọi stage) → ghi `memory.service_ids`: nền = `[]` nếu trong lần chạy có fact `replace`, ngược
+  lại = dịch vụ đang có (`memory.service_ids`; phiên dời chưa có thì lấy dịch vụ của lịch đích trong "Lịch sắp tới");
+  rồi cộng **hợp** id của mọi fact mới trong lần chạy, giữ thứ tự (hai lần gọi Dịch vụ cùng vòng đều được gắn);
 - chưa có phiên `appointment` (khách nói dịch vụ trước, chưa nói ngày giờ) → code **mở** phiên `appointment`
   (`opened_by="code"`, `fields=["day", "time"]`, `question.text` tiếng Anh cố định, memory `service_wanted=true`,
   `service_ids`) — bản nháp chờ ngày giờ; khách nói giờ thì Orchestrator gọi `appointment_task(continue_session=true)`.
 
-**Dịch vụ sẵn sàng:** còn phiên `service` `for_booking` đang chờ, hoặc lần gọi `for_booking=true` cuối của lượt trả
+**Dịch vụ sẵn sàng:** còn phiên `service` `for_booking` đang chờ, hoặc lần gọi `for_booking` khác `"none"` cuối của lượt trả
 `need_info` → **chưa sẵn sàng** trước mọi nhánh (khách đang chọn dịch vụ mới: không ghép với dịch vụ cũ, kể cả khi
 dời / `service_wanted=false` / phiên code mang dịch vụ đề xuất cũ). Còn lại theo thứ tự: 1. `memory.service_ids` khác rỗng → chúng (gồm cả id code chép từ đề xuất cũ,
 mục 4); 2. `service_wanted = false` → sẵn sàng, đề xuất không gắn dịch vụ; 3. `kind == "move"` → luôn sẵn sàng
@@ -259,6 +268,12 @@ vụ** (trên); rồi:
   `hold_slot` → bộ ghép đề xuất (quên gọi thì câu trả lời phải nhắc lại câu hỏi giờ, mục 6).
   Phiên này mở **trong cùng transaction** của `apply_decision` (`orchestrator/decide.py:265-289`), để lượt bị huỷ
   giữa chừng không làm mất việc dở.
+- **Chỉ đổi dịch vụ khi có đề xuất chờ (vòng 5):** `service_task` với `for_booking` khác `"none"` khi còn đề xuất chờ
+  chưa quyết → luật tool từ chối (`must_decide_pending`, như `appointment_task`) → Orchestrator `decide_pending(change)`
+  → phiên code ở trên (giờ cũ `previous_at`). Bộ ghép: phiên do code mở từ `superseded`, **không** có `held`, lần
+  chạy này vừa gắn `BookingServiceFact`, dịch vụ sẵn sàng → `check_hold(previous_at)`; được → đề xuất (giữ `kind` /
+  `target` nếu là dời); không → `TimeFact(taken)` + phiên hỏi giờ với 3 giờ gần nhất. Cùng lượt agent Đặt lịch giữ giờ
+  mới (khách đổi cả giờ lẫn dịch vụ) → giờ mới thắng.
 - **Ghi lịch thất bại** (`approve` → `failed` vì giờ vừa bị người khác lấy, `not_approvable`): mở phiên
   tương tự với `previous_at`, **một lần** (memory `retry=true`; đề xuất tạo từ phiên này thất bại nữa thì
   không mở lại).
@@ -357,8 +372,9 @@ tiếng Anh; luật `ToolRulesMiddleware`: `no_session` khi không agent nào tr
 Orchestrator: đọc các việc dở; trả lời từ context khi đủ, không thì gọi agent tin mới cần; tin khách trả lời /
 đụng tới một việc dở → gọi lại agent đó (`continue_session=true`); khách hỏi chen → trả lời rồi hỏi lại câu của
 việc dở còn nhắc, trong cùng tin, không gọi agent của việc dở; khách nói giờ muốn đặt → gọi `appointment_task` kể cả khi dịch vụ chưa rõ, khai `service_wanted`;
-dịch vụ khách muốn **làm** (kể cả dịch vụ đã chọn ở lượt trước, hay đổi dịch vụ) → `service_task(for_booking=true)`,
-chỉ hỏi giá / thông tin → `for_booking=false`; hai việc trong một tin → gọi hai agent cùng vòng; còn đề xuất chờ mà
+dịch vụ khách muốn **làm** → `service_task(for_booking="replace")` (lịch mới, đổi dịch vụ, dùng lại dịch vụ đã chọn)
+hoặc `"add"` (làm thêm vào lịch); chỉ hỏi giá / thông tin → `"none"`; chỉ đổi dịch vụ khi có đề xuất chờ →
+`decide_pending(change)` trước; hai việc trong một tin → gọi hai agent cùng vòng; còn đề xuất chờ mà
 khách đổi giờ → `decide_pending(change)` trước; gom mọi câu hỏi thành một câu;
 khách thôi → `close_task`; thời gian làm là ước lượng; không nói đã đổi / đã đặt khi chưa có đề xuất / lịch.
 Bỏ `orchestrator/prompt.py:105-106` ("do not ask for a booking until the service is clear") và luật P10 cũ
@@ -370,7 +386,7 @@ ví dụ tiếng Việt; không bảo model "lặp lại câu hỏi" (bẫy 17) 
 
 | Lượt | Khách | Xảy ra | Việc dở sau lượt | Bot |
 |---|---|---|---|---|
-| 1 | "Cô muốn cắt tóc thứ 4 tuần sau lúc 2h chiều, giá bao nhiêu?" | Cùng vòng: agent Dịch vụ (`for_booking=true`): `need_info` (nữ / nam), phiên `for_booking`. Agent Đặt lịch (`service_wanted=true`): 14:00 thứ Tư trống → `hold_slot`. Bộ ghép: dịch vụ chưa sẵn sàng → chờ | Dịch vụ: chờ nữ / nam · Đặt lịch: giữ 14:00, chờ dịch vụ | Báo giá hai loại, "em giữ 2 giờ chiều thứ Tư", hỏi nữ hay nam (một câu, không mời giờ khác) |
+| 1 | "Cô muốn cắt tóc thứ 4 tuần sau lúc 2h chiều, giá bao nhiêu?" | Cùng vòng: agent Dịch vụ (`for_booking="replace"`): `need_info` (nữ / nam), phiên `for_booking`. Agent Đặt lịch (`service_wanted=true`): 14:00 thứ Tư trống → `hold_slot`. Bộ ghép: dịch vụ chưa sẵn sàng → chờ | Dịch vụ: chờ nữ / nam · Đặt lịch: giữ 14:00, chờ dịch vụ | Báo giá hai loại, "em giữ 2 giờ chiều thứ Tư", hỏi nữ hay nam (một câu, không mời giờ khác) |
 | 2 | "cắt tóc nữ" | Orchestrator gọi agent Dịch vụ làm tiếp (việc dở; quên thì câu trả lời phải nhắc lại "nữ hay nam", khách nói lại): `identified` → `BookingServiceFact`. Bộ ghép: gắn Cắt tóc nữ vào bản nháp, giữ 14:00 → **đề xuất** (không gọi lại Đặt lịch) | Không (đề xuất chờ) | "Em đề xuất cắt tóc nữ 2 giờ chiều thứ Tư 2/12, dự kiến khoảng 45 phút; cô đồng ý không ạ?" |
 | 3 | "à đổi sang 3 giờ đi" | `decide_pending(change)` → code mở việc dở Đặt lịch (giờ cũ 14:00, Cắt tóc nữ) → Orchestrator gọi agent Đặt lịch: `hold_slot` 15:00 → bộ ghép: đề xuất | Không | Đề xuất 3 giờ chiều thứ Tư, cùng dịch vụ |
 | 4 | Bấm Đồng ý | `apply_decision` ghi lịch 15:00–16:00 | Không | Đã đặt |
@@ -379,10 +395,10 @@ ví dụ tiếng Việt; không bảo model "lặp lại câu hỏi" (bẫy 17) 
 
 | Lượt | Khách | Xảy ra | Việc dở sau lượt | Bot |
 |---|---|---|---|---|
-| 1 | "Mai chị muốn sơn gel" | Gọi song song: agent Dịch vụ (`for_booking=true`) `ok`, chốt Sơn gel → `BookingServiceFact`; agent Đặt lịch (`service_wanted=true`) `need_info` (giờ). Bộ ghép gắn Sơn gel vào bản nháp `appointment` | Đặt lịch: chờ giờ, `asks = 1` | "Dạ sơn gel khoảng 150 đến 200 nghìn ạ. Chị muốn làm lúc mấy giờ mai ạ?" |
+| 1 | "Mai chị muốn sơn gel" | Gọi song song: agent Dịch vụ (`for_booking="replace"`) `ok`, chốt Sơn gel → `BookingServiceFact`; agent Đặt lịch (`service_wanted=true`) `need_info` (giờ). Bộ ghép gắn Sơn gel vào bản nháp `appointment` | Đặt lịch: chờ giờ, `asks = 1` | "Dạ sơn gel khoảng 150 đến 200 nghìn ạ. Chị muốn làm lúc mấy giờ mai ạ?" |
 | 2 | "Tiệm có chỗ để xe không em?" | Orchestrator gọi Thông tin tiệm (context không có); **không** gọi Đặt lịch. Validator: còn việc dở → đòi câu hỏi | `asks = 2` | "Dạ có chỗ để xe trước tiệm ạ. Còn lịch sơn gel mai, chị muốn làm lúc mấy giờ ạ?" |
 | 3 | "Tiệm mở tới mấy giờ, 7h tối còn làm không em?" | Trả lời từ context, không gọi agent (khách hỏi, chưa chốt giờ); còn nhắc | `asks = 3` | "Dạ tiệm mở tới 8 giờ tối, 7 giờ tối vẫn kịp ạ. Chị muốn đặt 7 giờ tối mai hay giờ khác ạ?" |
-| 4 | "Làm sơn gel mất bao lâu em?" | Gọi Dịch vụ (`for_booking=false`, chỉ hỏi thông tin → không gắn gì); `asks = 3` → không nhắc | Vẫn chờ giờ | "Dạ sơn gel dự kiến khoảng 1 tiếng ạ." |
+| 4 | "Làm sơn gel mất bao lâu em?" | Gọi Dịch vụ (`for_booking="none"`, chỉ hỏi thông tin → không gắn gì); `asks = 3` → không nhắc | Vẫn chờ giờ | "Dạ sơn gel dự kiến khoảng 1 tiếng ạ." |
 | 5 | "Vậy 7h tối mai nha em" (trong hạn) | Orchestrator gọi Đặt lịch làm tiếp → `hold_slot` 19:00 → bộ ghép: bản nháp đã có Sơn gel → đề xuất | Không (đề xuất chờ) | "Dạ em đề xuất sơn gel lúc 7 giờ tối thứ Ba 24/11, dự kiến khoảng 1 tiếng. Chị đồng ý không ạ?" |
 
 Nếu ở lượt 2 khách hỏi "tiệm mở tới 8h tối không?" và Orchestrator lỡ gọi Đặt lịch → agent trả `not_applicable`,
@@ -423,8 +439,10 @@ việc dở giữ nguyên.
   **không** có câu nhắc, plan của validator có; plan có `offer` / `done` / `failed.nearest` → không nhắc, không
   tính `asks`; `continue=false` với agent có việc dở = gọi rời, phiên không đổi, `identified` không gắn vào đặt;
   `asks` không về 0 khi chỉ memory ghi lại mà câu hỏi không đổi; đóng `appointment` → đóng `service`
-  `for_booking`; `BookingServiceFact` chỉ từ lần gọi Dịch vụ không rời có `for_booking=true` hoặc làm tiếp phiên
-  `for_booking` (id trong candidates); gắn vào phiên `appointment` có sẵn (dịch vụ mới thay cũ) hoặc mở bản nháp
+  `for_booking`; `BookingServiceFact` chỉ từ lần gọi Dịch vụ không rời có `for_booking` khác `"none"` hoặc làm tiếp
+  phiên `for_booking` (id trong candidates); `replace` thay, `add` cộng (dời: cộng vào dịch vụ của lịch đích); chỉ đổi
+  dịch vụ khi có đề xuất chờ → `decide_pending(change)` rồi đề xuất lại ở giờ cũ (giờ cũ kín → `taken` + 3 giờ gần
+  nhất); gắn vào phiên `appointment` có sẵn hoặc mở bản nháp
   `appointment` (code, chờ ngày giờ); hai agent cùng vòng → đề xuất ngay trong lượt; `appointment_task` không có
   tham số `service_ids`; **không** có `tool_choice` / ép tool nào (quan sát `bind_kwargs`, `tests/fakes.py:70-73`);
   hỏi gộp nhiều phiên một `PlanAsk`, không `offer` khi chỉ chờ dịch vụ; `asks` tăng đúng theo câu đã gửi, về 1 khi
@@ -448,7 +466,7 @@ việc dở giữ nguyên.
 ## Tài liệu cập nhật cùng đợt
 
 - `CONTEXT.md`: quyết định 1 (**bỏ** ngoại lệ ép đã ghi 23/11), 12, 14, 18, 19, 22 (nhắc lại thay ép), 23 + 27 (Đặt
-  lịch không nhận dịch vụ; `service_task(for_booking)`; luật "id truyền khác id lưu" bỏ), 26 (bỏ
+  lịch không nhận dịch vụ; `service_task(for_booking)` (`"none"` / `"add"` / `"replace"`); luật "id truyền khác id lưu" bỏ), 26 (bỏ
   "hỏi 2 lần lờ → đóng", thay bằng nhắc tối đa 2 lần, giữ việc dở); bảng Chốt cứng hàng "Ghi lịch" (code tạo đề
   xuất), "Phiên chờ" (30 phút); dòng "Lịch dài theo dịch vụ"; mục Trạng thái.
 - `docs/architech-agent.md`: luật 5, các chỗ ghi 10 phút (`:59, 112-115, 120`), sơ đồ (`hold_slot`, bộ ghép,
