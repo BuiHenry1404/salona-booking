@@ -151,7 +151,8 @@ do code tạo, mục 4).
   `waiting_assembly`) và "chờ dịch vụ" (mục 3, `waiting_service`) là **cùng một tình trạng** của phiên
   `appointment`: status `waiting`, `memory.held` có, dịch vụ chưa sẵn sàng; spec gọi chung là `waiting_service`.
 - **Đóng dây chuyền hai chiều:** đóng phiên `service` → đóng phiên `appointment` đang `waiting_service` (mục 3);
-  đóng phiên `appointment` (`close_task`, hết hạn, bộ ghép xong) → đóng phiên `service` có `for_booking`.
+  đóng phiên `appointment` (`close_task`, hết hạn, bộ ghép xong) → đóng phiên `service` có `for_booking`. Dây chuyền chỉ
+  chạy khi thật sự đóng được một phiên.
 
 ### 2. Agent Đặt lịch chỉ giữ giờ
 
@@ -191,17 +192,20 @@ khách, bẫy 21):
 
 **Dịch vụ cho việc đặt** = `BookingServiceFact(service_ids)`, code phát khi một lần gọi agent Dịch vụ **không rời**
 (mục 1) chốt ≥ 1 dịch vụ (`ServiceFact.identified` của chính lần gọi đó) **và** (a) lần gọi có `for_booking=true`,
-hoặc (b) lần gọi làm tiếp phiên `service` có `memory.for_booking` và các id chốt nằm trong `memory.candidates` của
-phiên (candidates rỗng → mọi id). Gọi rời, hoặc `for_booking=false`, **không bao giờ** phát (khách hỏi xen giá).
+hoặc (b) lần gọi `for_booking=false` làm tiếp phiên `service` có `memory.for_booking` và các id chốt nằm trong
+`memory.candidates` của phiên (candidates rỗng → mọi id). Gọi rời, hoặc `for_booking=false`, **không bao giờ** phát (khách hỏi xen giá).
 
 **Gắn dịch vụ vào bản nháp đặt lịch** (bộ ghép, dưới): `BookingServiceFact` mới trong lượt →
-- có phiên `appointment` (mọi stage) → ghi `memory.service_ids` = id của fact cuối (dịch vụ mới **thay** dịch vụ cũ:
+- có phiên `appointment` (mọi stage) → ghi `memory.service_ids` = **hợp** id của các fact mới trong lần chạy (hai lần
+  gọi Dịch vụ cùng vòng đều được gắn; dịch vụ mới **thay** dịch vụ cũ:
   khách đổi dịch vụ thì Orchestrator gọi lại `service_task(for_booking=true)`);
 - chưa có phiên `appointment` (khách nói dịch vụ trước, chưa nói ngày giờ) → code **mở** phiên `appointment`
   (`opened_by="code"`, `fields=["day", "time"]`, `question.text` tiếng Anh cố định, memory `service_wanted=true`,
   `service_ids`) — bản nháp chờ ngày giờ; khách nói giờ thì Orchestrator gọi `appointment_task(continue_session=true)`.
 
-**Dịch vụ sẵn sàng** (theo thứ tự): 1. `memory.service_ids` khác rỗng → chúng (gồm cả id code chép từ đề xuất cũ,
+**Dịch vụ sẵn sàng:** còn phiên `service` `for_booking` đang chờ, hoặc lần gọi `for_booking=true` cuối của lượt trả
+`need_info` → **chưa sẵn sàng** trước mọi nhánh (khách đang chọn dịch vụ mới: không ghép với dịch vụ cũ, kể cả khi
+dời / `service_wanted=false` / phiên code mang dịch vụ đề xuất cũ). Còn lại theo thứ tự: 1. `memory.service_ids` khác rỗng → chúng (gồm cả id code chép từ đề xuất cũ,
 mục 4); 2. `service_wanted = false` → sẵn sàng, đề xuất không gắn dịch vụ; 3. `kind == "move"` → luôn sẵn sàng
 (dời không bị chặn vì dịch vụ, `tool_rules.py:27-29`), giữ dịch vụ của lịch cũ trừ khi có `BookingServiceFact`.
 Còn lại (`service_wanted = true`, chưa có id) → **chưa sẵn sàng**: phiên `appointment` ở `waiting_service`
@@ -238,7 +242,7 @@ vụ** (trên); rồi:
   cùng nhau).
 - Phiên `service` đóng vì `close_task` (`customer_declined` / `customer_paused`) → đóng luôn phiên `appointment` `waiting_service`.
 - `waiting_service` mà không có phiên `service` đang chờ → planner tự hỏi trường `service` (không để trạng thái
-  không ai hỏi).
+  không ai hỏi); câu này theo luật câu nhắc: tính `asks` của phiên `appointment`, dừng ở 3).
 
 **Write fence** (`tests/test_write_fence.py`): giữ dòng cho `subagents/appointment/tools.py` (còn
 `propose_cancel`), thêm dòng cho module bộ ghép, thêm test AST rằng `tools.py` chỉ gọi `create` với kind
