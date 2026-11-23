@@ -1,5 +1,7 @@
 # Đợt 1 — giữ yêu cầu đặt lịch (P10, P11), ép `tool_choice`, giá dạng số máy — Implementation Plan
 
+> **Đã thay một phần (23/11):** P10 / P11 và các task 3–12 thay bởi `docs/superpowers/specs/2026-11-23-agent-loop-design.md`. Còn hiệu lực: giá dạng nói và `machine_price` (Task 1–2, đã commit).
+
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
 **Goal:** Bot không còn "quên" yêu cầu đặt / đổi lịch mà chính Orchestrator đã nhận ra: code giữ yêu cầu thành dữ kiện, guard chặn câu trả lời chưa có đề xuất, lần viết lại bị ép gọi agent Đặt lịch; và giá không còn viết dạng số máy.

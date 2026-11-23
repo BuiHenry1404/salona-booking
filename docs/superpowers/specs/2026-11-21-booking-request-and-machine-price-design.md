@@ -1,5 +1,7 @@
 # Đợt 1: giữ yêu cầu đặt lịch qua câu hỏi dịch vụ (P10), đổi giờ khi có đề xuất chờ (P11) + giá dạng số máy
 
+> **Đã thay một phần (23/11):** P10 / P11 và các task 3–12 thay bởi `docs/superpowers/specs/2026-11-23-agent-loop-design.md`. Còn hiệu lực: giá dạng nói và `machine_price` (Task 1–2, đã commit).
+
 Ngày 21/11/2026. Nguồn: `docs/2026-11-18-bugfix-approach.md` mục 1.1, 1.2 và lộ trình mục 5. Chủ
 dự án chọn Cách A cho P10 (18/11), Fable duyệt hướng xử lý (vòng 4, 18/11). Review 21/11 thêm phần
 rủi ro còn lại và câu mẫu dự phòng có nhắc dịch vụ (chủ dự án chọn phương án (b), 21/11). Review
