@@ -1,17 +1,21 @@
 # CONTEXT — vì sao, và đừng phá
 
-Viết lại 08/11/2026, khi bắt đầu dựng lại tầng agent. Giữ phần **tại sao** và những gì **không được
-phá**. Tài liệu cũ (spec/plan agent từ 8/2026 tới 11/2026, `REPO_AUDIT.md`, kịch bản kiểm thử, nhật
-ký) đã xoá khỏi cây thư mục; xem lại bằng git: `git show 72c98fc:<đường dẫn>`.
+Viết lại 23/11/2026. Giữ phần **tại sao** và những gì **không được phá**; mục Trạng thái nói đang ở đâu.
+Lịch sử chi tiết hơn: git log, sổ SDD trong `.superpowers/sdd/` (git-ignored), tài liệu cũ xem bằng
+`git show <commit>:<đường dẫn>`.
 
-| Cần gì | Đọc file |
+| Cần gì | Đọc ở đâu |
 |---|---|
-| Đang làm gì, làm tiếp gì | Mục **Trạng thái** ngay dưới + spec [`docs/superpowers/specs/2026-11-14-guard-rebuild-design.md`](docs/superpowers/specs/2026-11-14-guard-rebuild-design.md) + plan [`docs/superpowers/plans/2026-11-14-guard-rebuild.md`](docs/superpowers/plans/2026-11-14-guard-rebuild.md) (+ sổ `.superpowers/sdd/2026-11-14-guard-rebuild/progress.md`, git-ignored, **đọc trước tiên**; chỉ xoá khi đã tổng kết) |
-| Kiến trúc đích của tầng agent | [`docs/architech-agent.md`](docs/architech-agent.md) — thắng spec / plan khi lệch; `AGENTS.md` đã xoá (09/11) |
-| Gõ lệnh gì | [`RUNBOOK.md`](RUNBOOK.md) |
-| Lên prod cần gì | [`PROD_CHECKLIST.md`](PROD_CHECKLIST.md) |
-| Rà kiến trúc / bảo mật | [`docs/ARCH_SECURITY_REVIEW.md`](docs/ARCH_SECURITY_REVIEW.md) |
-| Spec sản phẩm gốc | [`docs/superpowers/specs/2026-08-06-booking-nail-toc/`](docs/superpowers/specs/2026-08-06-booking-nail-toc/README.md) — biên bản 8/2026, phần agent trong đó đã cũ |
+| Đang làm gì, làm tiếp gì | Mục **Trạng thái** ngay dưới |
+| Thiết kế mới đã chốt (chưa code) | Spec `docs/superpowers/specs/2026-11-23-agent-loop-design.md` + plan `docs/superpowers/plans/2026-11-23-agent-loop.md` — trên nhánh `feat/booking-request-guard` (worktree `../salona-booking-dot1`); bản sao chưa commit trong thư mục này |
+| Sơ đồ thiết kế mới | `docs/agent-architecture-loop.html` (mở bằng trình duyệt) · artifact "Salona Agent Loop" https://claude.ai/artifact/VxN8kkXCTS1dSfg4Z8vLcQ |
+| Kiến trúc đang chạy (code hiện tại) | [`docs/architech-agent.md`](docs/architech-agent.md) — thắng spec / plan khi lệch · artifact "Salona Subagents Architecture" https://claude.ai/artifact/CCinuSWJv3LybFPAeivH39 |
+| Mọi lỗi đã gặp | Doc "Salona: Danh mục lỗi đã gặp" https://claude.ai/artifact/BY2ug9MqR8euzTb64J66xu |
+| Thảo luận kiến trúc 23/11 | Doc "Salona: Tóm tắt phiên thảo luận kiến trúc subagents" https://claude.ai/artifact/BCW6NzsXqrCkYVJ29DPXoj |
+| Bộ eval | `evals/README.md` (nhánh `feat/langfuse-evals`, worktree `../salona-booking-evals`) |
+| Hướng sửa lỗi 18/11 (một phần đã thay) | `docs/2026-11-18-bugfix-approach.md` |
+| Gõ lệnh gì · lên prod cần gì · rà bảo mật | [`RUNBOOK.md`](RUNBOOK.md) · [`PROD_CHECKLIST.md`](PROD_CHECKLIST.md) · [`docs/ARCH_SECURITY_REVIEW.md`](docs/ARCH_SECURITY_REVIEW.md) |
+| Spec sản phẩm gốc | [`docs/superpowers/specs/2026-08-06-booking-nail-toc/`](docs/superpowers/specs/2026-08-06-booking-nail-toc/README.md) — phần agent đã cũ |
 
 ## Sản phẩm
 
@@ -23,114 +27,85 @@ ký) đã xoá khỏi cây thư mục; xem lại bằng git: `git show 72c98fc:<
 | Chủ tiệm | Cùng web, giao diện admin — bận/rảnh, xem lịch, quản khách, đặt hộ |
 | Chủ tiệm | Bot Telegram — báo lịch mới, tra lịch, đổi bận/rảnh bằng 4 nút |
 
-## Trạng thái — 15/11/2026 (tối)
+## Bắt đầu phiên mới (sau `/clear`) — đọc mục này trước
 
-### Nhánh và quy ước
-- Nhánh **`feat/llm-orchestrator`**: chưa push, chưa merge. HEAD lúc dừng: **`b27d5a3`**. Luồng: nhánh
-  việc → `henry/develop` → `main`, không commit thẳng `main`. Commit message tiếng Anh, ngắn.
-- **Working tree dùng chung với một phiên khác.** Phiên làm trang demo từng chuyển working tree sang
-  `feat/demo-autoplay`, làm 3 commit plan lọt vào nhánh đó (đã cherry-pick về; nhánh
-  `feat/demo-autoplay` vẫn còn bản sao, chủ dự án quyết xoá hay giữ).
-  - Luôn kiểm `git branch --show-current` trước khi commit.
-  - Không `stash` / `checkout` / `reset`.
-- **File của chủ dự án, đừng add:** `docs/superpowers/review.md`, `image.png`,
-  `scripts/terminal_chat.py` (script này import gói đã xoá nên đang hỏng).
-- **Test hỏng có sẵn, chưa ai tìm nguyên nhân:**
-  `tests/salon/subagents/test_shop_info.py::test_parse_then_is_open_at_answers_a_relative_question`
-  (`KeyError: 'iso'`). Có thể phụ thuộc ngày chạy. Thêm một test tự bỏ qua sau 3 giờ chiều trong
-  `tests/test_telegram_handlers.py` (bình thường).
-- Chạy pytest **từng lệnh một** (DB test dùng chung): `.venv/bin/python -m pytest -q` (~6 phút).
-  Trước khi commit chạy **toàn bộ** backend.
-- 8 commit của đợt 14–15/11 do agent Sonnet làm ghi trailer `Co-Authored-By: Claude Sonnet 5` thay vì
-  dòng quy định. Muốn sửa thì phải rebase trước khi push (chủ dự án quyết).
+1. Đọc hết mục **Trạng thái** dưới đây, rồi spec + plan 23/11 (đường dẫn ở bảng trên; bản chuẩn nằm ở worktree
+   `../salona-booking-dot1`, nhánh `feat/booking-request-guard`).
+2. Kiểm nhanh: `git -C ../salona-booking-dot1 log --oneline -6`, `git -C ../salona-booking-evals log --oneline -3`,
+   `git status --short` ở thư mục này. So với bảng Nhánh và worktree; lệch thì tin git.
+3. **Bước hiện tại:** spec vòng 3 đã duyệt; plan viết lại (`f7c2942`) chờ Fable review → chủ dự án duyệt plan.
+4. **Chưa được** bắt đầu làm plan 23/11, chưa được chạy Azure / eval, chưa push nhánh nào — tới khi chủ dự án nói.
+5. Cách chủ dự án muốn làm việc: trả lời ngắn, tiếng Việt, giải thích bằng ví dụ / mô phỏng từng lượt khi có
+   khái niệm mới; spec và plan **luôn cho Fable review** trước khi đưa duyệt; làm trong worktree riêng.
 
-### Lịch sử ngắn (đã xong)
-- Rebuild tầng agent (plan `2026-11-08-subagents-rebuild`): 4 agent, gói `app/agents/salon/`.
-  Log chạy thật 1–4: `.superpowers/sdd/2026-11-08-subagents-rebuild/live-{1..4}.log`.
-- Chạy thật 1, 2 không đạt; chạy thật 3 **đạt** (guard cũ). Chủ dự án chốt: phát hiện giờ kín thì luôn
-  báo khách; giờ hỏi kín mà không có đề xuất thì luôn là `need_info`.
-- **Mức C** (11/11, câu trả lời JSON trích id): chạy thật 5 — A đạt, **B không đạt** (mời giờ kín, câu
-  cứng, "08:00"). Log `.superpowers/sdd/2026-11-11-level-c/live-5-{A,B}.log`. Chủ dự án kết luận lỗi
-  sinh ra từ chính lớp guard → xây lại.
-- Đợt 13/11 ("câu trả lời theo kế hoạch của code", model viết lại câu mẫu, guard đọc câu chữ) dừng ở
-  Task 2b, **đã bị thay** bởi đợt 14/11.
+## Trạng thái — 23/11/2026
 
-### Đợt 14–15/11 — xây lại guard: planner JSON → LLM → validator (code xong, chưa merge)
-- **Spec:** `docs/superpowers/specs/2026-11-14-guard-rebuild-design.md` (thắng khi lệch).
-- **Plan:** `docs/superpowers/plans/2026-11-14-guard-rebuild.md` — 11 task, **đã xong cả 11**.
-- **Sổ thực thi** (git-ignored, **chưa xoá**, đọc trước tiên khi làm tiếp):
-  `.superpowers/sdd/2026-11-14-guard-rebuild/progress.md` — mọi task, commit, dòng `Ruling:`,
-  `minor (deferred)`, kết quả review, các lần thử live. Cùng thư mục: `final-fix-wave.md`,
-  `residual-fix*.md`, `final-fix-report.md` (có nguyên văn prompt mới).
-- **Đã xây** (`app/agents/salon/guard/`):
-  1. `results.py`: gom dữ kiện code biết của lượt thành `TurnResults` (giờ, đề xuất, quyết định, phiên
-     chờ, **dịch vụ của lượt** — chỉ dịch vụ agent trả trong lượt + của đề xuất/quyết định + của lịch
-     được kể; giờ hợp lệ = giờ của lượt + mọi giờ trong khối bối cảnh + giờ khách gõ).
-  2. `planner.py`: `ReplyPlan` = `taken` (giờ kín, code báo) + `acts` (`failed` / `done` / `released` /
-     `proposal` / `offer` / `price` / `appointments` / `hours` / `busy`) + `ask` (câu hỏi phiên chờ,
-     `fields` + `options`). Giờ là nhãn nói, giá là chuỗi nói ("120 đến 150 nghìn").
-     Phiên chờ mở ở lượt trước được **hỏi lại chỉ khi trong lượt đã có agent khác chạy** và plan chưa
-     có câu hỏi / câu báo đặt xong / thất bại kèm giờ gần nhất.
-  3. Khối bối cảnh: `<context>…</context>` (dòng chữ "Nhãn: giá trị", lọc `<` `>` trong chữ khách) +
-     `<reply_plan>JSON</reply_plan>`. Model viết **chữ thường một lần**; mức C đã xoá hẳn.
-  4. `validator.py`: chỉ kiểm dữ kiện, **không từ điển ngữ pháp**. Mã: `bad_tool_call`,
-     `pending_undecided`, `plan_missing`, `unknown_time`, `unknown_price`, `wrong_service`,
-     `taken_mentioned`, `machine_time`, `missing_question`, `missing_phone`/`phone_not_allowed`,
-     `empty`, `foreign_script`, `repeat` (**chỉ khi plan rỗng**).
-  5. Mọi lỗi: viết lại **1 lần** với lời nhắc JSON; sai lần hai → câu mẫu `templates.py`. Câu báo giờ
-     kín do code ghép **sau** khi kiểm.
-  6. Agent con hỏi gộp (`question_fields`). Agent Dịch vụ: tìm ra **đúng một** dịch vụ (tên hoặc tên
-     gọi tắt) là xác định; nhiều dịch vụ cùng khớp thì hỏi lại. Danh mục mock có thêm **"Cắt tóc
-     nam"** (DB nào cũng phải chạy lại `scripts/seed_services.py`).
-  7. Xưng hô: tool `remember_address(form)` (anh, chị, cô, chú, bác, ông, bà) — khách tự xưng thì lời
-     khách thắng dòng `Address`. Tiền tố tên admin gõ (Cô/Chú/Bác/Ông/Bà) cho đúng cách xưng đó. Một
-     lần chuyển dữ liệu lúc khởi động (dấu ở collection `migrations`) đã đổi các "Cô X"/"Chú X" đang
-     lưu "chị"/"anh". `detect_self_address` (regex) đã xoá.
-  8. `scan_money` đọc đúng "1 triệu 2", "1,2 triệu", "1 triệu rưỡi", không nối qua dấu phẩy / giờ.
-     Sổ lượt: quyết định chưa báo tìm trong 24 giờ, không tính lượt hiện tại.
-  9. Prompt Orchestrator viết lại theo lượt: *What you receive* → *How a turn works* (gọi đủ agent
-     trước, viết câu trả lời theo **plan cuối cùng**) → *Reply plan* → tool, dịch vụ, đề xuất chờ,
-     phiên chờ → cách viết.
-- **Kiểm:** toàn bộ suite **963 đạt**, chỉ hỏng test có sẵn. Bộ đo câu thật
-  (`tests/salon/guard/accuracy/cases.json`): **0/30 câu đúng bị chặn nhầm, 0/18 câu sai lọt**,
-  2/2 lọt chấp nhận (báo "đã đặt" khi mới đề xuất; xưng hô sai).
-- **Review:** từng task có review; review cả nhánh bằng Fable ("merge được sau khi sửa") → một đợt
-  sửa (F1–F11 + 4 lỗi lần thử live) → 3 vòng sửa nhỏ do chủ dự án duyệt. Mọi vòng đã review lại sạch.
-- **Quyết định chủ dự án 14–15/11** (đừng mở lại): planner JSON cho Orchestrator, bọc thẻ; validator
-  chỉ dữ kiện, bỏ mọi từ điển ngữ pháp (`claim`, `pronoun`, `english`, `taken_offered`…); giờ kín do
-  code báo; mọi lỗi viết lại 1 lần rồi câu mẫu; hỏi gộp; một tin nhiều việc thì làm hết; xưng hô qua
-  `remember_address` + memory/context; chuyển dữ liệu `self_address`; thêm "Cắt tóc nam"; không dùng
-  embedding cho memory (mẫu "profile", Mongo không có vector search).
+### ĐANG Ở ĐÂY
+- Thiết kế mới "vòng hỏi – gọi agent" **đã có spec và plan** (Fable review: spec 2 vòng, plan 1 vòng). Chủ dự án
+  thấy chưa ổn ở chỗ **khách hỏi chen khi agent đang hỏi dở**. Brainstorming lại (23/11) chốt **phương án A**:
+  Orchestrator trả lời từ context hoặc gọi agent phù hợp; **bỏ ép gọi agent có việc dở** (không `tool_choice`, quyết
+  định 1 không ngoại lệ); việc dở nằm yên tới khi xong / khách thôi / hết 30 phút; câu trả lời **nhắc lại đúng câu
+  hỏi đang dở, ghép cuối tin, tối đa 2 lần** (guard kiểm), hết lượt nhắc thì thôi nhắc nhưng **không đóng** việc dở;
+  agent có việc dở được trả `not_applicable`. Phương án B (ép khi tin có giờ / ngày) để sau, chỉ thêm nếu eval
+  thấy Orchestrator hay quên (eval P10 chấm chặt 4/4: khách phải nói lại là trượt). Hạn phiên chờ 30 phút **tính
+  từ tin cuối của khách**. Spec vòng 3 (Fable review, sửa 8 điểm) commit `2aa1c43` — **chủ dự án đã duyệt**
+  (23/11). Plan viết lại theo spec, commit `f7c2942` (worktree `dot1`), đang Fable review; xong thì đưa chủ dự án
+  duyệt và chọn cách chạy (subagent-driven / native).
+  Chưa dòng code nào của thiết kế mới.
+- **23/11 tối:** nhánh `feat/booking-request-guard` (gồm nhánh eval, Đợt 1 Task 1–2, spec / plan agent-loop tới vòng 5
+  `a4f50a6`: `for_booking` ba giá trị `none` / `add` / `replace`) **đã gộp vào `henry/develop`** ở thư mục này, chưa
+  push. Spec / plan trong thư mục này giờ là bản chuẩn; worktree `../salona-booking-dot1` còn đó, chưa xoá. Ví dụ
+  hỏi chen lượt 2 và kịch bản eval "chuyện tiệm" đổi từ "chỗ để xe" (không có dữ liệu) sang "Chủ nhật tiệm có nghỉ
+  không?" (`455b91a`); câu chen không có dữ liệu để đợt "ghi chú tiệm" (mục Để sau).
+- Câu hỏi đang treo: duyệt plan; có đo **mốc nền eval** (Azure, mỗi kịch bản 4 lần) trên code hiện tại trước
+  khi sửa không (quyết định 7: phải hỏi).
 
-### ĐANG DỪNG Ở ĐÂY — lần thử live cuối 15/11 (server dev, Azure thật)
-Lần thử với code mới nhất: không lượt nào bị guard chặn; đúng: làm hết việc trong một tin, giờ kín do
-code báo, xưng hô "cô/chú/bác", "hấp dầu" không bị hỏi lại, khách "thôi" không bị hỏi lại. Còn **2 lỗi**:
-1. **P10 chưa có tác dụng:** "cô muốn cắt tóc thứ 4 lúc 2h chiều, giá bao nhiêu?" → bot hỏi nữ hay
-   nam (đúng) → "cắt tóc nữ" → bot chỉ báo giá, **quên đặt 2 giờ chiều thứ 4**. Luật prompt đã thêm
-   (`b27d5a3`) nhưng model không làm theo.
-2. **Giá viết dạng số máy** khi bot liệt kê nhiều dịch vụ: "100000-150000". Validator cho qua (giá vẫn
-   trong khoảng).
+### Nhánh và worktree
+| Thư mục | Nhánh | Có gì | Trạng thái |
+|---|---|---|---|
+| `salona-booking/` (thư mục này) | `henry/develop` (đã gộp `feat/booking-request-guard` 23/11) | PR #8 (dựng lại guard) đã merge 18/11 | **Dùng chung với phiên khác: không `stash` / `checkout` / `reset`.** Chưa commit ở đây: `CONTEXT.md`, `docker-compose.langfuse.yml` (v4, giống nhánh eval), các bản sao docs (spec, plan, `2026-11-18-bugfix-approach.md`, `agent-architecture*.html`). File của chủ dự án, đừng add: `docs/superpowers/review.md`, `image.png`, `scripts/terminal_chat.py` |
+| `../salona-booking-evals/` | `feat/langfuse-evals` | `90e8b97` Langfuse v4 · `b766434` bộ eval 20 kịch bản | Chưa push |
+| `../salona-booking-dot1/` | `feat/booking-request-guard` (tách từ nhánh eval) | `ac66d6a` docs Đợt 1 · `0b28b69` giá dạng nói · `7354f05` `machine_price` · `1e04ee2` spec agent-loop · `cd2c74c` plan agent-loop | Chưa push. Sổ SDD Đợt 1: `.superpowers/sdd/2026-11-21-booking-request-and-machine-price/` (có `task-3-wip.patch` của Task 3 đã bỏ) |
 
-**Chủ dự án cần chọn một** (đã hỏi, chưa trả lời):
-- **(1)** sửa P10 bằng code: lượt 1 vẫn gọi agent Đặt lịch, lỗi `service_unclear` thì code mở phiên
-  chờ ghi giờ khách xin; lượt sau dịch vụ rõ thì plan có hành động "tiếp phiên đặt lịch" (guard kiểm
-  được) — đụng `dispatch.py`, agent Đặt lịch, planner (~40–60 phút + review); **cộng** mã
-  `machine_price` (số ≥ 5 chữ số không đơn vị → viết lại) và luật đọc giá trong prompt;
-- **(2)** chỉ `machine_price` + luật đọc giá, P10 để sau;
-- **(3)** dừng sửa, tổng kết, mở PR, chạy thật A/B.
+Quy ước giữ nguyên: luồng nhánh việc → `henry/develop` → `main`, không commit thẳng `main`; commit message
+tiếng Anh, ngắn; pytest **một lệnh một lần** (`.venv/bin/python -m pytest -q`, ~4–6 phút, DB test dùng chung);
+test hỏng có sẵn duy nhất: `tests/salon/subagents/test_shop_info.py::test_parse_then_is_open_at_answers_a_relative_question`
+(phụ thuộc ngày chạy). Làm việc mới trong worktree riêng.
 
-### Làm tiếp
-1. Đọc sổ `.superpowers/sdd/2026-11-14-guard-rebuild/progress.md`, `git log --oneline -15`. Hỏi chủ
-   dự án chọn (1)/(2)/(3) ở trên; làm theo `superpowers:subagent-driven-development` (agent làm +
-   agent review lại; dùng `implementer-rules.md`, `global-constraints.md` trong thư mục sổ).
-2. Thử lại bằng server thật nếu sửa (cách chạy dưới).
-3. **Hỏi chủ dự án** rồi chạy thật kịch bản A và B (cần 2 lần đạt; đọc transcript theo anti-goals;
-   thêm câu mới vào `cases.json`):
-   - `PYTHONPATH=. .venv/bin/python scripts/test_live_10_turns.py` (**xoá sạch DB dev**);
-   - `PYTHONPATH=. .venv/bin/python scripts/test_live_10_turns.py --keep-db`.
-4. Tổng kết: liệt kê mọi dòng `Ruling:` trong sổ cho chủ dự án (kèm cái giá nếu sai), rồi mới xoá thư
-   mục sổ. `superpowers:finishing-a-development-branch` → **một** PR `feat/llm-orchestrator` →
-   `henry/develop`.
+### Đã xong từ 15/11
+- **18/11** PR #8 (`feat/llm-orchestrator`: guard planner JSON → LLM → validator) merge vào `henry/develop`.
+- **18/11** `docs/2026-11-18-bugfix-approach.md`: hướng sửa các lỗi còn lại (Fable duyệt). Phần P10 / giá đã
+  thay bởi Đợt 1 rồi thiết kế 23/11; phần Đợt 2–3 (test đồng hồ, DB test, SEC-01, PyJWT, "Dạ" lặp, 15h30) vẫn
+  dùng được.
+- **21/11 Langfuse tự dựng nâng v4** (4.83): SDK `langfuse` 5.x cần server ≥ 4.59 (v3 trả 400 khi gửi điểm
+  theo lô); MinIO dùng `cgr.dev/chainguard/minio` (Docker Hub đã gỡ `minio/minio`); ClickHouse 26.3. Stack
+  **đang tắt**, ba dòng `LANGFUSE_*` trong `.env` **đang comment**. Bật: `docker compose -f
+  docker-compose.langfuse.yml start` + bỏ comment.
+- **21/11 Bộ eval** (`evals/`, `scripts/eval_langfuse.py`): 20 kịch bản hội thoại, chấm bằng code trên dữ kiện
+  Mongo (không LLM giám khảo), dataset `salon-booking`, chạy thành Experiment; DB eval riêng `<db>_eval`. Mốc
+  `toan-bo-v4-20261121-1412`: **14/20**. Lỗi tìm được: P10 (lúc đạt lúc trượt), "mai chị muốn sơn gel" chỉ báo
+  giá, **P11** (đổi giờ khi có đề xuất chờ → "đã đổi" mà không có đề xuất mới), hai lịch một tin bị gộp, dời
+  lịch hỏi lại giờ.
+- **21–23/11 Đợt 1** (spec / plan `2026-11-21-booking-request-and-machine-price`): Task 1 (giá dạng nói trong
+  dữ kiện dịch vụ) và Task 2 (mã `machine_price`) xong, review sạch. **Dừng sau Task 2** (chủ dự án 23/11): P10 /
+  P11 làm lại theo thiết kế 23/11.
+- **23/11** Danh mục 51 lỗi đã gặp (doc trên), sơ đồ thiết kế mới (artifact + html).
+
+### Thiết kế 23/11 — vòng hỏi – gọi agent (đã chốt, CHƯA code)
+1. Mỗi tin khách: Orchestrator đọc, suy nghĩ, **tự chọn agent**.
+2. **Agent còn việc dở** (phiên chờ mở) **luôn được gọi lại** — luật cứng duy nhất, guard chặn câu rồi **ép**
+   ở lần viết lại (`tool_choice="required"`, chỉ tool của agent dở + `close_task`).
+3. Agent trả `ok` / `need_info` / `not_applicable` / `failed`; Orchestrator **hỏi gộp một câu**.
+4. Đủ thông tin → **code ghép đề xuất**: Agent Đặt lịch chỉ `hold_slot` (giữ giờ), không biết dịch vụ; bộ ghép
+   (middleware `before_model`) tạo đề xuất khi có giờ giữ + dịch vụ sẵn sàng.
+Kèm: khung lịch cố định 60 phút (thời lượng dịch vụ chỉ là ước lượng, hiện "dự kiến khoảng X"); phiên chờ và
+đề xuất cùng hạn 30 phút; khách thôi → `close_task`; hỏi 2 lần khách lờ → thôi; dịch vụ Orchestrator truyền
+khác dịch vụ đã lưu chỉ thắng khi agent Dịch vụ vừa chốt đúng nó trong lượt. Các quyết định chi tiết ghi ở mục
+**Quyết định chủ dự án** (22–29).
+
+Đã xét và rút (đừng đề xuất lại nếu không có lý do mới): gọi cả ba agent mọi lượt; trạng thái `booking` tính
+lại từ sổ lượt (bản nháp G); code tự gọi agent (router); một agent duy nhất kiểu Hachimi (để thành thử nghiệm
+riêng); bộ sinh lệnh / model thứ hai phân loại ý định.
 
 ### Cách chạy thử bằng server thật
 - `PYTHONPATH=. .venv/bin/python scripts/seed_services.py` (nạp danh mục mới), rồi
@@ -140,16 +115,14 @@ code báo, xưng hô "cô/chú/bác", "hấp dầu" không bị hỏi lại, kh�
 - Log guard: tìm `guard_rejected` / `guard_violation` trong log server (có `codes`, câu bot bị loại).
 
 ### Để sau
-- Đặt nhiều lịch một lần + giữ chỗ (đợt B). Spec cũ ở `git show
-  2a26e28:docs/superpowers/specs/2026-11-08-multi-booking-holds-design.md`, phải viết lại.
-- Các điểm nhỏ đã hoãn: xem dòng `minor (deferred)` trong sổ (Fable đã phân loại: không điểm nào chặn
-  merge). Đáng nhớ: một câu hỏi phiên chờ khách đã bỏ có thể bị hỏi lại một lần trong 10 phút nếu có
-  agent khác chạy; câu mẫu dự phòng có thể ra "Dạ … ạ. Dạ …"; giờ kín trùng giờ mở cửa thì không trả
-  lời được câu hỏi giờ mở cửa từ bối cảnh.
-- Ý tưởng chưa duyệt: guard "chỉ ghi log" để đo model tự đúng bao nhiêu; LLM đọc transcript offline để
-  đánh dấu câu nghi sai.
+- Đặt nhiều lịch một tin + giữ chỗ (đợt B, spec cũ `git show 2a26e28:docs/superpowers/specs/2026-11-08-multi-booking-holds-design.md`, phải viết lại); hai lịch một tin bị gộp, dời lịch hỏi lại giờ (eval 21/11).
+- Đợt 2–3 của `docs/2026-11-18-bugfix-approach.md`: cố định đồng hồ cho test `test_shop_info`, `TEST_DB_NAME` từ biến môi trường, câu mẫu "Dạ … ạ. Dạ …", "15h30" bị cắt, SEC-01, thay `python-jose` bằng `PyJWT`.
+- **Ghi chú tiệm cho câu hỏi chen không có dữ liệu** (chủ dự án chốt 23/11, làm **sau** plan 23/11; DB chủ dự án thiết kế sau, chưa có spec): bản đang chạy cứng khi khách hỏi chen chuyện tiệm ngoài giờ mở cửa (để xe, địa chỉ, thanh toán) hoặc hỏi về dịch vụ ngoài giá / số phút (mô tả, "có nối mi không"), vì `app/models/shop.py` chỉ có giờ / ngày nghỉ / bận-rảnh, `app/models/service.py` chỉ có tên / giá / phút, và validator loại mọi giờ / giá ngoài dữ kiện lượt. Chọn **phương án A**: chủ tiệm viết một ô "Thông tin tiệm" + mô tả ngắn từng dịch vụ ở trang admin; bot đọc mỗi lượt và trả lời từ đó; guard coi giờ / giá trong ghi chú là hợp lệ; ghi chú không có thì bot nói thật "em chưa rõ" kèm số tiệm rồi vẫn nhắc câu đang dở; dịch vụ không có trong danh mục thì nói "tiệm chưa có" thay vì hỏi lại "dịch vụ nào". Đã loại: danh sách hỏi–đáp có tìm kiếm (thừa với tiệm nhỏ), cho bot tự trả lời bằng hiểu biết chung (bịa chuyện tiệm, code không kiểm được). Spec / plan 23/11 đã đổi ví dụ và kịch bản eval "chỗ để xe" sang câu chen có dữ liệu (`455b91a`); "chỗ để xe" để dành cho đợt này.
+- Ý tưởng chưa duyệt: khai intent chung + guard kiểm đủ intent; từ Hachimi (`agentbox-eco-system`): một chỗ duy nhất cắt context, nén theo mục cố định ở ngưỡng 80%, đặt khối bối cảnh sau lịch sử để giữ prompt cache (đụng bẫy 9); thử nghiệm một agent duy nhất; nâng `langchain` 1.4.6 → 1.5.x sau khi xong đợt lớn.
+- Kịch bản eval "khách trả lời sau 15 phút" cần khoá đồng hồ trong `evals/scenarios.py`.
+- Điểm nhỏ hoãn từ đợt guard 14/11: dòng `minor (deferred)` trong sổ `.superpowers/sdd/2026-11-14-guard-rebuild/progress.md`.
 
-### Đã xây khác plan (controller quyết khi chạy plan, chi tiết trong sổ)
+### Đã xây khác plan — đợt dựng lại subagents / guard 8–15/11 (chi tiết trong sổ)
 
 - **R5** agent Đặt lịch có thêm tool `remember_next_request(iso)` để ghi rõ yêu cầu lịch kế ("3h và
   4h"), iso phải trùng kết quả `parse_time`; code không đoán "A hoặc B" thành hai lịch.
@@ -169,6 +142,9 @@ code báo, xưng hô "cô/chú/bác", "hấp dầu" không bị hỏi lại, kh�
   "Address" ở prompt Orchestrator; R15 câu mẫu nút bấm kèm câu hỏi đề xuất mới khi Orchestrator lỗi.
 
 ### Kiến trúc đã dựng (tóm tắt spec — xem chi tiết ở `docs/architech-agent.md`)
+
+> Mô tả **code đang chạy** (`henry/develop`). Thiết kế 23/11 (mục Trạng thái) sẽ đổi: phiên chờ 30 phút,
+> `hold_slot` + bộ ghép thay `propose_appointment`, guard `agent_pending` + ép tool, khung lịch cố định.
 
 - **4 agent**: Orchestrator (`create_agent` + checkpointer Mongo, thread `conversation_id`) gọi 3
   agent con như tool: Đặt lịch, Thông tin tiệm, **Dịch vụ & giá** (mới). Agent con không trạng thái,
@@ -210,6 +186,10 @@ code báo, xưng hô "cô/chú/bác", "hấp dầu" không bị hỏi lại, kh�
 1. **Subagents** (một agent chính điều phối, agent con là tool), không Handoffs (agent con sẽ tự nói
    với khách), không Router làm lõi (không trạng thái, docs không khuyên cho hội thoại nhiều lượt).
    Router bằng code chỉ ở cửa vào: nút bấm đi thẳng `apply_decision`.
+   **Ngoại lệ hẹp (chốt 23/11, chưa code — spec `2026-11-23-agent-loop-design.md` mục 6):** ở **lần viết lại**
+   của guard, khi còn agent có việc dở mà lượt chưa gọi lại, code chỉ đưa tool của các agent đó + `close_task`
+   và ép `tool_choice="required"`, **một lần mỗi lượt**. Code không đọc chữ khách để chọn agent. (Thay ngoại lệ
+   `booking_pending` của Đợt 1, đã bỏ.)
 2. Bám sát docs LangChain; chỉ tự viết phần docs không lo.
 3. Thêm agent **Dịch vụ & giá**; Hồ sơ khách / Hỏi đáp chính sách / Chuyển cho chủ tiệm để sau, và
    nếu làm thì là tool của agent đã có, không phải agent mới.
@@ -224,9 +204,12 @@ code báo, xưng hô "cô/chú/bác", "hấp dầu" không bị hỏi lại, kh�
 10. **Tool per agent**, không single dispatch; **không `create_deep_agent`**.
 11. Nén lịch sử bằng **`SummarizationMiddleware`**; bộ nhớ theo **LangGraph "Add memory"** (checkpointer
     + `MongoDBStore`), không theo Deep Agents memory.
-12. Tiệm phục vụ **từng khách một** (lịch nhuộm 2 tiếng chặn cả khách làm móng).
+12. Tiệm phục vụ **từng khách một** (lịch nhuộm 2 tiếng chặn cả khách làm móng). **Đổi 23/11 (chưa code):**
+    mọi lịch chiếm khung cố định `booking_slot_minutes` (60); thời lượng dịch vụ chỉ là ước lượng báo khách —
+    lịch 12:00 chiếm 12:00–13:00, khách sau đặt 13:00 được dù dịch vụ dài hơn (quyết định 22).
 13. Bot **được nói một con số nằm trong khoảng giá** của danh mục.
-14. Khách đã nhắc dịch vụ mà chưa rõ loại → **hỏi rõ, không đề xuất** (`service_unclear`).
+14. Khách đã nhắc dịch vụ mà chưa rõ loại → **hỏi rõ, không đề xuất** (`service_unclear`). Từ thiết kế 23/11:
+    luật này do **code** (bộ ghép) giữ, không còn trong tool của Agent Đặt lịch.
 15. **Không có tiêu chí độ trễ**.
 16. **Hiện các bước của agent con** cho khách, nhãn tiếng Việt, không tên tool kỹ thuật.
 17. **Giữ `veto`** (4 luật code chỉ hạ nhãn `decide_pending`, quét giờ / ngày / thứ trong câu khách)
@@ -247,6 +230,20 @@ code báo, xưng hô "cô/chú/bác", "hấp dầu" không bị hỏi lại, kh�
     Mongo cũ. Đã xoá: `orch_turn_timeout_seconds` (gói mới không có trần cả lượt, chỉ trần Orchestrator
     `orch_orchestrate_timeout_seconds`), provider Anthropic/Gemini (luồng chat chưa từng hỗ trợ),
     `api_key` / `verify_api_key`, các helper không ai gọi.
+
+22. **Thiết kế vòng hỏi – gọi agent** (23/11, chưa code): Orchestrator chọn agent; agent còn việc dở luôn được
+    gọi lại (guard ép); hỏi gộp một câu; thêm `not_applicable` (agent có việc dở không được trả).
+23. **Agent Đặt lịch không phụ thuộc agent Dịch vụ** (23/11): chỉ đọc giờ và `hold_slot`; **code tạo đề xuất**
+    đặt / dời (bộ ghép), agent chỉ tạo đề xuất huỷ. Mỗi agent chỉ biết thứ nó cần.
+24. **Khung lịch cố định** (23/11): xem quyết định 12. Thẻ lịch của khách và Telegram hiện "dự kiến khoảng X";
+    dịch vụ dài vẫn đặt được vào giờ cuối ngày.
+25. **Hạn 30 phút** cho cả phiên chờ và đề xuất (23/11). Quá hạn thì hết; bot không tự nhắc lại.
+26. **Khách thôi** → tool `close_task`; **hỏi 2 lần khách lờ** → thôi ép, rồi đóng việc dở (23/11).
+27. **Dịch vụ Orchestrator truyền khác dịch vụ đã lưu** chỉ thắng khi chính lượt đó agent Dịch vụ vừa chốt đúng
+    nó; không thì giữ dịch vụ cũ + log (23/11; chặn lại lỗi live run 4).
+28. Chấp nhận lọt: có đề xuất chờ, khách đổi giờ, model gắn `none` / `reject` → "đã đổi" có thể lọt; đo bằng
+    eval, **không** cho `veto` nâng nhãn (quyết định 17 giữ).
+29. Đề xuất hết hạn **không** mở lại việc dở; ghi lịch `failed` mở lại một lần, `not_approvable` thì không.
 
 ## Chốt cứng — đừng mở lại
 
