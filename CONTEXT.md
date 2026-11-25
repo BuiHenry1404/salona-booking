@@ -7,7 +7,7 @@ Lịch sử chi tiết hơn: git log, sổ SDD trong `.superpowers/sdd/` (git-ig
 | Cần gì | Đọc ở đâu |
 |---|---|
 | Đang làm gì, làm tiếp gì | Mục **Trạng thái** ngay dưới |
-| Thiết kế mới đã chốt (chưa code) | Spec `docs/superpowers/specs/2026-11-23-agent-loop-design.md` + plan `docs/superpowers/plans/2026-11-23-agent-loop.md` — trên nhánh `feat/booking-request-guard` (worktree `../salona-booking-dot1`); bản sao chưa commit trong thư mục này |
+| Thiết kế mới đã chốt (chưa code) | Spec `docs/superpowers/specs/2026-11-23-agent-loop-design.md` + plan `docs/superpowers/plans/2026-11-23-agent-loop.md` — đã gộp vào `henry/develop` (thư mục này) |
 | Sơ đồ thiết kế mới | `docs/agent-architecture-loop.html` (mở bằng trình duyệt) · artifact "Salona Agent Loop" https://claude.ai/artifact/VxN8kkXCTS1dSfg4Z8vLcQ |
 | Kiến trúc đang chạy (code hiện tại) | [`docs/architech-agent.md`](docs/architech-agent.md) — thắng spec / plan khi lệch · artifact "Salona Subagents Architecture" https://claude.ai/artifact/CCinuSWJv3LybFPAeivH39 |
 | Mọi lỗi đã gặp | Doc "Salona: Danh mục lỗi đã gặp" https://claude.ai/artifact/BY2ug9MqR8euzTb64J66xu |
@@ -29,9 +29,9 @@ Lịch sử chi tiết hơn: git log, sổ SDD trong `.superpowers/sdd/` (git-ig
 
 ## Bắt đầu phiên mới (sau `/clear`) — đọc mục này trước
 
-1. Đọc hết mục **Trạng thái** dưới đây, rồi spec + plan 23/11 (đường dẫn ở bảng trên; bản chuẩn nằm ở worktree
-   `../salona-booking-dot1`, nhánh `feat/booking-request-guard`).
-2. Kiểm nhanh: `git -C ../salona-booking-dot1 log --oneline -6`, `git -C ../salona-booking-evals log --oneline -3`,
+1. Đọc hết mục **Trạng thái** dưới đây, rồi spec + plan 23/11 (đường dẫn ở bảng trên; bản chuẩn nằm ở thư mục này,
+   nhánh `henry/develop`).
+2. Kiểm nhanh: `git log --oneline -6`, `git -C ../salona-booking-evals log --oneline -3`,
    `git status --short` ở thư mục này. So với bảng Nhánh và worktree; lệch thì tin git.
 3. **Bước hiện tại:** spec vòng 3 đã duyệt; plan viết lại (`f7c2942`) chờ Fable review → chủ dự án duyệt plan.
 4. **Chưa được** bắt đầu làm plan 23/11, chưa được chạy Azure / eval, chưa push nhánh nào — tới khi chủ dự án nói.
@@ -54,9 +54,18 @@ Lịch sử chi tiết hơn: git log, sổ SDD trong `.superpowers/sdd/` (git-ig
   Chưa dòng code nào của thiết kế mới.
 - **23/11 tối:** nhánh `feat/booking-request-guard` (gồm nhánh eval, Đợt 1 Task 1–2, spec / plan agent-loop tới vòng 5
   `a4f50a6`: `for_booking` ba giá trị `none` / `add` / `replace`) **đã gộp vào `henry/develop`** ở thư mục này, chưa
-  push. Spec / plan trong thư mục này giờ là bản chuẩn; worktree `../salona-booking-dot1` còn đó, chưa xoá. Ví dụ
+  push. Spec / plan trong thư mục này giờ là bản chuẩn; worktree `../salona-booking-dot1` và nhánh `feat/booking-request-guard` **đã xoá** (24/11); sổ SDD Đợt 1 chuyển về `.superpowers/sdd/2026-11-21-booking-request-and-machine-price/` ở thư mục này. Ví dụ
   hỏi chen lượt 2 và kịch bản eval "chuyện tiệm" đổi từ "chỗ để xe" (không có dữ liệu) sang "Chủ nhật tiệm có nghỉ
   không?" (`455b91a`); câu chen không có dữ liệu để đợt "ghi chú tiệm" (mục Để sau).
+- **24/11 — BƯỚC HIỆN TẠI:** chủ dự án chốt đổi chỗ lưu việc dở: **BookingState trong state của graph
+  (checkpointer)** thay phiên chờ Mongo; code ghi, Orchestrator chỉ đọc (cách A); giữ nút Đồng ý / Không nhưng lần
+  bấm cập nhật BookingState bằng cùng hàm với tin gõ chữ. Vòng hỏi – gọi agent và mọi hành vi của spec 23/11 giữ
+  nguyên. Spec `docs/superpowers/specs/2026-11-24-booking-state-design.md` (chưa commit; Fable review vòng 1 đã đưa
+  vào) **chủ dự án đã duyệt** (24/11, sau 3 vòng Fable; thêm: câu hỏi của việc chỉ hỏi thông tin cũng được nhớ và nhắc,
+  từ chối lịch đầu vẫn đề xuất lịch kế, sửa `veto` cho ca chỉ đổi dịch vụ). Plan mới
+  `docs/superpowers/plans/2026-11-24-booking-state.md` (14 task, thay plan `2026-11-23-agent-loop.md`) đang Fable
+  review → chủ dự án duyệt và chọn cách chạy. Spec, plan, `CONTEXT.md` **chưa commit**; plan cần chúng được commit vào
+  `henry/develop` trước khi tạo worktree `../salona-booking-state` (nhánh `feat/booking-state`). Quyết định 19 và hàng "Phiên chờ" của bảng Chốt cứng sẽ đổi theo spec này.
 - Câu hỏi đang treo: duyệt plan; có đo **mốc nền eval** (Azure, mỗi kịch bản 4 lần) trên code hiện tại trước
   khi sửa không (quyết định 7: phải hỏi).
 
@@ -65,7 +74,6 @@ Lịch sử chi tiết hơn: git log, sổ SDD trong `.superpowers/sdd/` (git-ig
 |---|---|---|---|
 | `salona-booking/` (thư mục này) | `henry/develop` (đã gộp `feat/booking-request-guard` 23/11) | PR #8 (dựng lại guard) đã merge 18/11 | **Dùng chung với phiên khác: không `stash` / `checkout` / `reset`.** Chưa commit ở đây: `CONTEXT.md`, `docker-compose.langfuse.yml` (v4, giống nhánh eval), các bản sao docs (spec, plan, `2026-11-18-bugfix-approach.md`, `agent-architecture*.html`). File của chủ dự án, đừng add: `docs/superpowers/review.md`, `image.png`, `scripts/terminal_chat.py` |
 | `../salona-booking-evals/` | `feat/langfuse-evals` | `90e8b97` Langfuse v4 · `b766434` bộ eval 20 kịch bản | Chưa push |
-| `../salona-booking-dot1/` | `feat/booking-request-guard` (tách từ nhánh eval) | `ac66d6a` docs Đợt 1 · `0b28b69` giá dạng nói · `7354f05` `machine_price` · `1e04ee2` spec agent-loop · `cd2c74c` plan agent-loop | Chưa push. Sổ SDD Đợt 1: `.superpowers/sdd/2026-11-21-booking-request-and-machine-price/` (có `task-3-wip.patch` của Task 3 đã bỏ) |
 
 Quy ước giữ nguyên: luồng nhánh việc → `henry/develop` → `main`, không commit thẳng `main`; commit message
 tiếng Anh, ngắn; pytest **một lệnh một lần** (`.venv/bin/python -m pytest -q`, ~4–6 phút, DB test dùng chung);
