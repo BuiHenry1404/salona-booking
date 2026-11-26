@@ -1,413 +1,890 @@
-# BookingState: bản nháp đặt lịch nằm trong state của cuộc chat, thay phiên chờ
+# Native Orchestrator HITL, booking state và ba subagent stateless
 
-Ngày 24/11/2026. Chủ dự án chốt qua brainstorming 24/11 (mục Quyết định). **Sửa** spec
-`2026-11-23-agent-loop-design.md` (gọi tắt "spec 23/11"): giữ nguyên **hành vi** đã chốt ở đó, thay **chỗ lưu**
-việc dở từ phiên chờ Mongo (`waiting_sessions`) sang một trường `booking` trong state của graph (checkpointer). Spec
-23/11 vẫn là nguồn cho mọi phần spec này không nhắc tới; chỗ nào hai bên lệch thì **spec này thắng** (bảng Ánh xạ).
-Plan `2026-11-23-agent-loop.md` phải viết lại sau khi spec này được duyệt. Review Fable vòng 1 (13 điểm), vòng 2 (8 điểm) và vòng 3 (4 điểm), đối
-chiếu code và langchain 1.4.6 / langgraph 1.2.16, đã đưa vào.
+Ngày 24/11/2026. Viết lại ngày 26/11/2026 sau khi kiểm chứng bằng spike gọi model API thật.
 
-Không nhầm với `2026-11-23-booking-state-design.md` (bản nháp đã bỏ: `booking` tính lại từ sổ lượt, guard ép tool).
+Đây là spec authoritative cho booking agent. Spec này thay phần “việc dở”, booking state, Proposal validation/creation,
+Proposal confirmation và câu hỏi chen của `2026-11-23-agent-loop-design.md`. Khi hai tài liệu khác nhau, tài liệu
+này thắng.
 
-## Vì sao
+Các bất biến an toàn từ thiết kế cũ vẫn giữ nguyên 100%:
 
-Chủ dự án thấy hệ thống cứng khi khách hỏi chen, và muốn **một thứ duy nhất** để Orchestrator nhìn vào là biết
-lịch đang đặt có gì, còn thiếu gì, rồi tự hỏi khách hoặc gọi agent. Spec 23/11 chỉ cho Orchestrator các dòng rời
-theo từng agent ("agent Đặt lịch chờ giờ", "agent Dịch vụ chờ nữ / nam"); nó phải tự ghép mới biết cả lịch thiếu gì.
+- lịch chiếm khung cố định `settings.booking_slot_minutes` (hiện là 60 phút);
+- `slot_keys` + partial unique index `{status: "booked"}` là hàng rào conflict cuối;
+- chỉ `apply_decision` được đi tới `ProposalService.approve`;
+- `apply_decision` và `salon_turns` nằm trong cùng Mongo transaction;
+- AST Write Fence tiếp tục chặn đường ghi Appointment trái phép;
+- factual validators `unknown_time`, `unknown_price`, `wrong_service`, `machine_time`, `foreign_script` không bị
+  nới lỏng.
 
-## Quyết định chủ dự án 24/11
+Spike `scripts/native_interrupt_spike.py` đã chứng minh flow chính với model API thật và native LangGraph
+`interrupt()`. Spike chỉ là bằng chứng kiến trúc: nó dùng fixture + `InMemorySaver`, không phải production code và
+không thay các release gate ở §14.
 
-1. **Dùng BookingState lưu trong checkpointer** để Orchestrator biết còn thiếu gì (không dùng "bảng hiển thị dựng
-   từ phiên chờ").
-2. **Giữ nút Đồng ý / Không trên màn hình; bỏ đường tắt phía sau**: lần bấm nút cập nhật BookingState bằng cùng
-   một hàm với tin gõ chữ. Nút vẫn không gọi model (quyết định 20 của CONTEXT giữ nguyên).
-3. **Cách A: code ghi BookingState, Orchestrator chỉ đọc.** Model không gõ mã dịch vụ, ngày, giờ vào state; code
-   chép từ kết quả tool của agent. Orchestrator chỉ **khai** ý nó hiểu qua tham số (dưới).
-4. Câu chen không có dữ liệu (chỗ để xe, mô tả dịch vụ, dịch vụ tiệm không làm): **đợt "ghi chú tiệm"**, làm sau,
-   không thuộc spec này (CONTEXT mục Để sau).
-5. **Câu hỏi lại của việc chỉ hỏi thông tin cũng được nhớ và nhắc** (khách hỏi "cắt tóc bao nhiêu", bot hỏi "nữ hay
-   nam"): như spec 23/11, tối đa 2 lần nhắc (mục 5).
-6. **Hai lịch một tin, khách từ chối lịch đầu → lịch kế vẫn được đề xuất** (mục 3, bảng Sau quyết định).
-7. **Sửa luôn lỗi "đổi sang nhuộm, vẫn 2 giờ nha" bị `veto` chặn** (mục 2, `decide_pending`).
+## 1. Intent
 
-## Mục tiêu
+Hệ thống giữ kiến trúc **1 Orchestrator + 3 specialist agents**:
 
-1. Mỗi lần gọi model, Orchestrator thấy **một khối "Booking draft"**: từng ô đã có / còn thiếu, đang chờ khách gì.
-2. Khách hỏi chen không làm mất bản nháp; không agent nào bị ép đọc câu chen như câu trả lời (như spec 23/11).
-3. Mọi phép đổi `booking` nằm trong **một module thuần** (mục 3); mọi đường (gõ chữ, nút bấm, đầu lượt, câu mẫu khi
-   lỗi) gọi chung module đó. Tool không bao giờ ghi `booking`.
-4. Xoá hẳn phiên chờ Mongo: collection, model, repository, service, mọi chỗ đọc `snapshot.sessions`.
-5. Mục tiêu eval của spec 23/11 giữ nguyên (chấm chặt 4/4).
+- Orchestrator nắm toàn bộ mạch chat, `booking_intent` và Proposal pending của thread.
+- Orchestrator là agent loop thật: model tự reasoning, gọi một hoặc nhiều specialist tools, đọc kết quả rồi phát
+  structured `TurnOutcome` cuối lượt.
+- `service`, `appointment`, `shop_info` là các agent riêng nhưng stateless. Chúng chỉ giải quyết nhiệm vụ được giao,
+  không sở hữu conversation state và không quyết định state transition.
+- Outer `SalonGraph` bao quanh Orchestrator agent loop, là graph duy nhất sở hữu checkpointer và native HITL
+  interrupt.
 
-## Không làm
+Mục tiêu là để khách có thể nói tự nhiên, kể cả hỏi chen khi đang đặt lịch hoặc đang có Proposal chờ, mà không làm
+mất booking draft và không cho model tự bịa hard facts.
 
-Như spec 23/11, cộng: ghi chú tiệm (quyết định 4).
+## 2. Goals, non-goals và anti-goals
 
-## Anti-goals
+### 2.1 Goals
 
-- Hai nơi cùng giữ việc dở (state **và** phiên chờ).
-- Model tự gõ id dịch vụ / ISO vào state (bẫy LLM-22, lý do bỏ `service_ids` ở vòng 4).
-- `booking` trở thành nguồn sự thật cho lịch hay đề xuất: lịch và đề xuất **vẫn chỉ ở Mongo**.
-- Code đọc chữ khách để đoán ý (bẫy 21).
-- Các anti-goal của spec 23/11.
+1. Một `booking_intent` JSON duy nhất trong checkpoint theo `thread_id`; không còn bảng draft/session rời.
+2. Orchestrator nhìn full chat history + neutral booking context, tự chọn đúng specialist và tự quyết định semantic
+   transition cuối lượt.
+3. Ba specialist luôn `checkpointer=False`, chỉ nhận `request` ngắn và không đọc lịch sử dài.
+4. Hard facts chỉ đến từ successful domain ToolMessages hoặc MongoDB; model chỉ chọn short evidence refs.
+5. Proposal được tạo/recover deterministic ở Mongo, sau đó outer graph mới phát native interrupt.
+6. Câu hỏi chen resume interrupt bằng `action="message"`, được Orchestrator trả lời, rồi Proposal tiếp tục chờ bằng
+   interrupt mới.
+7. Nút Proposal (`Đồng ý/Chọn giờ khác/Không đặt` hoặc `Hủy lịch/Không hủy`) đi deterministic path, không gọi
+   model.
+8. Booking intent tự hết hiệu lực sau đúng 30 phút không hoạt động trong thread.
 
-## Ràng buộc
+### 2.2 Non-goals
 
-Như spec 23/11. **Đổi** trong CONTEXT: quyết định 19 ("Phiên chờ ở Mongo") → bản nháp ở state của graph; bảng Chốt
-cứng hàng "Checkpoint" thêm "bản nháp đặt lịch sống trong checkpoint; lịch và đề xuất vẫn đọc từ DB"; hàng "Phiên
-chờ" bỏ. State chỉ mang JSON thuần (`app/agents/checkpoint.py` điều 3; `orchestrator/state.py:1-8`): `booking` là
-`dict`, mọi mốc giờ là `{"iso", "spoken"}`. Agent con vẫn `checkpointer=False`.
+- Không thêm memory cho specialist.
+- Không cho specialist gọi `interrupt()` hoặc cập nhật parent state.
+- Không thay Proposal Mongo bằng interrupt checkpoint; hai thứ có vai trò khác nhau.
+- Không dùng model summary làm service ID, ISO, target ID, Proposal ID, price hoặc TTL.
+- Không giải quyết nhiều booking intent độc lập song song trong cùng thread; chỉ một current intent + queue tuần tự.
+- Không thêm distributed lock toàn turn trong đợt này.
 
-## Approaches đã xét
+### 2.3 Anti-goals
 
-| Phương án | Kết quả |
+- Không khôi phục `waiting_sessions`, `BookingDraft`, booking facts reducer, cursor hoặc `fold()`.
+- Không ép ReplyPlan (`plan_missing`, `missing_question`, `repeat`).
+- Không thêm vòng phạt `agent_pending`, `booking_pending` hoặc `tool_choice="required"`.
+- Không khóa toàn bộ appointment specialist khi Proposal pending; inquiry availability/lịch hiện tại vẫn được phép.
+- Không dùng prebuilt `HumanInTheLoopMiddleware` để cho người dùng sửa trực tiếp ISO/tool arguments.
+- Không diễn giải `hold_slot` thành reservation bền hoặc Appointment đã được đặt.
+
+## 3. Approaches
+
+### 3.1 Đã bỏ: facts reducer + `fold()`
+
+Subagent phát booking facts, reducer hợp nhất song song, cursor đánh dấu rồi `fold()` vào draft. Phương án này giữ
+provenance tốt nhưng tạo quá nhiều lớp và làm state transition khó theo dõi. Orchestrator hiện đã có đủ context để
+phát một quyết định semantic duy nhất cuối lượt, nên không dùng.
+
+### 3.2 Đã bỏ: subagent/wrapper ghi parent state
+
+Cho specialist trả `Command(update=booking_intent)` làm code ngắn hơn nhưng phá single-writer, gây xung đột khi
+service và appointment chạy song song, đồng thời làm specialist chịu trách nhiệm conversation state. Không dùng.
+
+### 3.3 Đã bỏ: interrupt bên trong appointment agent
+
+Subgraph interrupt sẽ propagate lên parent và cả parent node lẫn subgraph node chạy lại khi resume. Điều này làm
+side effects, history và ownership khó kiểm soát. Specialist vẫn stateless; HITL thuộc outer Orchestrator graph.
+
+### 3.4 Chọn: Orchestrator `TurnOutcome` + deterministic controller + outer native interrupt
+
+Orchestrator reasoning và gọi specialist trong agent loop. Structured `TurnOutcome` chỉ mô tả semantic intent và
+tham chiếu evidence. `BookingIntentController` validate/apply đúng một lần. `ProposalValidator` kiểm lại toàn bộ dữ kiện
+với DB rồi `ProposalService.create_from_intent` tạo Proposal idempotent. Outer graph checkpoint Proposal payload rồi mới
+gọi `interrupt()`. Cách này giữ đúng 1+3, một state writer và native LangGraph lifecycle.
+
+## 4. Ownership và graph topology
+
+### 4.1 Checkpointer ownership
+
+- Chỉ outer `SalonGraph` compile với `MongoDBSaver`.
+- Outer graph gắn trực tiếp Orchestrator `create_agent(checkpointer=None)` làm compiled subgraph. Agent loop kế
+  thừa `MongoDBSaver` để checkpoint từng superstep và stream tool events qua `astream_events`. Middleware và
+  fallback khi timeout vẫn dùng các checkpoint này. `TurnStartMiddleware` dùng `broken_message_ids` dọn tool call dở.
+- `service`, `appointment`, `shop_info` được dựng với `checkpointer=False`.
+- Không specialist nào đọc/ghi `SalonState`, gọi `interrupt()` hoặc giữ continuation memory.
+
+### 4.2 Ordinary turn
+
+```text
+HumanMessage
+    -> turn_entry: reset turn fields, reconcile Mongo, apply semantic TTL
+    -> Orchestrator create_agent loop
+         sees: full messages + neutral booking_intent + pending Proposal projection
+         tools:
+           service_task(request)
+           appointment_task(request)
+           shop_info_task(request)
+           decide_pending(...)       # deterministic control tool, không phải subagent
+         -> final TurnOutcome
+    -> TurnCommitMiddleware / BookingIntentController
+    -> ProposalValidator (read-only DB checks)
+    -> ProposalService.create_from_intent (idempotent Mongo write)
+    -> FactualReplyGuard
+    -> pending Proposal?
+         no  -> END
+         yes -> prepare_approval -> approval_gate -> interrupt()
+```
+
+### 4.3 Resume turn
+
+```text
+Command(resume={interrupt_id: {action: "message", ...}})
+    -> approval_gate returns validated resume payload
+    -> turn_entry: reset turn fields, reconcile Mongo, apply semantic TTL
+    -> append exactly one trusted HumanMessage
+    -> Orchestrator agent loop and normal reply path
+    -> pending Proposal? (no -> END, yes -> prepare_approval -> new interrupt())
+
+Command(resume={interrupt_id: {action: "approve|reject|change_time", ...}})
+    -> approval_gate returns validated resume payload
+    -> turn_entry: reset turn fields, reconcile Mongo, apply semantic TTL
+    -> expired/terminal Proposal? (yes -> stale -> END)
+    -> deterministic decision node
+    -> apply_decision + BookingIntentController.after_decision
+    -> END, collect new time, or next Proposal interrupt
+```
+
+`turn_entry` dùng chung cho ordinary và resumed turn. Sau khi `interrupt()` trả resume payload, entry reset
+`booking_committed_turn_id`, `booking_commit_result`, `booking_control_result`, `guard_rewrites` và các turn-scoped
+keys khác, rồi reconcile Mongo và áp semantic TTL bằng trusted `asked_at` trước khi route theo action (§9.4).
+
+`change_time` trong sơ đồ chỉ có trong allowlist của Proposal `book|move`; Proposal `cancel` chỉ nhận
+`approve|reject`.
+
+Orchestrator agent loop và outer workflow không phải hai supervisors. Orchestrator là reasoning/controller model;
+outer graph chỉ điều khiển persistence, deterministic commit, guard và HITL lifecycle.
+
+## 5. State và schemas
+
+State và checkpoint chỉ chứa JSON thuần. Thời gian dùng `{"iso": ..., "spoken": ...}`.
+
+### 5.1 `SalonState`
+
+```python
+class SalonState(AgentState[dict]):
+    booking_intent: NotRequired[Optional[dict]]
+    last_customer_at: NotRequired[Optional[str]]
+
+    # turn-scoped
+    booking_committed_turn_id: NotRequired[Optional[str]]
+    booking_control_result: NotRequired[Optional[dict]]
+    booking_commit_result: NotRequired[Optional[dict]]
+
+    # derived UI projection; không phải source of truth
+    proposal_interrupt_payload: NotRequired[Optional[dict]]
+```
+
+Proposal thật vẫn nằm ở Mongo. `proposal_interrupt_payload` chỉ phục vụ UI/interrupt; mọi resume re-read Proposal
+theo `(user_id, thread_id, proposal_id)`.
+
+### 5.2 `booking_intent`
+
+```python
+{
+    "intent_id": str,
+    "kind": "book" | "move" | "cancel",
+    "service_ids": list[str],  # move: [] nghĩa là giữ dịch vụ/thời lượng lịch đích
+    "service_wanted": bool,
+    "day": {"iso": str, "spoken": str} | None,
+    "held": {"iso": str, "spoken": str} | None,
+    "target_id": str | None,
+    "previous_at": {"iso": str, "spoken": str} | None,
+    "next_requests": list[dict],
+    "status": "collecting" | "proposal_pending",
+    "blocked_by_proposal_id": str | None,
+    "asks": list[
+        "service" | "day" | "time" | "which_appointment" | "part_of_day" | "week"
+    ],
+    "opened_turn_id": str,
+    "progress_turn_id": str,
+    "expires_at": str,
+}
+```
+
+`intent_id` derive deterministic từ `user_id + thread_id + origin_turn_id + mutation_ordinal`. Queue giữ nguyên
+ID khi promote. Retry cùng turn không sinh ID mới.
+
+Mỗi phần tử `next_requests` là một `QueuedBookingRequest`, không phải `BookingMutationDict` chưa xử lý:
+
+```python
+class QueuedBookingRequest(TypedDict):
+    intent_id: str
+    kind: Literal["book", "move", "cancel"]
+    service_ids: list[str]
+    service_wanted: bool
+    day: Optional[dict]
+    held: Optional[dict]
+    target_id: Optional[str]
+    previous_at: Optional[dict]
+    asks: list[str]
+    opened_turn_id: str
+    progress_turn_id: str
+    expires_at: str
+```
+
+Queue item là snapshot đã resolve evidence và validate đầy đủ, không chứa `transition`, refs, nested queue,
+`status` hoặc `blocked_by_proposal_id`. Khi promote, controller thêm envelope active
+`next_requests=<phần còn lại>`, `status="collecting"`, `blocked_by_proposal_id=None`; không resolve lại refs cũ.
+
+`missing(intent)` là hàm thuần:
+
+- `book`: cần `held`; nếu `service_wanted=True` cần ít nhất một service ID;
+- `move`: cần target, previous time và held; service mới là tùy chọn. `service_ids=[]` giữ nguyên dịch vụ và thời
+  lượng của lịch đích, kể cả khi intent được park hoặc promote từ queue;
+- `cancel`: cần target và previous time; không cần held.
+
+`asks` do code derive; model và specialist không ghi.
+
+### 5.3 Orchestrator `TurnOutcome`
+
+```python
+EvidenceRef = Annotated[
+    str,
+    Field(pattern=r"^(svc|day|hold|tgt)_[a-z0-9]{4,8}_[1-9][0-9]*$"),
+]
+
+
+class BookingMutationDict(TypedDict):
+    transition: Literal["open", "continue", "replace"]
+    kind: Literal["book", "move", "cancel"]
+    service_wanted: bool
+    service_action: Literal["keep", "set", "add", "clear"]
+    service_refs: list[EvidenceRef]
+    appointment_refs: list[EvidenceRef]
+
+
+class BookingDecisionDict(TypedDict):
+    action: Literal["keep", "apply", "clear"]
+    mutations: list[BookingMutationDict]
+    clear_reason: Optional[Literal["customer_cancelled", "customer_paused"]]
+
+
+class TurnOutcomeDict(TypedDict):
+    reply: str
+    booking: BookingDecisionDict
+```
+
+Cross-field rules:
+
+- `keep`: `mutations=[]`, `clear_reason=None`;
+- `clear`: `mutations=[]`, `clear_reason` bắt buộc;
+- `apply`: có ít nhất một mutation, `clear_reason=None`;
+- mutation đầu dùng `open|continue|replace` theo active intent;
+- `continue`: chỉ mutation đầu, cần active intent cùng kind;
+- `replace`: chỉ mutation đầu; bỏ current intent rồi mở intent mới;
+- mọi mutation sau bắt buộc `transition="open"`; code dựng một request trắng độc lập rồi enqueue, không kế thừa
+  current intent hay queue item trước;
+- `book`: `service_wanted=False` khi và chỉ khi `service_action="clear"`. Nếu khách muốn dịch vụ nhưng
+  `service_task` trả `need_info` và chưa có `svc_*`, `open|replace` dùng `keep` với refs rỗng, khởi tạo
+  `service_ids=[]` và derive `asks` có `service`;
+- `move`: `service_wanted=False`, nhận `keep|set|add` theo §7.1;
+- `cancel`: `service_wanted=False`, `service_action="clear"`, `service_refs=[]`;
+- mỗi mutation nhận tối đa một successful `hold_*`.
+
+Orchestrator dùng `ToolStrategy(TurnOutcomeDict)`. Kết quả hợp lệ là plain dict; internal response-format
+AIMessage/ToolMessage bị strip trước khi lưu conversation history.
+
+### 5.4 Native resume schema
+
+```python
+class ProposalInterruptResume(TypedDict):
+    action: Literal["approve", "reject", "change_time", "message"]
+    client_message_id: str
+    message: NotRequired[str]  # bắt buộc và non-empty khi action="message"
+```
+
+Resume schema không nhận Proposal ID thay thế, service ID, ISO, target ID hoặc price.
+
+## 6. Specialist contract
+
+### 6.1 Public tools
+
+Orchestrator thấy đúng ba subagent tools:
+
+```text
+service_task(request)
+appointment_task(request)
+shop_info_task(request)
+```
+
+Public schema không có `purpose`, `mode`, `continue_session`, service ID, appointment ID hoặc ISO. Các deterministic
+control tools như `decide_pending` không được tính là subagent.
+
+Mỗi adapter:
+
+1. dựng specialist mới với `checkpointer=False`;
+2. gửi đúng một HumanMessage chứa short request + domain context cần thiết;
+3. giữ model summary để Orchestrator đọc;
+4. giữ raw successful domain ToolMessages trong plain-dict artifact;
+5. dựng short evidence refs cho artifact;
+6. không đọc/ghi `booking_intent`, không tạo Proposal và không phát parent state patch.
+
+Model summary không phải hard evidence. Chỉ raw tool artifact/DB item được short ref trỏ tới mới có thể ghi state.
+
+### 6.2 Service
+
+Service specialist chỉ tra catalog, price và duration. `svc_*` chỉ được dựng từ successful catalog result. Inquiry
+artifact vẫn ground reply nhưng không đổi booking state nếu `TurnOutcome.booking.action="keep"`.
+
+### 6.3 Shop info
+
+Shop specialist chỉ đọc opening hours, closed days và current shop status. Nó không có mutation tool và không bao
+giờ thay đổi `booking_intent`.
+
+### 6.4 Appointment
+
+Appointment specialist có thể parse time, tìm slot, xem lịch khách, chọn target và gọi `hold_slot`. Nó không tạo
+Proposal/Appointment và không gọi interrupt.
+
+Contract phân biệt effect phải rõ trong `request`:
+
+- booking/change với giờ cụ thể: request phải nói rõ **HOLD exact requested slot**;
+- inquiry: request nói rõ **check availability only**;
+- câu mơ hồ kiểu “check or hold” không được coi là hold evidence.
+
+Đây không phải enum mới trong tool schema. Orchestrator vẫn truyền một `request` tự nhiên; specialist/domain artifact
+quyết định kết quả thật. Nếu Orchestrator giao mơ hồ và specialist chỉ trả availability, committer không được nâng nó
+thành `held`; lượt đó giữ intent và hỏi/điều phối lại an toàn.
+
+`hold_slot` chỉ là successful availability validation tại một ISO cụ thể. Nó không phải reservation bền và không
+được dùng để nói “đã giữ chỗ” với khách.
+
+### 6.5 Xem và hủy lịch hiện có
+
+`appointment_task` cũng sở hữu việc đọc lịch sắp tới và xác định target để dời/hủy. Nó chỉ đọc Appointment; việc
+tạo cancel Proposal vẫn qua `ProposalValidator` và `ProposalService.create_from_intent`, việc hủy thật vẫn chỉ đi qua
+`apply_decision`.
+
+#### Chỉ xem lịch
+
+Với câu như “Chị có lịch nào?” hoặc “Cho chị xem lịch đã đặt”:
+
+1. Orchestrator gọi `appointment_task(request="List the customer's upcoming booked appointments; read only")`.
+2. Specialist query theo trusted `user_id`, chỉ trả Appointment `status="booked"` có `start_at >= now`.
+3. Successful raw artifact ground danh sách trả lời; `TurnOutcome.booking.action="keep"`.
+4. Không mở `booking_intent`, không tạo Proposal và không thay đổi Proposal đang pending.
+
+#### Yêu cầu hủy
+
+Với câu có ý định hủy, specialist resolve target từ lịch `booked` của chính khách và current request:
+
+- không có lịch phù hợp: trả read result rỗng/not-found; Orchestrator báo không tìm thấy, không mở intent;
+- đúng một lịch phù hợp: tự chọn lịch đó, phát một `tgt_*` evidence và Orchestrator mở/continue cancel intent;
+- từ hai lịch phù hợp trở lên: không tự chọn, không phát `tgt_*`; Orchestrator mở/giữ cancel intent với
+  `asks=["which_appointment"]` và hỏi bằng các lựa chọn grounded;
+- lượt kế khách chọn một lựa chọn: gọi lại `appointment_task`; specialist re-read DB rồi mới phát `tgt_*`.
+
+Quy tắc “đúng một lịch” áp dụng cả khi khách chỉ nói “Hủy lịch giúp chị”: nếu toàn bộ tập lịch sắp tới chỉ có một
+Appointment thì tự chọn; nếu có nhiều hơn một thì luôn hỏi. Model không được chọn ngầm lịch gần nhất.
+
+`tgt_*` chỉ được code dựng từ successful own-appointment lookup và chứa snapshot tối thiểu:
+
+```python
+{
+    "appointment_id": str,
+    "previous_at": {"iso": str, "spoken": str},
+    "status": "booked",
+    "service_ids": list[str],
+}
+```
+
+Ownership không nằm trong model payload: adapter gắn ref chỉ vì repository query đã scope bằng trusted `user_id`.
+ID do model gõ, lịch của user khác, lịch quá khứ hoặc lịch không còn `booked` không tạo `tgt_*`.
+
+Cancel mutation dùng `kind="cancel"`, `service_wanted=False` và `service_action="clear"`. Khi chờ khách chọn
+giữa nhiều lịch, `appointment_refs=[]` hợp lệ để mở hoặc giữ intent ở `status="collecting"`. `target_id` và
+`previous_at` đều rỗng, `asks=["which_appointment"]`. Controller dừng trước `ProposalValidator`.
+
+Khi xác định được lịch, mutation dùng `appointment_refs=[tgt_ref]`. Controller lấy cả `target_id` và `previous_at`
+từ đúng một `tgt_*` đã xác minh trước khi chuyển intent cho `ProposalValidator`. Cancel không nhận `hold_*` và
+không gọi `hold_slot`. Validator đọc lại target. `ProposalService.create_from_intent` chỉ tạo cancel Proposal nếu
+ownership, status và `start_at == previous_at` vẫn đúng. Nếu target mất hiệu lực, controller clear cả hai field.
+
+## 7. Deterministic commit
+
+`BookingIntentController` là nơi duy nhất chứa state transition logic. `TurnCommitMiddleware.aafter_model` commit
+final `TurnOutcome` khi không còn domain/control tool call chờ chạy. Chỉ ghi `booking_committed_turn_id` khi
+`booking_commit_result.status` là `committed|cleared|noop_keep`. Nếu marker đã bằng current `turn_id`, rewrite chỉ
+sửa `reply`. Kết quả `rejected` để marker trống, cho phép outcome sửa ref hoặc outcome sau `decide_pending` commit
+trong cùng lượt.
+
+Commit algorithm:
+
+1. Expire/reconcile intent hiện tại.
+2. Validate `TurnOutcome` schema và cross-field rules.
+3. Resolve every short ref chỉ trong current-turn artifacts.
+4. Validate toàn bộ mutations trên working copy.
+5. Multi-mutation là all-or-nothing: một mutation/ref sai thì intent cũ giữ nguyên, queue không đổi và
+   `ProposalValidator`/`ProposalService.create_from_intent` không chạy.
+6. Apply mutation đầu vào current intent. Với mỗi mutation sau, bắt buộc `transition="open"`, dựng một
+   `QueuedBookingRequest` độc lập từ blank state và current-turn evidence rồi append theo thứ tự.
+7. Derive `asks`, `progress_turn_id`, `expires_at`.
+8. Ghi một state patch.
+9. Nếu đủ dữ kiện, chạy `ProposalValidator`; hợp lệ mới gọi `ProposalService.create_from_intent`.
+10. Ghi `booking_commit_result`/`booking_control_result` plain dict để guard ground reply. Giữ decision outcome
+    và Proposal kế tiếp do `after_decision` ghi, kể cả khi final outcome có `booking.action="keep"`.
+
+Evidence ref thiếu, sai domain, stale, error hoặc từ turn cũ gây `invalid_booking_evidence`; model không được dùng
+partial facts còn lại của cùng outcome để commit.
+
+Cùng một `svc_*` có thể được tham chiếu rõ ràng ở nhiều mutation trong một lượt, ví dụ “đặt sơn gel lúc 3 giờ và
+5 giờ”. Mỗi `hold_*` chỉ được tham chiếu ở tối đa một mutation. Reuse `hold_*` làm reject toàn bộ outcome.
+
+### 7.1 Field transition matrix
+
+| Change | Required result |
 |---|---|
-| Giữ phiên chờ Mongo, chỉ in gộp thành một bảng trong context | Tác giả đề xuất; chủ dự án không chọn (quyết định 1) |
-| BookingState trong state, **Orchestrator tự ghi** bằng tool `update_booking` | Rút: model gõ id / ngày giờ, đúng loại lỗi đã gặp |
-| Code ghi ngày giờ, Orchestrator ghi dịch vụ | Rút: hai người ghi một thứ |
-| Mỗi tool tự vá `booking` qua reducer | Rút (tác giả): hai tool cùng vòng (Đặt lịch "new" + Dịch vụ "add") cho kết quả phụ thuộc thứ tự chạy |
-| **A: tool chỉ phát dữ kiện; một hàm gộp của code ghi `booking`; Orchestrator đọc** | **Chọn** |
-| Bỏ hẳn nút, khách gõ "đồng ý" | Rút (quyết định 2): khách lớn tuổi phải gõ; ghi lịch phụ thuộc model gắn nhãn |
+| `open` ở mutation đầu | Chỉ khi không có active intent; dựng intent trắng theo kind. |
+| `open` ở mutation sau | Dựng queue request trắng, độc lập; không kế thừa field nào. |
+| `continue` | Cần active intent cùng kind; field không nhắc tới giữ nguyên. |
+| `replace` | Chỉ ở mutation đầu; clear current envelope rồi áp như `open`; không kế thừa ngầm. |
+| day mới | Clear `held`; giữ service/target. |
+| held mới | Ghi day từ time evidence và thay held cũ. |
+| target mới | Ghi `target_id` + `previous_at` từ cùng `tgt_*`; refresh baseline từ dịch vụ của target đã xác minh. |
+| service `keep` | Refs rỗng. `continue` giữ lựa chọn hiện tại. `open/replace book` khi `need_info` và `service_wanted=True` bắt đầu với `service_ids=[]`, derive `asks` có `service`. `open/replace move` giữ dịch vụ/thời lượng lịch đích. |
+| service `set` | `book` hoặc `move` cần ít nhất một `svc_*`; thay toàn bộ service IDs bằng tập đã xác minh từ refs. |
+| service `add` | `book` hoặc `move` cần ít nhất một `svc_*`. Stable union với set đã resolve của intent khi `continue`; `book` mới dùng set rỗng, `move` mới hoặc đang giữ dịch vụ lịch cũ dùng `target.service_ids` đã xác minh làm baseline. |
+| service `clear` | Refs rỗng. `book` xóa service IDs và đặt `service_wanted=False`; `cancel` luôn dùng `clear`. `move` reject `clear`. |
 
-## Thiết kế
+Với `move` giữ nguyên dịch vụ, `ProposalValidator` dùng dịch vụ và `duration_minutes` của lịch đích để
+recheck, rồi `ProposalService.create_from_intent` truyền `service_ids=None` khi tạo Proposal. Khi intent đã có
+service IDs từ `set|add`, truyền toàn bộ set đó và validate thời lượng tương ứng.
 
-Đường file viết tắt từ `app/agents/salon/`.
+`ProposalValidator` chỉ đọc DB (không ghi dữ liệu); khi validation thất bại, controller chỉ clear các field mất hiệu lực:
 
-### 1. Trường `booking` trong state
+- slot invalid/conflict/quá khứ/ngoài giờ: clear `held`, giữ `day`, hỏi lại time;
+- service inactive/sai salon: bỏ đúng IDs hỏng, hỏi service nếu cần;
+- target mất/foreign/terminal hoặc previous time đã đổi: clear target + previous time;
+- nhiều lỗi: union các phép clear rồi derive lại `asks`.
 
-`SalonState.booking: NotRequired[Optional[dict]]` (`orchestrator/state.py:63`), **không** reducer (các nơi ghi —
-đầu lượt, bộ ghép, guard, `aupdate_state` — không bao giờ chung một bước của graph; tool không ghi), **không** đặt
-lại đầu lượt. Khai cùng `open_questions: dict` (mục 5), `last_customer_at: str`, `booking_folded: int` và `decision_folded: bool` (khoá không khai trên `SalonState` bị bỏ). `None` = không có bản nháp. Mỗi khách một bản nháp.
+### 7.2 Parallel and mixed calls
 
-| Khoá | Nghĩa |
-|---|---|
-| `task` | lời dặn tiếng Anh của lần gọi mở bản nháp (thay `session.task`, `subagents/dispatch.py:179`) |
-| `kind` | `"book"` / `"move"` / `"cancel"` |
-| `target_appointment_id` | lịch đích khi dời / huỷ, hoặc `None` |
-| `service_wanted` | khách có muốn làm dịch vụ trong lịch này không (Orchestrator khai, mục 2) |
-| `service_ids` | dịch vụ đã chốt cho lịch |
-| `service_choice` | `{"candidates": [id], "use": "add"/"set"}` khi agent Dịch vụ đang chờ khách chọn (nữ / nam); không thì `None` |
-| `day` | ngày đã đọc được khi chưa có giờ (chuỗi `YYYY-MM-DD`, như agent Đặt lịch hiện trả) |
-| `requested_at` | giờ khách đã xin mà chưa giữ (bản nháp mở cho yêu cầu kế của "hai lịch một tin": giờ lấy từ `next_requests`) |
-| `held`, `held_turn_id` | giờ agent Đặt lịch đang giữ (`hold_slot`), lượt giữ |
-| `options`, `taken` | giờ code mời; giờ khách xin mà kín (`taken` chỉ để agent Đặt lịch đọc; **không** nạp vào `plan.taken` của lượt sau, `guard/planner.py:378`, kẻo code báo kín lại mỗi lần nhắc; xoá khi có `held`) |
-| `ask_fields`, `ask_text` | câu hỏi agent Đặt lịch để lại (`day` / `week` / `time` / `part_of_day` / `which_appointment`) |
-| `previous_at`, `retry` | giờ của đề xuất vừa bị đổi / ghi hỏng; đã mở lại một lần (spec 23/11 mục 4) |
-| `keep_time` | `true` khi bản nháp mở lại vì khách **chỉ đổi dịch vụ** (`changes="service"`): giờ `previous_at` được giữ |
-| `next_requests` | yêu cầu kế của "hai lịch một tin" (hiện ở memory phiên, `subagents/appointment/agent.py:203-212`) |
-| `proposal_id` | đề xuất của bản nháp này đang chờ khách quyết — lấy từ `ProposalFact` của lượt (bộ ghép tạo, hoặc `propose_cancel` của agent tạo) |
-| `reminders` | số lần đã nhắc lại mà bản nháp không tiến triển |
-| `opened_turn_id`, `progress_turn_id` | lượt mở; lượt gần nhất hàm gộp đổi một ô |
+Service/appointment/shop tools có thể chạy song song vì chúng chỉ trả ToolMessages. Chỉ committer ghi intent.
 
-**Còn thiếu gì** là hàm thuần `missing(booking) -> list[QuestionField]`, không lưu:
-`proposal_id` có → `[]` (đang chờ khách quyết); `service_choice` có, hoặc `kind == "book"` và `service_wanted` và
-`service_ids` rỗng → thêm `service`; `ask_fields` khác rỗng → thêm chúng; ngược lại `kind` là `book` / `move` mà
-chưa có `held` → `time` (kèm `day` nếu chưa có `day` / `requested_at`; bản nháp mở lại sau quyết định lấy `day` từ `previous_at`, nên
-chỉ hỏi giờ; `keep_time` thì **không** hỏi giờ). Thứ tự: dịch vụ → ngày → giờ → còn lại.
+Nếu model phát domain/control tool call và response-format `TurnOutcome` trong cùng AIMessage, middleware defer
+response-format trước tool edge. Lọc entry của response-format tool khỏi cả `AIMessage.tool_calls` lẫn
+`AIMessage.invalid_tool_calls` để `_patch_invalid_tool_calls` không sinh ToolMessage lỗi cho call đã defer.
+Giữ các domain/control calls để chúng chạy, rồi yêu cầu model phát final outcome mới sau khi có tool results.
 
-**Hạn 30 phút tính từ tin cuối của khách** (quyết định 6 của spec 23/11): đầu mỗi lượt (gõ chữ và nút bấm), nếu
-`now - last_customer_at >= salon_session_ttl_minutes` (đổi 10 → 30, `app/core/config.py:82`; cùng phép so `< 30` của
-`conversation_thread.py:28`) → `booking = None` và `open_questions = {}`; rồi luôn đặt `last_customer_at = now`, với `now` =
-`context.asked_at` của lượt (không gọi `now_utc()` mới). `last_customer_at` là khoá riêng của state (ISO của tin khách
-gần nhất), dùng chung cho bản nháp và câu hỏi mở (mục 5). Không còn bước "gia hạn phiên". Qua nửa đêm: cuộc chat được dùng tiếp khi lượt cuối cách chưa
-tới 30 phút (`CARRY_OVER_MINUTES`, `app/services/conversation_thread.py:21-31`), trùng đúng hạn bản nháp, nên bản
-nháp còn hạn không bao giờ mất vì đổi ngày.
+## 8. `ProposalValidator`, tạo Proposal và recovery
 
-### 2. Orchestrator khai gì (code không đoán)
+Tách rõ hai thành phần độc lập sau commit, trước factual guard:
 
-- `appointment_task(request, draft: Literal["continue", "new", "none"], service_wanted: bool)` — thay
-  `continue_session` và `service_ids` (`orchestrator/tools.py:83-100`):
-  `"continue"` tin khách trả lời / đổi bản nháp đang có; `"new"` khách bắt đầu một việc đặt / dời / huỷ khác;
-  `"none"` chỉ tra cứu (lịch của tôi, giờ trống) — **gọi rời**, agent không thấy bản nháp, kết quả không đụng tới nó,
-  và agent chỉ được dựng tool đọc (`parse_time`, `find_free_slots`, `list_my_appointments`; không `hold_slot` /
-  `propose_cancel` / `remember_next_request`, `subagents/appointment/tools.py:351-407`).
-- `service_task(request, booking_use: Literal["info_only", "add", "set"], asks_price: bool)` — là `for_booking`
-  của spec 23/11 đổi tên cho dễ hiểu (*quyết định của tác giả*): `"info_only"` = `"none"` cũ (chỉ hỏi giá / thông
-  tin), `"add"` giữ, `"set"` = `"replace"` cũ. Bỏ `continue_session`.
-- `shop_info_task(request, answers_open_question: bool)`; `service_task` và `appointment_task` cũng thêm
-  `answers_open_question: bool`, thay `continue_session` cho việc **chỉ hỏi thông tin**: `true` khi tin khách trả lời
-  câu hỏi mở agent đó để lại (mục 5) → agent thấy lại lời dặn gốc và các lựa chọn. Với `appointment_task` chỉ
-  hợp lệ khi `draft="none"`; với `service_task` chỉ khi `booking_use="info_only"`; khác đi → luật tool `bad_args`.
-- `close_task(targets: list[Literal["booking", "appointment", "service", "shop_info"]], reason:
-  Literal["customer_declined", "customer_paused"])` — như spec 23/11 mục 7: `"booking"` đóng bản nháp, ba tên còn lại
-  đóng câu hỏi mở của agent đó. Tool **không** ghi state: nó phát `CloseFact(targets)`. Vào `CONTROL_TOOLS`
-  (`shared/tool_names.py:13-15`).
-- `decide_pending(label, aside, reason, changes: Optional[Literal["time", "service", "both"]])` — thêm `changes`,
-  bắt buộc khác `null` khi `label="change"` (quyết định 7). `veto` luật 2 (`orchestrator/decide.py:161-162`: `change`
-  mà khách chỉ nhắc lại đúng giờ đề xuất → `same_time_as_pending`) **không áp khi `changes="service"`**; `"time"` /
-  `"both"` giữ như cũ. `label="change"` mà `changes` là `null` → luật tool `bad_args`; `approve` bị `veto` luật 1 hạ
-  thành `change` (`decide.py:159-160`) tính là `changes="time"`. Khai sai `"service"` (khách thật ra chỉ đồng ý) → đề xuất bị thay, bản nháp mở lại thiếu giờ,
-  bot hỏi lại giờ: tốn một câu, không ghi nhầm lịch (đúng nguyên tắc quyết định 17).
+- **`ProposalValidator`** (class riêng, chỉ đọc DB — không ghi Mongo): nhận active intent đã đủ dữ kiện và recheck toàn
+  bộ dịch vụ, lịch đích, khung giờ, quyền sở hữu, quy tắc giờ mở cửa và xung đột slot bằng DB; trả kết quả có cấu trúc
+  (`valid` kèm dữ kiện DB đã xác minh, hoặc `invalid` kèm danh sách field hỏng và 3 mốc trống gần nhất khi lỗi slot).
+- **`ProposalService.create_from_intent(...)`** (writer duy nhất trên collection `proposals`): chỉ được gọi khi
+  `ProposalValidator` trả `valid`, thực hiện tạo hoặc lấy lại Proposal theo `assembly_key` idempotent.
 
-### 3. Một module đổi `booking`
+Trình tự thực thi:
 
-Module mới `booking/state.py` (thuần, không I/O, không regex) giữ **mọi** phép đổi `booking`:
-`start_turn(booking, open_questions, last_customer_at, pending, own_proposal, nearest, now)`, `fold(booking,
-open_questions, facts, turn_id, upcoming)`, `after_decision(booking, outcome)`, `align(booking, pending,
-own_proposal, nearest)`, `missing(booking)`. `own_proposal` = đề xuất mang `booking.proposal_id` đọc từ Mongo (để biết
-trạng thái thật); `nearest` = giờ trống gần nhất, nơi gọi đọc sẵn khi cần mở lại sau `failed`. Bốn nơi gọi, không nơi nào chung
-một bước của graph: đầu lượt, bộ ghép, guard (chỉ cộng `reminders`), và `aupdate_state` của `turn/run.py`.
+1. đọc active intent đã commit;
+2. nếu thiếu field thì giữ collecting;
+3. nếu thread đã có Proposal pending chưa quyết thì không tạo Proposal khác;
+4. chạy `ProposalValidator.validate(...)` đối chiếu service, target, time, ownership, shop rules và slot conflict bằng DB;
+   nếu không hợp lệ thì controller clear field hỏng theo §7.1 và dừng;
+5. gọi `ProposalService.create_from_intent(...)` để create/get Proposal idempotent;
+6. chỉ khi Proposal tồn tại chắc chắn mới consume current request;
+7. queue rỗng thì clear intent; queue còn thì park immutable snapshot ở
+   `status="proposal_pending"`, ghi `blocked_by_proposal_id`, chưa promote.
 
-**Tool chỉ phát dữ kiện** vào `turn_facts` (reducer sẵn có, `orchestrator/state.py:39-55`):
+```text
+assembly_key = user_id + thread_id + intent_id
+             + canonical(kind, held, service_ids, target_id, previous_at)
+```
 
-| Dữ kiện mới | Ai phát | Mang gì |
-|---|---|---|
-| `CloseFact` | `close_task` | `targets`, `reason` |
-| `OpenQuestionFact` | `run_subagent` của lần gọi **chỉ hỏi thông tin** (`service_task` `info_only`, `shop_info_task`, `appointment_task` `draft="none"`) | `agent`, `status`, `answers_open_question`, và khi `need_info`: `task`, `fields`, `text`, `options` / `candidates` |
-| `DraftTimeFact` | `run_subagent` của agent Đặt lịch, khi `draft != "none"` | `mode` (`continue` / `new`), `status`, `task`, `kind`, `target_appointment_id`, `service_wanted`, `day`, `held`, `options`, `taken`, `ask_fields`, `ask_text`, `next_requests` — code trích từ ToolMessage như `extract_appointment` hiện làm (`subagents/appointment/agent.py`) |
-| `BookingServiceFact` | `run_subagent` của agent Dịch vụ, khi chốt ≥ 1 dịch vụ **và** (`booking_use != "info_only"`, hoặc `info_only` mà mọi id chốt nằm trong `booking.service_choice.candidates` — khi đó `use` lấy từ `service_choice`; luật (b) của spec 23/11) | `service_ids`, `use` |
-| `ServiceChoiceFact` | agent Dịch vụ, `booking_use != "info_only"`, trả `need_info(service)` | `candidates`, `use` |
+Proposal lưu `thread_id`, `intent_id`, `assembly_key`. Partial unique index trên `assembly_key` xử lý retry/race;
+duplicate-key path đọc lại đúng document.
 
-`not_applicable` và `failed` không phát dữ kiện bản nháp nào → `booking` giữ nguyên.
+Queue chỉ promote sau Proposal trước được `approved|rejected`. Proposal expired clear queue vì không có quyết định
+rõ ràng.
 
-**Bất biến với Mongo** (`align`; thay hai luật đối chiếu của bản nháp đầu, theo review): mỗi khách tối đa một đề
-xuất `pending` (`app/services/proposal.py:116`). Có đề xuất chờ P → `booking.proposal_id == P.id`; nếu không khớp
-(lượt bị huỷ sau khi tạo đề xuất, agent quá giờ sau `propose_cancel`, …) thì **dựng lại** bản nháp từ P (`kind`,
-`target_appointment_id`, `service_ids`, `proposal_id`; bỏ `held` / `ask_fields` / `options`). Không có đề xuất chờ
-mà `booking.proposal_id` còn → `after_decision` theo trạng thái **thật** của đề xuất đó trong Mongo; trạng thái thật
-là `pending` (đề xuất tạo trong chính lượt này, snapshot chưa tính là "chờ": `shared/context.py:213-222`) → giữ nguyên.
+### 8.1 Crash recovery
 
-**Đầu lượt** — một helper `start_turn` cho cả lượt gõ chữ (`TurnStartMiddleware.abefore_agent`,
-`orchestrator/middleware/turn_start.py:62-95`; middleware nhận thêm `db` / `holder`,
-`orchestrator/middleware/__init__.py:56`) và lượt bấm nút (`_button_turn`, `turn/run.py:441-474`, **không** chạy
-graph: đọc `aget_state` rồi gọi helper, kể cả nhánh nút cũ `:447-452`): hết hạn (mục 1) → `align` →
-`last_customer_at = asked_at`, `booking_folded = 0`, `decision_folded = false` (trừ nhánh `_continue_next`, dưới).
+Entry node của ordinary turn và interrupt resume normalize/reconcile Proposal Mongo trước khi render context.
 
-**Bộ ghép** của spec 23/11 mục 3 (middleware `abefore_model`, đặt sau `SummarizationMiddleware`, trước
-`ContextMiddleware` và `ModelCallLimitMiddleware`, `orchestrator/middleware/__init__.py:55-78`). Nó chạy trước
-**mọi** lần gọi model, kể cả lần viết lại của guard (`jump_to: "model"` quay về `before_model` đầu tiên), nên mỗi
-bước dưới đây phải **không làm gì khi không có gì mới**:
+- Crash sau Proposal insert nhưng trước checkpoint: cùng stable `intent_id`/`assembly_key` recover Proposal rồi
+  clear/park intent như bước 7 ở §8.
+- Crash sau `apply_decision` transaction nhưng trước `after_decision` checkpoint: nếu blocked Proposal trong DB đã
+  terminal, replay idempotent `after_decision` từ DB outcome; không gọi `apply_decision` lại.
+- Nếu Proposal kế tiếp đã insert với `intent_id == next_requests[0].intent_id`, acknowledge nó thay vì insert lại.
+- Pending Proposal có unrelated/mismatched `intent_id` không được tự ghép; trả invariant conflict/stale.
 
-1. Quyết định của lượt (`pending_outcome`, từ `decide_pending` hoặc từ nút) **chỉ áp một lần**: `decision_folded`
-   còn `false` → `after_decision`, đặt `true`.
-2. `fold` các dữ kiện bản nháp **chưa gộp** (`turn_facts[booking_folded:]`), theo **thứ tự cố định, không theo thứ
-   tự tool chạy**:
-   a. `CloseFact` → `booking = None` nếu có `"booking"`; xoá câu hỏi mở của các agent được nêu.
-      `OpenQuestionFact`: `need_info` → ghi / thay `open_questions[agent]`; `reminders` chỉ về 0 khi `fields` /
-      `options` / `candidates` khác câu đang mở. `ok` → xoá **chỉ khi** lần gọi có `answers_open_question=true`
-      (lần gọi rời trả lời câu chen khác không đóng câu đang mở). `failed` / `not_applicable` → giữ nguyên.
-      Ngoài ra, bất kể `booking_use`: lần gọi agent Dịch vụ `ok` chốt id nằm trong
-      `open_questions["service"].candidates` → đóng câu hỏi đó (khách trả lời "nữ" một lần là xong cả hai chỗ).
-   b. `DraftTimeFact(mode="new")` có tạo ra bản nháp (`need_info`, có `held`, hoặc lượt có `ProposalFact` huỷ) →
-      bỏ bản nháp cũ, mở bản nháp mới; đồng thời đóng `open_questions["appointment"]` (khách chọn một giờ được mời
-      trong câu hỏi mở là `draft="new"`, không phải `answers_open_question`, vì `draft="none"` không giữ được giờ). `mode="new"` mà không tạo ra gì (`ok` không `held`) → bản nháp cũ giữ nguyên.
-   c. `DraftTimeFact` còn lại → ghi các ô ngày giờ; có `held` thì xoá `ask_fields` / `options` / `taken`.
-   d. `BookingServiceFact`: `use="set"` → `service_ids` = id mới; `use="add"` → hợp với `service_ids` đang có (bản
-      nháp dời chưa có thì lấy dịch vụ của lịch đích từ `upcoming`; chưa chọn lịch đích thì coi như rỗng); xoá
-      `service_choice`. Cùng lượt có (b) thì tính trên bản nháp **mới**.
-   e. `ServiceChoiceFact` → ghi `service_choice`.
-   f. (d) hoặc (e) mà chưa có bản nháp → code mở bản nháp `kind="book"`, `service_wanted=true`, thiếu ngày giờ
-      (thay "phiên `appointment` do code mở" của spec 23/11 mục 3).
-   **Tiến triển** = một ô **khác** `ask_text` / `taken` / `reminders` đổi giá trị → `progress_turn_id
-   = turn_id`, `reminders = 0`.
-3. **Ghép đề xuất theo trạng thái** (không theo "lượt này có gì mới"): bất cứ khi nào bản nháp **không có**
-   `proposal_id`, Mongo không có đề xuất chờ, dịch vụ sẵn sàng (luật spec 23/11 mục 3), và có `held` — hoặc không
-   `held` nhưng `keep_time` và có `BookingServiceFact` mới trong lượt (khách chỉ đổi dịch vụ; dùng `previous_at`.
-   `changes` là `"time"` / `"both"` thì **không** đề xuất lại giờ cũ, chờ `held` mới) → kiểm lại giờ như
-   `hold_slot`; được → `ProposalService.create`, `proposal_id` = id, xoá `held`; không → `taken` + `options` = 3
-   giờ gần nhất, `ask_fields=["time"]`, xoá `held`. Chạy lại ở lần viết lại không làm gì, vì lần đầu đã đặt
-   `proposal_id` hoặc xoá `held`. Nhờ vậy bản nháp còn `held` từ lượt trước (lượt bị lỗi / quá giờ) được ghép ngay
-   lần gọi model đầu của lượt sau.
-   **Không tính vào hạn mức lượt:** đề xuất ghép từ `held` của lượt trước (`held_turn_id != turn_id`) không cộng
-   `proposals_created`, để khách vừa nhắn "thôi 4 giờ đi" vẫn được đề xuất mới trong lượt đó
-   (`one_proposal_per_turn`, `orchestrator/middleware/tool_rules.py:167-168`).
-   **Thay trong lượt** (spec 23/11, giữ, là ngoại lệ duy nhất của hai điều kiện trên): đề xuất có `ProposalFact`
-   trong **chính lượt này** (khách chưa thấy) được thay **đúng một lần** khi cùng lượt có `held` mới khác giờ. Ba chỗ
-   phải cùng cho phép: bước này (thay đề xuất đó thay vì bỏ qua), `hold_slot` (không trả `pending_proposal` cho đề
-   xuất của chính lượt), và `one_proposal_per_turn` (lần thay không tính).
-4. `align` với Mongo, rồi trả `{"booking", "open_questions", "booking_folded", "decision_folded", "turn_facts",
-   "proposals_created"}`.
+Mọi DB write/recover gọi `holder.mark_stale()` trước khi guard hoặc model đọc snapshot mới.
 
-**Sau quyết định** (`after_decision(booking, outcome)`): chỉ tác động khi `booking.proposal_id ==
-outcome.proposal_id`, hoặc `booking` là `None` và kết quả là `superseded` / `failed` (dựng lại từ đề xuất).
-`PendingOutcome` (`orchestrator/decide.py:175-188`) thêm `proposal_id`, `service_ids`, `target_appointment_id` nếu
-chưa có, và `changes` (từ `decide_pending`; nút bấm và `veto` hạ nhãn → `"time"`).
+## 9. Native Orchestrator interrupt
 
-| Kết quả | `booking` sau đó |
-|---|---|
-| `kept` / `clarify` | không đổi |
-| `approved` / `rejected` | `None`; còn `next_requests` → bản nháp mới cho yêu cầu kế (giữ dịch vụ của lịch đầu, như hiện nay), **cả khi khách từ chối lịch đầu** (quyết định 6) |
-| hết hạn | `None` (không mở lại, quyết định 6 spec 23/11) |
-| `superseded` vì khách đổi giờ / dịch vụ, `kind` là `book` / `move` | mở lại: `service_ids`, `kind`, `target_appointment_id` của đề xuất cũ, `previous_at`, `day` từ `previous_at`, `proposal_id=None`, `keep_time = (changes == "service")`; thiếu giờ trừ khi `keep_time` |
-| `failed` thật (giờ vừa bị người khác lấy), `kind` là `book` / `move` | mở lại như trên, `options` = giờ gần nhất, `retry=true`; đã `retry` rồi thì `None` |
-| `superseded` / `failed` của đề xuất **huỷ** | `None` |
-| `not_approvable` | theo trạng thái thật của đề xuất (`app/services/proposal.py:265`, `orchestrator/decide.py:226, 277`): còn `pending` → không đổi; mọi trạng thái khác (hết hạn, đã từ chối, đã bị thay, hỏng, không tìm thấy, lịch đích đã đổi) → `None` |
+### 9.1 Placement
 
-**Lượt bấm nút** (`_button_turn`, `turn/run.py:441-474`), hai nhánh:
+`ProposalValidator` và `ProposalService.create_from_intent` không gọi `interrupt()` trong node đã ghi Mongo.
 
-- **Không chạy graph** (nút cũ; hoặc không còn yêu cầu kế): `aget_state` → `start_turn` → `apply_decision` →
-  `after_decision` → `_write_button_thread` (`turn/run.py:389-394`) ghi `booking`, `open_questions`,
-  `last_customer_at` trong cùng `aupdate_state`.
-- **Chạy graph** (`_continue_next`, `turn/run.py:402-419, 465`): chạy khi kết quả là `approved` **hoặc `rejected`**
-  (quyết định 6) mà `booking.next_requests` khác rỗng — đọc **trước** khi `after_decision` dùng nó. Ở nhánh này code
-  nút **không ghi gì**: `TurnStartMiddleware` gọi `start_turn`, bước `align` áp quyết định (đề xuất không còn
-  `pending`) và mở bản nháp cho yêu cầu kế (`requested_at`); TurnStart đặt `decision_folded = (preset is not None)`
-  để bộ ghép không áp `pending_outcome` của nút lần hai.
+1. Orchestrator/commit/`ProposalValidator`/`ProposalService.create_from_intent`/guard hoàn tất.
+2. Outer graph thấy Proposal pending và route `prepare_approval`.
+3. `prepare_approval` re-read Proposal, dựng payload JSON và checkpoint.
+4. Node `approval_gate` gọi `interrupt(payload, response_schema=ProposalInterruptResume)` **trước mọi side effect**.
 
-`_has_next_request` (`turn/run.py:397-399`) và `protected_moments` (`orchestrator/tools.py:56-63`) đọc
-`booking.next_requests`; `button_note` (`turn/run.py:243-245`) nói `draft="continue"`. Câu báo "đã bỏ" của nút Không
-có sẵn (`guard/templates.py:272-273`).
+`approval_gate` chạy lại từ đầu khi resume; vì `interrupt()` là effect đầu tiên, replay không insert Proposal hoặc
+ghi ledger trùng.
 
-**Câu mẫu khi lỗi / chạm trần / quá giờ** (`_fallback`, `turn/run.py:352-368`; nhánh lỗi của `_continue_next`,
-`:435`): `aget_state` thấy cả dữ kiện của tool đã chạy xong mà bộ ghép chưa gộp, nhưng `aupdate_state` không giữ
-chúng. Vì vậy hai chỗ này tự gọi `fold` (thuần, không tạo đề xuất) trên `turn_facts[booking_folded:]` và ghi
-`booking` — cùng `reminders` nếu câu mẫu có câu nhắc — trong **một** `aupdate_state` sẵn có. Bản nháp có `held` mà
-chưa ghép sẽ được ghép ở lượt sau nhờ bước 3 (theo trạng thái).
+### 9.2 Payload
 
-**Tin khách chưa được trả lời** (*quyết định của tác giả*, theo review): agent con hiện chỉ nhận tin của lượt đang
-chạy (`subagents/dispatch.py:196, 396`), và lời dặn không được mang ngày giờ (`orchestrator/tools.py:46-49`). Khi
-lượt trước bị huỷ giữa chừng, agent nhận thêm các tin khách **sau câu trả lời cuối của bot** (theo thứ tự, cùng
-dưới nhãn untrusted; bỏ qua ghi chú nút bấm `BUTTON_MARK`), để "3h chiều mai" của tin bị huỷ không mất. Chỉ chuyển tin còn trong thread (`conversations` chỉ ghi lượt đã
-xong nên không làm nguồn dự phòng).
+```python
+{
+    "type": "booking_proposal",
+    "proposal_id": str,
+    "kind": "book" | "move" | "cancel",
+    "summary": str,       # dựng từ Proposal/DB facts
+    "expires_at": str,
+    "actions": list[dict],  # derive theo kind, xem dưới
+}
+```
 
-### 4. Orchestrator và agent thấy gì
+Action set là allowlist theo Proposal kind:
 
-- **Context Orchestrator** (`shared/context.py:375-384`): dòng `Waiting sessions:` thay bằng khối `Booking draft:`
-  (tiếng Anh, không câu mẫu tiếng Việt), in mỗi ô **đã có / MISSING** kèm lựa chọn, giờ đang giữ, giờ đề xuất cũ,
-  đang chờ khách gì, còn nhắc mấy lần hay đã thôi nhắc; `Booking draft: none` khi không có. Khối này có mặt ở
-  **mọi** lần gọi model. Luật "câu nhắc chỉ vào `ask` của plan lúc guard kiểm" (spec 23/11 mục 6) giữ nguyên.
-- **Agent Đặt lịch** (`render_session`, `subagents/dispatch.py:174-184`): `draft="continue"` → khối bản nháp
-  **không có dịch vụ** (`task`, ngày, `requested_at`, `held`, `options`, `taken`, `previous_at`, `next_requests`,
-  lịch đích). `"new"` / `"none"` →
-  không có khối.
-- **Agent Dịch vụ**: `booking_use != "info_only"` và có `service_choice` → danh sách ứng viên của bản nháp;
-  `answers_open_question=true` → lời dặn gốc và ứng viên của câu hỏi mở. Agent Thông tin tiệm và agent Đặt lịch
-  (`draft="none"`) cũng vậy với câu hỏi mở của mình. Còn lại không có gì.
-- Context Orchestrator thêm khối `Open questions:` (agent, đang hỏi gì, lựa chọn, còn nhắc mấy lần).
-- `RunContext.session` (`subagents/dispatch.py:118`) thành `draft: Optional[dict]`.
+- `book|move`: `approve` (“Đồng ý”), `change_time` (“Chọn giờ khác”), `reject` (“Không đặt”/“Không đổi”);
+- `cancel`: `approve` (“Hủy lịch”), `reject` (“Không hủy”); tuyệt đối không render hoặc chấp nhận
+  `change_time`.
 
-### 5. Câu hỏi mở của việc chỉ hỏi thông tin
+Payload chỉ để render/correlation. Authority là current interrupt ID + trusted user/thread context + live Proposal
+DB state.
 
-Việc đặt / dời / huỷ sống trong `booking`. Lần gọi **chỉ hỏi thông tin** mà agent phải hỏi lại (`service_task`
-`info_only` hỏi "nữ hay nam" để báo giá; `shop_info_task` hỏi "ngày nào"; `appointment_task` `draft="none"`) được
-nhớ ở `open_questions` (quyết định 5), mỗi agent tối đa một:
+### 9.3 Transport
 
-`open_questions[agent] = {"task", "fields", "text", "options" hoặc "candidates", "reminders", "opened_turn_id"}`
+Khi thread có pending interrupt, transport không gửi plain graph input. Nút và text đều dùng:
 
-- Mở / thay / đóng chỉ qua `OpenQuestionFact` và `CloseFact` trong `fold` (mục 3, bước a). Khách trả lời → Orchestrator
-  gọi lại agent với `answers_open_question=true`; agent `ok` → câu hỏi đóng.
-- Nhắc lại và hạn: cùng luật với bản nháp (mục 6; 30 phút từ `last_customer_at`). Bản nháp và câu hỏi mở cùng
-  thiếu → **một câu hỏi gộp** (nguyên tắc "gom mọi thông tin còn thiếu" của spec 23/11); trường trùng nhau (cùng hỏi
-  dịch vụ với cùng ứng viên) chỉ hỏi một lần.
-- Agent Dịch vụ có thể cùng lúc có `booking.service_choice` (dịch vụ của lịch) và một câu hỏi mở (chỉ hỏi giá); hai
-  thứ tách nhau bằng `booking_use`.
+```python
+Command(resume={interrupt_id: resume_value})
+```
 
-### 6. Guard và câu nhắc
+Transport đọc `Interrupt(id, value, response_schema)` từ graph stream/result. `client_message_id` bắt buộc và ổn
+định cho logical action. Dedupe key:
 
-Như spec 23/11 mục 6, nguồn đổi sang `booking`:
+```text
+(user_id, thread_id, interrupt_id, client_message_id)
+```
 
-- **Một** `PlanAsk` gộp `missing(booking)` + `options` / ứng viên dịch vụ **và** câu hỏi của mọi `open_questions` còn
-  nhắc (hỏi gộp một câu, thứ tự trường như spec 23/11; `fields` bỏ trùng; `PlanAsk.options` hiện là một danh sách,
-  `guard/planner.py:73-76`, đổi thành lựa chọn **theo từng trường**), thay `_opened_session` / `_earlier_session`
-  (`guard/planner.py:182-213, 340-375`). `PlanAsk.agent`, `asked_session` và luật R12 bỏ.
-- Lượt bản nháp **có tiến triển** (`progress_turn_id == turn_id`) → câu hỏi ô còn thiếu luôn được hỏi, không tính là
-  nhắc. Lượt **không** tiến triển, còn thiếu, `reminders < 2` → plan lúc guard kiểm có câu nhắc; câu được gửi có
-  câu nhắc → guard cộng `reminders` trong cùng lần ghi state, ở nhánh **nhận câu** và nhánh **câu mẫu**, không ở
-  nhánh `jump_to: "model"` (thay `asks` / `asked_sessions` và bước tăng sau `complete`). `reminders >= 2` → thôi nhắc, bản nháp **vẫn giữ**. Cổng `asks_already` giữ. Mỗi câu hỏi mở có `reminders`
-  riêng, cùng luật: lượt nó được mở / thay thì hỏi, lượt sau không được trả lời thì nhắc, tối đa 2 lần.
-- Kết thúc bằng câu mẫu / lỗi / bị huỷ: **không đóng gì** (`close_opened_in_turn` và mọi chỗ gọi bỏ,
-  `turn/run.py:365, 522, 587`, `reply_guard.py:165-167`); tiến triển đã gộp được giữ (như luật "phiên có `held`
-  không bị đóng" của spec 23/11).
-- `_valid_clocks` / `_turn_service_ids` (`guard/results.py`) thêm giờ và dịch vụ của bản nháp. Act `held` giữ.
+Server derive stable `turn_id` từ key này và reuse trusted `asked_at` đã ghi trong `salon_turns`. Retry không append
+HumanMessage, ledger event hoặc decision lần hai.
 
-### 7. Luật tool
+`run_turn` kiểm tra dedupe trong `salon_turns` trước khi kiểm tra interrupt còn current và trước khi gọi
+`Command(resume=...)`. Cùng key và cùng payload trả kết quả đã ghi, gồm interrupt mới nếu lượt trước đã phát.
+Cùng key nhưng khác payload trả conflict. Retry cùng payload khi lượt đầu còn chạy chờ kết quả của lượt đó,
+không supersede hoặc gửi thêm `Command`. Chỉ action mới qua `_supersede` rồi đọc interrupt hiện tại theo §11.4.
 
-`no_session` → `no_draft` (`draft="continue"` khi không có bản nháp) và `no_open_question`
-(`answers_open_question=true` khi agent đó không có câu hỏi mở); `close_task` mà không mục nào trong `targets` đang
-mở → `no_draft`. `must_decide_pending` áp
-cho `appointment_task` với `draft != "none"`, `service_task` với `booking_use != "info_only"` và `close_task` có `"booking"`, khi
-còn đề xuất chờ chưa quyết. Đã quyết mà đề xuất **vẫn chờ** (`kept` / `clarify`): `appointment_task(draft="new")` và
-`service_task` với `booking_use != "info_only"` bị từ chối `pending_proposal` (như `hold_slot` của spec 23/11 mục 2: không để đề xuất cũ và bản nháp mới cùng sống; muốn đổi dịch vụ của đề xuất
-thì `decide_pending(change, changes="service")`). `ContextMiddleware` hiện ẩn hẳn `appointment_task` khi đề xuất chờ
-chưa quyết (`orchestrator/middleware/context.py:109-110`) — giữ; luật trên là lưới sau nó. Từ chối `close_task` có `"booking"` cùng vòng với `appointment_task(draft="continue")`. `unknown_service` bỏ (không
-còn tham số `service_ids`).
+### 9.4 Resume behavior
 
-### 8. Xoá
+Sau khi xác thực interrupt ID và trusted user/thread, `approval_gate` trả resume payload cho `turn_entry`.
+Entry re-read Proposal tương ứng, áp expiry và reconcile theo §8.1 trước khi xử lý action. Nếu Proposal
+`pending` đã quá `expires_at`, normalize thành `expired` và clear queue bị block bởi Proposal đó. Proposal đã
+terminal giữ outcome đã ghi để recovery có thể áp `after_decision`. Clear `proposal_interrupt_payload` cũ khi
+đã consume interrupt. Nếu Proposal đã expired/terminal, button trả `stale` và `END` mà không gọi
+`apply_decision`; `action="message"` vẫn tiếp tục theo nhánh bên dưới.
 
-`app/models/waiting_session.py`, `app/repositories/waiting_session.py`, `app/services/waiting_session.py`, index
-trong `app/infrastructure/database.py`, `TurnSnapshot.sessions` (`shared/context.py:118`), `_write_session` /
-`_session` / `_session_service_ids` / `_service_state` (`subagents/dispatch.py:274-340`), `_close_sessions`
-(`turn/run.py`), docstring "Waiting sessions are NOT part of this state" (`orchestrator/state.py:10-14, 63-65`).
-Collection `waiting_sessions` trên DB dev / prod: xoá bằng một lệnh trong RUNBOOK (dữ liệu sống tối đa 30 phút,
-không cần chuyển). `evals/runner.py:38, 167-169` đọc bản nháp từ state của thread thay cho `waiting_sessions`
-(`record.waiting` thành các ô còn thiếu); `scripts/test_live_10_turns.py` cũng đọc phiên, sửa cùng.
+#### `approve`
 
-## Ánh xạ từ spec 23/11
+- gọi `apply_decision` + `after_decision` theo outcome; nhánh button chạy deterministic;
+- `approved`: trả câu xác nhận dựa trên DB. Nếu queue tạo Proposal kế tiếp, chạy `prepare_approval` rồi
+  interrupt; nếu không, `END`;
+- `failed` do slot conflict: `after_decision` khôi phục intent từ Proposal/parked snapshot thành
+  `status="collecting"`. Giữ `service_ids`, `target_id`, `previous_at`, `day` và `next_requests`. Clear `held` và
+  `blocked_by_proposal_id`, đặt `asks=["time"]`. Trả câu báo giờ vừa kín kèm tối đa 3 giờ trống gần nhất từ DB
+  rồi `END`. Queue chờ xử lý tiếp sau khi khách chọn giờ mới.
 
-| Spec 23/11 | Spec này |
-|---|---|
-| Mục 1 "Việc dở = phiên chờ", các trường `opened_by` / `created_turn_id` / `asks` | Mục 1 (bản nháp) và mục 5 (câu hỏi mở), đều trong state |
-| Mục 2 `hold_slot` | Giữ; `held` vào `booking` qua `DraftTimeFact` |
-| Mục 3 bộ ghép, "Dịch vụ sẵn sàng", `waiting_service` | Giữ luật; đọc / ghi `booking`. "Phiên `waiting_service` không bị bỏ rơi" bỏ (một bản nháp, một hạn) |
-| Mục 3 `for_booking` `none` / `add` / `replace`, luật (b) "lần gọi `none` làm tiếp phiên" | `booking_use` `info_only` / `add` / `set`; luật (b) giữ (mục 3, bảng dữ kiện) |
-| Mục 4 ba nguồn code mở việc dở, "cùng transaction" | `after_decision` + bất biến `align` |
-| Mục 5 `not_applicable`, đối chiếu trạng thái agent | Giữ |
-| Mục 6 guard | Mục 6 |
-| Mục 7 `close_task` | `close_task(targets)`, phát `CloseFact` |
-| Mục 8 khung 60 phút, hiển thị | Giữ nguyên |
-| Mục 9 dòng phiên chờ | Khối `Booking draft` (mục 4); task giữ tool call lượt trước giữ nguyên |
-| Mục 10 prompt | Giữ, đổi tên tham số; thêm: đọc khối `Booking draft`, ô MISSING mà khách vừa trả lời → gọi agent tương ứng |
+#### `reject`
 
-## Mô phỏng (thứ Hai 23/11, tiệm mở tới 8 giờ tối)
+Gọi `apply_decision` để chuyển Proposal sang `rejected`, rồi chạy `after_decision`. Queue promote qua
+`ProposalValidator` và `ProposalService.create_from_intent`. Trả câu xác nhận từ chối, rồi interrupt Proposal
+kế tiếp nếu đã tạo được hoặc `END`.
 
-| Lượt | Khách | Orchestrator thấy và nghĩ | Gọi | `booking` sau lượt | Bot |
-|---|---|---|---|---|---|
-| 1 | "Mai chị muốn sơn gel" | Không có bản nháp. Khách muốn đặt, có dịch vụ và ngày | Dịch vụ (`set`) + Đặt lịch (`new`, `service_wanted=true`) cùng vòng | Sơn gel · 24/11 · giờ thiếu | "Dạ sơn gel khoảng 150 đến 200 nghìn ạ. Mai chị muốn làm lúc mấy giờ ạ?" |
-| 2 | "Gội đầu bao nhiêu em?" | Giờ thiếu. Khách hỏi giá dịch vụ khác, không trả lời câu hỏi giờ | Dịch vụ (`info_only`) | Không đổi; `reminders=1` | "Dạ gội đầu khoảng … ạ. Còn lịch sơn gel mai, chị muốn làm lúc mấy giờ ạ?" |
-| 3 | "Tiệm mở tới mấy giờ, 7h tối còn làm không em?" | Khách hỏi, chưa chốt giờ; giờ mở cửa có trong context | Không gọi (lỡ gọi Đặt lịch → `not_applicable`) | Không đổi; `reminders=2` | "Dạ tiệm mở tới 8 giờ tối, 7 giờ tối vẫn kịp ạ. Chị muốn đặt 7 giờ tối mai hay giờ khác ạ?" |
-| 4 | "Vậy 7h tối nha, làm thêm gội đầu luôn" | Khách trả lời ô giờ và thêm dịch vụ | Đặt lịch (`continue`) + Dịch vụ (`add`) | Bộ ghép: Sơn gel + Gội đầu, giữ 19:00 → đề xuất; `proposal_id` có | "Dạ em đề xuất sơn gel và gội đầu lúc 7 giờ tối thứ Ba 24/11. Chị đồng ý không ạ?" |
-| 5 | Bấm Đồng ý | Orchestrator không chạy | — | `apply_decision` ghi lịch; `after_decision` → `None` | Câu báo của code |
+#### `change_time`
 
-Ca lỗi cũ P11: có đề xuất 14:00, khách "à đổi sang 3 giờ" → `decide_pending(change)` → `after_decision` mở lại bản
-nháp (dịch vụ cũ, `previous_at` 14:00, giờ thiếu) → cùng lượt Orchestrator thấy ô giờ thiếu, gọi Đặt lịch
-(`continue`) → giữ 15:00 → bộ ghép đề xuất.
+- chỉ hợp lệ với Proposal `book|move`; direct resume cho `cancel` bị reject `invalid_action_for_proposal` và
+  không có side effect;
+- apply `change=time`;
+- seed collecting intent từ Proposal bằng controller;
+- clear `held`, preserve services/queue;
+- supersede/close Proposal;
+- trả code reply “Chị muốn chọn khung giờ nào?”;
+- không interrupt lại tới khi giờ mới được parse, `hold_slot` thành công và `ProposalValidator` +
+  `ProposalService.create_from_intent` tạo Proposal mới.
 
-## Rủi ro còn lại
+#### `message`
 
-1. **Lượt bị huỷ giữa vòng tool** (khách gửi tin thứ hai trong lúc agent đang chạy): kết quả agent chưa kịp gộp
-   bị mất, vì state chỉ lưu ở cuối mỗi bước của graph; phiên chờ Mongo trước đây lưu ngay. Giảm bằng "tin khách chưa
-   được trả lời" (mục 3): lượt sau agent thấy cả tin bị huỷ. Tốn thêm lời gọi agent; đo bằng kịch bản hai tin liền
-   nhau.
-2. Ghi Mongo (đề xuất) và ghi state không cùng transaction → dựa vào bất biến `align` (đầu lượt và cuối bộ ghép).
-   `_supersede` chỉ chờ lượt cũ 2 giây (`turn/run.py:183-190`): checkpoint muộn của lượt bị huỷ có thể chen vào
-   lượt mới (chưa kiểm chứng) → một test riêng.
-3. Orchestrator khai sai `draft` (`new` thay vì `continue` làm mất `previous_at`; `none` thay vì `continue` làm
-   khách phải nói lại) hoặc `booking_use` → prompt + eval; đề xuất vẫn qua bước khách đồng ý.
-4. Orchestrator khai sai `changes="service"` → khách bị hỏi lại giờ (mục 2).
-5. Một bản nháp mỗi khách: việc đặt mới đè bản nháp cũ. Khách gõ "thôi bỏ hết" khi còn yêu cầu kế: yêu cầu kế vẫn
-   mở thành bản nháp (quyết định 6), Orchestrator phải `close_task` ở vòng sau.
-6. Các rủi ro 1–5 của spec 23/11.
+- `message` phải non-empty;
+- append đúng một HumanMessage với trusted turn metadata;
+- route vào Orchestrator agent loop cả khi Proposal gắn với interrupt vừa hết hạn hoặc đã terminal. Model
+  nhận pending projection đã reconcile, vì vậy khách vẫn có thể bắt đầu yêu cầu mới;
+- model có thể gọi service, appointment, shop_info, `decide_pending` hoặc nhiều tool trong cùng turn;
+- nếu sau reply có Proposal pending, outer graph phát interrupt mới với interrupt ID mới.
 
-## Kiểm chứng
+Wrong interrupt hoặc wrong thread trả `stale` và không append message hay áp decision. Retry đã ghi được xử lý
+tại transport theo §9.3. Hai concurrent resumes chỉ có một decision thắng; Mongo transaction + Proposal status
+là hàng rào cuối.
 
-- Unit cho `booking/state.py`: `fold` theo từng dữ kiện và **cả hai thứ tự** của cặp cùng vòng (Đặt lịch `new` +
-  Dịch vụ `add` / `set`; `close_task` + `new`); `missing` mọi nhánh; `after_decision` mọi hàng của bảng, sai
-  `proposal_id` thì không đổi; `align` (dựng lại từ đề xuất chờ; `proposal_id` mồ côi); hết hạn đúng mốc 30 phút;
-  tiến triển không tính `ask_text` / `taken`; `info_only` trả lời đúng ứng viên thì gắn dịch vụ.
-- Test tầng lượt (`tests/salon/turn/test_run.py`): năm lượt của bảng Mô phỏng; P11; bấm nút cập nhật `booking`;
-  bản nháp sống qua khởi động lại server (đọc lại từ checkpointer Mongo); lượt bị huỷ giữa chừng không để state
-  hỏng; bản nháp hết hạn sau 30 phút im lặng và còn sống khi khách vẫn nhắn; P11 ba vòng tool (quyết định chỉ áp
-  một lần, giờ 15:00 không bị xoá); nút Đồng ý có yêu cầu kế (`_continue_next`); câu mẫu khi chạm trần vẫn ghi
-  `booking`; hai tin liền nhau (tin đầu bị huỷ giữa vòng tool) không bắt khách nói lại giờ; `draft="none"` không
-  giữ được giờ; bấm nút khi bản nháp đã hết hạn; khách hỏi giá "cắt tóc", bot hỏi nữ / nam, khách hỏi chen → bot
-  nhắc lại, khách trả lời → báo giá, câu hỏi mở đóng; "đặt 3h và 4h" rồi từ chối 3h (nút và gõ chữ) → đề xuất 4h.
-- `veto` (`tests/salon/orchestrator/` cạnh test `veto` hiện có): `change` + `changes="service"` + câu nhắc đúng giờ
-  đề xuất → qua; `changes="time"` cùng câu → vẫn `same_time_as_pending`; "đổi sang nhuộm, vẫn 2 giờ nha" đầu-cuối
-  → đề xuất lại 14:00 với dịch vụ mới; "cho giờ khác, làm thêm gội đầu" (`changes="both"`) → **không** đề xuất lại 14:00.
-- Câu hỏi mở: lần gọi rời `ok` không đóng câu đang mở; hỏi giá "cắt tóc" rồi đặt lịch cắt tóc, trả lời "nữ" một lần
-  đóng cả câu hỏi mở lẫn `service_choice`; chọn giờ được mời trong câu hỏi mở của Đặt lịch → `draft="new"` giữ được giờ.
-- Bản nháp còn `held` sau lượt quá giờ → lượt sau được ghép thành đề xuất mà không cần dữ kiện mới, và khách đổi giờ ngay
-  lượt đó vẫn nhận đề xuất mới; "cắt tóc nữ, mà 3 giờ nha" trong một lượt → đề xuất được thay đúng một lần.
-- Write fence và bộ đo câu `cases.json`: như spec 23/11.
-- Test cũ về phiên chờ: xoá hoặc chuyển sang `booking` (18 file test có nhắc phiên).
-- Eval Langfuse (hỏi chủ dự án trước khi chạy): các kịch bản của spec 23/11, `record.waiting` đọc từ state.
+## 10. Câu hỏi chen và typed decisions
 
-## Tài liệu cập nhật cùng đợt
+Proposal pending chỉ khóa booking mutation chưa resolve; nó không khóa inquiry.
 
-`CONTEXT.md` (quyết định 19, bảng Chốt cứng, mục Trạng thái), `docs/architech-agent.md`, đầu spec 23/11 (ghi chú
-"chỗ lưu thay bởi spec 24/11"), RUNBOOK (lệnh xoá collection).
+- Hỏi giá/dịch vụ: gọi `service_task`, `booking.action="keep"`.
+- Hỏi giờ tiệm: gọi `shop_info_task`, `booking.action="keep"`.
+- Hỏi giá + giờ tiệm: có thể gọi hai specialist song song.
+- Hỏi availability/lịch hiện tại: vẫn gọi `appointment_task` theo read-only request.
+- Sau inquiry, Proposal/intent giữ nguyên và graph phát interrupt mới.
 
-## Để builder quyết
+Typed text như “đồng ý”, “không đặt”, “đổi sang 4 giờ” hoặc “đồng ý, tiệm mấy giờ đóng?” đi qua
+`action="message"`. Orchestrator reasoning rồi gọi `decide_pending` và specialist cần thiết. `decide_pending` vẫn
+qua veto + `apply_decision`; `after_decision` chạy trước model reply để model thấy Proposal/queue state mới.
 
-Tên hàm / tên khoá trong `booking`; cách in khối `Booking draft`; `DraftTimeFact` là một hay vài kiểu dữ kiện;
-chi tiết bản nháp cho yêu cầu kế (`next_requests`), miễn hành vi "hai lịch một tin" hiện có không đổi; thứ tự task.
+Typed `decide_pending(change)` hỗ trợ `change=time|service|both` cho `book|move`. `time` clear `held` và giữ
+dịch vụ; `service` giữ giờ của Proposal để recheck với dịch vụ mới; `both` cần dịch vụ và giờ mới. Câu “Đổi
+sang sơn thường, vẫn giữ 3 giờ” dùng `change=service`, được miễn veto `same_time_as_pending`. Veto đó vẫn áp
+dụng với `time|both`. Giờ giữ lại phải qua `ProposalValidator` với thời lượng mới trước khi tạo Proposal mới.
+
+Booking mutation mới trong khi Proposal chưa resolve bị deterministic `must_decide_pending` reject. Inquiry không
+cần gọi `decide_pending(none)` và không bị `pending_undecided` ép quyết định.
+Trong lượt guard rewrite, `must_decide_pending` chỉ mở `decide_pending`. Sau khi tool chạy, model phát lại
+`TurnOutcome` và có thể reuse refs hợp lệ từ chính lượt đó. Ba specialist tools vẫn đóng trong rewrite (§12.2).
+
+## 11. TTL, isolation và cancellation
+
+### 11.1 Booking intent TTL
+
+- Semantic TTL là đúng 30 phút từ customer activity gần nhất trong cùng thread.
+- Đầu ordinary/resumed turn dùng trusted `asked_at`.
+- `asked_at >= expires_at` clear intent trước render context.
+- Intent active được gia hạn tới `asked_at + 30 phút`, kể cả lượt inquiry.
+- Hạ tầng checkpoint TTL vẫn là cleanup dài hạn; không đổi thành 30 phút.
+
+### 11.2 Proposal expiry
+
+Framework interrupt có thể chờ vô hạn nhưng Proposal có business expiry riêng. Mọi resume re-read `expires_at`.
+UI disable button theo payload chỉ là UX, không phải authorization.
+
+### 11.3 Thread isolation
+
+Intent và Proposal pending scope `(user_id, thread_id)`. Hai thread cùng user không supersede Proposal của nhau.
+Appointment đã approve và slot occupancy vẫn user-global; approval sau có thể conflict vì thread khác đã chiếm slot.
+
+### 11.4 Cancellation
+
+Graph đang dừng ở interrupt là paused persisted execution, không phải active run để “new turn cancels old turn”
+hủy. New text phải resume current interrupt.
+
+Cancellation áp dụng khi ordinary/resumed run đang chạy. Nếu bị hủy trước final `TurnOutcome`, tool artifacts
+đơn lẻ không đổi intent. Tin khách đã append vẫn ở history để lượt sau xử lý lại.
+
+Giữ `apply_decision` của button resume trong task được bảo vệ bằng `asyncio.shield`. Khi có tin mới,
+`_supersede` phải đợi nhánh button ghi xong transaction và checkpoint kết quả, gồm interrupt kế tiếp nếu có.
+Lượt mới đọc `aget_state(config).interrupts` sau khi `_supersede` hoàn tất rồi mới chọn plain input hay resume.
+Nếu nhánh Orchestrator trước bị hủy sau khi consume interrupt nhưng Mongo vẫn có Proposal pending, reconcile
+Proposal và chạy lại `prepare_approval -> approval_gate` để có interrupt hiện hành trước khi resume tin mới.
+
+## 12. Factual reply guard và model failures
+
+### 12.1 Grounding envelope
+
+Guard được dựng sau commit/`ProposalValidator`/`ProposalService.create_from_intent` từ:
+
+- successful current-turn artifacts của cả ba specialist;
+- short refs được booking mutation tham chiếu;
+- active intent;
+- live Proposal/Appointment DB events;
+- `booking_commit_result` và `booking_control_result`.
+
+Mọi successful current-turn inquiry artifact vẫn ground reply khi `booking.action="keep"`; không cần booking ref.
+Artifact lỗi, stale hoặc turn cũ bị loại.
+
+### 12.2 Validators
+
+Giữ nguyên golden behavior của:
+
+- `unknown_time`
+- `unknown_price`
+- `wrong_service`
+- `machine_time`
+- `foreign_script`
+
+Giữ `bad_tool_call`, `taken_mentioned`, `machine_price`, `missing_phone`, `phone_not_allowed`, `empty`. Thêm/giữ:
+
+- `invalid_booking_evidence`: state mutation bị reject nhưng reply vẫn dựa vào nó;
+- `ungrounded_booking_claim`: reply tự nhận đã đặt/đổi/hủy, tạo Proposal hoặc giữ chỗ khi event/DB không chứng minh.
+
+Claim rules:
+
+- “đã đặt/đổi/hủy” cần current-turn `decision_outcome="approved"` đúng kind;
+- “đã tạo/gửi đề xuất” cần `ProposalService.create_from_intent` tạo/recover Proposal hoặc live matching Proposal;
+- `hold_slot`/availability không cho phép “đã giữ lịch”, “đã giữ chỗ”, “đã chốt giờ”;
+- khi Proposal vừa được tạo, guard/template dùng câu grounded: “đã tạo đề xuất ... để chị xác nhận”;
+- commit/`ProposalValidator` rejected luôn kích hoạt một rewrite lần đầu, dù reply chưa trúng phrase matcher.
+
+Seed grammar cho `ungrounded_booking_claim` bắt các mệnh đề khẳng định kết quả. Sau khi chuẩn hóa dấu/case,
+nhận diện ba nhóm theo mệnh đề:
+
+- Hành động lịch: “đã đặt/đổi/dời/hủy lịch”, “đặt/đổi/hủy lịch xong”, và dạng xác nhận với chủ ngữ “em”
+  như “em đặt lịch cho chị rồi”.
+- Đề xuất: “đã tạo/gửi đề xuất”, “em gửi đề xuất rồi”.
+- Giữ chỗ: “đã giữ lịch/giữ chỗ/giữ giờ/chốt giờ”, “em giữ chỗ cho chị rồi”.
+
+Loại mệnh đề có hành động nằm trong phạm vi điều kiện, tương lai, mục đích, phủ định hoặc câu hỏi. Seed ngoại
+lệ gồm `nếu|khi|sau khi|sẽ|có thể|chờ|muốn|cần|chưa|không|để|để em` và dạng câu hỏi. Ví dụ, “Chị cho em giờ
+cụ thể để em đặt lịch nhé” và “Chị muốn em đặt lịch lúc 3 giờ không?” là các ca golden được phép. Ngoại lệ
+chỉ áp cho mệnh đề chứa hành động. “Em đã đặt lịch lúc 3 giờ. Chị cần gì thêm không?” vẫn cần DB grounding
+cho mệnh đề đầu.
+
+Guard rewrite mặc định chạy zero-tool, dùng grounding envelope và lỗi để sửa reply hoặc outcome bị reject.
+Riêng `must_decide_pending` áp allowlist ở §10.
+
+Không thêm wording enforcement hoặc ép phải hỏi phần booking còn thiếu trong inquiry reply.
+
+### 12.3 Model/content-filter failures
+
+API `content_filter` có thể false-positive với text salon bình thường; spike đã quan sát một lần với câu hỏi giá
+“sơn gel”. Đây là model error, không phải booking evidence và không được làm đổi state.
+
+- classify content-filter response thành non-transient model error;
+- không tự rewrite customer text thành hard fact để né filter;
+- trả fallback grounded từ committed state/DB hoặc xin khách thử lại;
+- Proposal pending vẫn giữ nguyên và outer graph phát lại interrupt nếu phù hợp;
+- telemetry chỉ ghi error category/model metadata, không log secret.
+
+## 13. Migration
+
+### 13.1 Xóa
+
+- `waiting_sessions` model/repository/service/index và mọi rendering/cleanup;
+- `BookingDraft`/booking facts chỉ phục vụ state transition;
+- booking reducer, `booking_folded`, cursor và `fold()`;
+- subagent public args `purpose`, `mode`, `continue_session`, IDs/ISO;
+- `propose_appointment`, `propose_cancel`, `remember_next_request`;
+- ReplyPlan enforcement/reminder counters;
+- direct button handler gọi `apply_decision` ngoài graph.
+
+### 13.2 Thêm
+
+- `BookingIntentController`, `TurnCommitMiddleware`, `ProposalValidator`;
+- `TurnOutcomeDict`, booking schemas, short refs và plain-dict artifacts;
+- outer `SalonGraph`, `prepare_approval`, `approval_gate`;
+- `ProposalInterruptResume` và interrupt-aware transport;
+- Proposal `thread_id`, `intent_id`, `assembly_key` + indexes.
+
+### 13.3 Cutover
+
+- Không migrate `waiting_sessions` thành intent vì thiếu provenance. New code dừng đọc/ghi ngay tại cutover.
+- Giữ collection read-only 30 phút làm rollback window rồi drop bằng RUNBOOK target chính xác.
+- Checkpoint keys cũ (`turn_facts`, `booking_folded`, cursor) bị ignore; câu ngắn sau cutover phải lấy evidence mới.
+- Legacy pending Proposal thiếu `thread_id`: tra đúng một `salon_turns` origin để backfill; ambiguous thì expire.
+- New Proposal service/repository APIs bắt buộc `thread_id`; không có fallback user-global.
+- Legacy button endpoint trong rolling cutover chỉ map sang `Command(resume={interrupt_id: ...})`, không gọi
+  `apply_decision` trực tiếp.
+- Pending Proposal tồn tại trước deploy nhưng chưa có interrupt: lần thread được mở/gửi tin, outer graph reconcile
+  rồi route `prepare_approval -> approval_gate`.
+
+## 14. Verification and release gates
+
+### 14.1 Ownership
+
+- Outer graph là graph duy nhất có `MongoDBSaver`.
+- Orchestrator là compiled subgraph `checkpointer=None`, kế thừa saver và giữ tool events, fallback khi
+  timeout và cleanup tool call dở.
+- Ba specialist `checkpointer=False`, không đọc/ghi `SalonState`, không gọi interrupt.
+- AST check chặn state writes/Proposal creation trong specialist modules.
+
+### 14.2 Orchestrator and commit
+
+- Service + appointment chạy song song, nhưng chỉ một all-or-nothing commit.
+- `keep/open/continue/replace/clear`, service `keep/set/add/clear` và field invalidation matrix có unit tests,
+  gồm book `need_info` và move giữ thời lượng cũ hoặc hợp nhất dịch vụ theo baseline lịch đích.
+- Fake/missing/error/wrong-domain/stale refs không đổi state.
+- Reuse `svc_*` giữa các mutation hợp lệ; reuse cùng `hold_*` reject toàn bộ outcome.
+- Mixed domain-tool + TurnOutcome lọc entry khỏi `tool_calls` và `invalid_tool_calls`; không orphan ToolMessage.
+- Rewrite sau `rejected` vẫn commit được. Rewrite sau `committed|cleared|noop_keep` chỉ sửa reply.
+- Structured-output schema retry có quota; internal response-format messages không tích lũy history.
+- Appointment request “check or hold” không tạo `held`; explicit hold + successful `hold_slot` mới tạo ref.
+
+### 14.3 Proposal and recovery
+
+- Book/move/cancel chỉ qua `ProposalValidator` (read-only, có unit tests độc lập không ghi DB) và tạo Proposal tại
+  `ProposalService.create_from_intent`.
+- Same `assembly_key` trả same Proposal qua retry/race/crash.
+- Queue không promote khi Proposal được tạo; chỉ sau approved/rejected.
+- Crash ở mọi điểm giữa decision transaction, next Proposal insert và checkpoint hội tụ về same state.
+- Slot/target/service recheck, 60-minute `slot_keys`, transaction và Write Fence đều xanh.
+
+### 14.4 Native interrupt
+
+- Proposal insert/recover checkpoint trước approval gate.
+- `approval_gate` gọi interrupt trước side effect.
+- `Command(resume={interrupt_id: value})` tiếp tục được cùng thread sau process restart.
+- Resume reset turn-scoped keys, reconcile Mongo và áp TTL trước khi route.
+- Direct approve/reject/change_time không gọi model.
+- Cancel Proposal không render `change_time`; forged direct `change_time` bị reject không side effect.
+- Expired/terminal Proposal: button trả `stale`, còn free text append đúng một HumanMessage rồi vào Orchestrator.
+- Approve slot conflict khôi phục collecting intent và queue, đề xuất tối đa 3 giờ trống, rồi `END`.
+- Wrong/stale/concurrent resume không ghi side effect trùng.
+- Retry cùng key và payload reuse `turn_id`/`asked_at` và nhận lại kết quả đã ghi sau khi interrupt cũ đã bị
+  consume; đổi payload với cùng key trả conflict.
+- Tin đến trong button transaction chờ `_supersede` và đọc interrupt mới sau checkpoint. Tin đến sau khi
+  Orchestrator bị hủy giữa lượt recover interrupt nếu Proposal vẫn pending.
+- Inquiry reply xong phát interrupt mới; UI thay interrupt ID cũ.
+
+### 14.5 Conversation
+
+- Active intent + hỏi giá dịch vụ khác: trả inquiry, intent không đổi.
+- Active intent + hỏi giờ mở cửa: chỉ shop info, không ép booking.
+- “Chị có lịch nào?”: appointment read-only, liệt kê lịch grounded, `booking.action="keep"`.
+- “Hủy lịch giúp chị” + không có lịch sắp tới: báo không tìm thấy, không mở cancel intent.
+- “Hủy lịch giúp chị” + đúng một lịch sắp tới: tự resolve `tgt_*`, tạo cancel Proposal, không hủy trước confirm.
+- “Hủy lịch giúp chị” + nhiều lịch sắp tới: `appointment_refs=[]`, intent `collecting`, hỏi `which_appointment`.
+  Chỉ chạy `ProposalValidator` sau khi khách chọn và specialist xác minh đúng một `tgt_*`.
+- Khách chọn một lịch sau câu hỏi: appointment re-read DB rồi mới tạo `tgt_*`; stale/foreign/terminal target bị từ
+  chối.
+- Cancel Proposal chỉ render `Hủy lịch|Không hủy`; approve chạy transaction và chỉ DB success mới được báo đã hủy.
+- Pending Proposal + service/shop inquiry: gọi một hoặc hai agents, giữ Proposal, re-interrupt.
+- Pending Proposal + appointment inquiry: appointment read-only vẫn hoạt động.
+- “Đồng ý, mấy giờ đóng?”: decision transaction + shop reply cùng resumed turn.
+- Direct `Chọn giờ khác`: clear held, hỏi giờ, không re-interrupt sớm.
+- Typed change `time|service|both`, gồm đổi dịch vụ và nhắc lại đúng giờ cũ.
+- Rewrite `must_decide_pending` chỉ mở `decide_pending`, rồi có thể commit outcome đã sửa.
+- Factual guard thay “đã giữ chỗ” bằng grounded Proposal reply và giữ các ngoại lệ grammar ở §12.2.
+- Content-filter/model-error path không đổi state hoặc mất Proposal pending.
+
+### 14.6 Release gates
+
+- Full backend suite xanh.
+- Golden validators xanh.
+- Migration/index/runbook dry-run xanh.
+- Live smoke trên đúng Azure deployment với ba subagent tools + `TurnOutcomeDict`:
+  booking -> Proposal interrupt -> side inquiry -> new interrupt -> approve.
+- Spike `scripts/native_interrupt_spike.py` là reference behavior, không được dùng thay production tests.
+
+## 15. Tài liệu LangChain/LangGraph làm cơ sở
+
+- [LangChain Subagents](https://docs.langchain.com/oss/python/langchain/multi-agent/subagents): main agent giữ
+  conversation memory; specialist mặc định stateless; main agent kiểm soát input/output.
+- [LangChain Context Engineering](https://docs.langchain.com/oss/python/langchain/context-engineering): phân biệt
+  transient model context và persistent graph state.
+- [LangGraph Persistence](https://docs.langchain.com/oss/python/langgraph/persistence): thread state sống qua
+  checkpointer.
+- [LangGraph Interrupts](https://docs.langchain.com/oss/python/langgraph/interrupts): resume bằng `Command` cùng
+  `thread_id`; node chứa interrupt chạy lại từ đầu; side effects cần idempotent.
+- [LangGraph Fault Tolerance](https://docs.langchain.com/oss/python/langgraph/fault-tolerance): external side effects
+  có at-least-once concerns; application phải dùng idempotency/reconcile.
+- [LangChain Structured Output](https://docs.langchain.com/oss/python/langchain/structured-output): `ToolStrategy`
+  validate schema và hỗ trợ retry.
+
+`BookingIntentController`, `TurnOutcome`, short evidence refs, `ProposalValidator`, factual guard và transport dedupe
+là application design; chúng không phải primitive có sẵn của LangChain/LangGraph.
+
+## 16. Builder discretion
+
+Builder được chọn tên file/helper nội bộ, cách chia module và formatting log/telemetry, miễn không đổi:
+
+- ownership boundaries;
+- public subagent schema chỉ có `request`;
+- structured schemas và hard-fact provenance;
+- single-writer/all-or-nothing semantics;
+- native interrupt transport contract;
+- Mongo transaction, slot and Write Fence invariants;
+- required verification behavior ở §14.
