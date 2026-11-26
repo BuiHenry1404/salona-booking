@@ -77,10 +77,10 @@ def test_orchestrator_prompt_forbids_markdown():
     assert "no Markdown" in _flat(ORCHESTRATOR_PROMPT)
 
 
-def test_appointment_prompt_never_reports_a_taken_time_as_ok():
+def test_appointment_prompt_requires_explicit_hold_and_grounded_target():
     flat = _flat(APPOINTMENT_PROMPT)
-    assert "or the information asked for is in the tool results" not in flat
-    assert "turned out taken and no proposal was created, the result is never ok" in flat
+    assert "Only call hold_slot when explicitly instructed to HOLD the exact requested slot" in flat
+    assert "Ask which appointment when several bookings match" in flat
 
 
 def test_orchestrator_prompt_has_no_segment_rules():
@@ -145,17 +145,8 @@ def test_guard_hints_are_english():
         assert not _accented(hint), (code, hint)
 
 
-def test_taken_notes_leave_the_taken_sentence_to_the_code():
-    """Review F1: the appointment notes to the Orchestrator must not ask it to
-    tell the customer about the taken time (the code does, `taken_mentioned`)."""
-    from app.agents.salon.subagents.appointment.agent import TAKEN_ASK_OFFERED, TAKEN_ASK_OTHER
-
-    for note in (TAKEN_ASK_OFFERED, TAKEN_ASK_OTHER):
-        assert "Tell the customer" not in note
-        assert "the code tells the customer" in note
-        assert not _accented(note)
-    assert TAKEN_ASK_OFFERED.endswith("Ask which of the offered times they want.")
-    assert TAKEN_ASK_OTHER.endswith("Ask which other time they want.")
+def test_appointment_prompt_grounds_alternatives_after_failed_checks():
+    assert "report the failed validation and alternatives returned by the tool" in _flat(APPOINTMENT_PROMPT)
 
 
 def test_orchestrator_prompt_limits_services_and_prices_to_plan_and_tool_results():
@@ -213,7 +204,7 @@ def _section(prompt: str, heading: str) -> str:
 
 
 _ORCHESTRATOR_SECTIONS = ("What you receive:", "How a turn works:", "Reply plan:", "Tools:",
-                          "Services:", "Pending proposal:", "Waiting sessions:",
+                          "Specialist questions:",
                           "Writing the reply:")
 
 
@@ -286,8 +277,8 @@ def test_orchestrator_prompt_continues_a_booking_after_a_service_answer():
     assert "never compute the date yourself" in flat
 
 
-def test_orchestrator_prompt_lets_the_plan_ask_win_over_a_dropped_request():
-    """Residual 3, P8 precedence: the guard enforces the plan's `ask`."""
-    waiting = _section(ORCHESTRATOR_PROMPT, "Waiting sessions:")
-    assert ("The reply plan wins: if its `ask` still carries that question, ask it "
-            "briefly.") in waiting
+def test_task_instructions_use_only_a_request():
+    tools = _section(ORCHESTRATOR_PROMPT, "Tools:")
+    assert "HOLD exact requested slot" in tools
+    assert "check availability only" in tools
+    assert all(arg not in ORCHESTRATOR_PROMPT for arg in ("service_ids", "asks_price", "continue_session"))

@@ -17,9 +17,6 @@ ALLOWED = {
     # Cổng ghi duy nhất của gói `salon` mới (Task 8) — decide_pending's
     # apply_decision, sau khi veto() đã lọc nhãn.
     ("app/agents/salon/orchestrator/decide.py", "ProposalService(db)", "approve"),
-    # Tool tạo ĐỀ XUẤT (không phải lịch) của agent Đặt lịch gói `salon` (Task 9)
-    # — `propose_appointment` / `propose_cancel`, ProposalService.create.
-    ("app/agents/salon/subagents/appointment/tools.py", "proposals", "create"),
     # Huỷ asyncio.Task của lượt cũ (supersede) trong `run_turn` của gói `salon`
     # (Task 15), không phải huỷ lịch.
     ("app/agents/salon/turn/run.py", "previous", "cancel"),
@@ -60,3 +57,10 @@ def test_services_approve_is_the_only_appointment_writer_in_the_proposal_module(
                         and node.func.attr in {"create", "cancel", "reschedule"}):
                     writers.add(fn.name)
     assert writers == {"_execute"}
+
+
+def test_specialists_return_messages_without_parent_patches_or_interrupts():
+    for path in (ROOT / "app/agents/salon/subagents").rglob("*.py"):
+        calls = {ast.unparse(node.func).split(".")[-1]
+                 for node in ast.walk(ast.parse(path.read_text())) if isinstance(node, ast.Call)}
+        assert calls.isdisjoint({"Command", "interrupt", "WaitingSessionService", "ProposalService"}), path

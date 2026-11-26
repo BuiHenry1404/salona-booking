@@ -14,28 +14,16 @@ from app.agents.salon.subagents.shop_info.tools import make_shop_info_tools
 from app.core.clock import now_utc, to_local
 from app.services.shop import ShopService
 from tests.fakes import scripted, tool_call
-from tests.salon.subagents import a_holder, a_runtime, a_user, default_hours, result, use_model
+from tests.salon.subagents import a_runtime, a_user, default_hours, result, use_model
 
 
 async def _run(db, user, *, question="", request="Shop hours"):
-    return await run_subagent(
-        SHOP_INFO, request=request, continue_session=False, service_ids=[],
-        runtime=a_runtime(user, question=question), db=db, user=user,
-        holder=a_holder(db, user),
-    )
+    return await run_subagent(SHOP_INFO, request=request, runtime=a_runtime(user, question=question),
+                              db=db, user=user)
 
 
-async def _ctx(db, user) -> RunContext:
-    holder = a_holder(db, user)
-    return RunContext(
-        db=db, user=user, snapshot=await holder.current(), session=None, request="",
-        question="", turn_id="turn-1", service_ids=[], allow_propose=True,
-    )
-
-
-def _time_facts(command, role) -> list[dict]:
-    return [f["moment"] for f in command.update["turn_facts"]
-            if f["kind"] == "time" and f["role"] == role]
+async def _ctx(db, user):
+    return RunContext(db, user, "Shop hours")
 
 
 async def test_hours_become_time_facts(test_db, monkeypatch):
@@ -50,8 +38,8 @@ async def test_hours_become_time_facts(test_db, monkeypatch):
     command = await _run(test_db, user, request="What are the opening hours?")
 
     today = to_local(now_utc()).date().isoformat()
-    [open_moment] = _time_facts(command, "shop_open")
-    [close_moment] = _time_facts(command, "shop_close")
+    hours = command.artifact["results"][0]["result"]
+    open_moment, close_moment = hours["open"], hours["close"]
     assert open_moment["iso"].startswith(f"{today}T08:00")
     assert close_moment["iso"].startswith(f"{today}T19:00")
 
@@ -82,7 +70,7 @@ async def test_busy_status_becomes_time_fact(test_db, monkeypatch):
 
     command = await _run(test_db, user, request="Is the shop busy right now?")
 
-    [busy_until] = _time_facts(command, "busy_until")
+    busy_until = command.artifact["results"][0]["result"]["busy_until"]
     assert busy_until["iso"]
 
 
@@ -106,13 +94,13 @@ async def test_parse_then_is_open_at_answers_a_relative_question(test_db, monkey
     # "tối thứ Năm" (Thursday evening, 8pm) — weekday 3 = Thứ Năm, quy ước
     # text_scan/parse_time 0 = Thứ Hai; "toi" = buổi tối.
     parsed = json.loads(await tools["parse_time"].ainvoke(
-        {"weekday": 3, "next_week": False, "hour": 8, "part_of_day": "toi"}))
+        {"day_offset": 1, "hour": 8, "part_of_day": "toi"}))
     checked = json.loads(await tools["is_open_at"].ainvoke({"iso": parsed["iso"]}))
     assert checked["at"]["iso"] == parsed["iso"]
     assert checked["open"] is False  # 20h ngoài giờ đóng cửa 19h
 
     model = scripted([
-        tool_call("parse_time", {"weekday": 3, "next_week": False, "hour": 8, "part_of_day": "toi"}),
+        tool_call("parse_time", {"day_offset": 1, "hour": 8, "part_of_day": "toi"}),
         tool_call("is_open_at", {"iso": parsed["iso"]}),
         result(status="ok"),
     ])
@@ -120,5 +108,5 @@ async def test_parse_then_is_open_at_answers_a_relative_question(test_db, monkey
 
     command = await _run(test_db, user, request="Is the shop open Thursday evening?")
 
-    [at_moment] = _time_facts(command, "at")
+    at_moment = command.artifact["results"][-1]["result"]["at"]
     assert at_moment["iso"] == parsed["iso"]

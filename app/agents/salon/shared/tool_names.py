@@ -18,8 +18,8 @@ SUBAGENT_TOOLS = frozenset({
     # dùng chung (subagents/time_tool.py)
     "parse_time",
     # agent Đặt lịch
-    "find_free_slots", "remember_next_request", "list_my_appointments",
-    "propose_appointment", "propose_cancel",
+    "find_free_slots", "list_my_appointments",
+    "hold_slot", "resolve_target",
     # agent Thông tin tiệm
     "get_shop_hours", "get_shop_status", "is_open_at",
     # agent Dịch vụ & giá

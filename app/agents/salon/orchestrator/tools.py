@@ -1,21 +1,9 @@
-"""Tool của Orchestrator (Task 11, spec §3.1, §4.1; docs/architech-agent.md
-luật 3, 6).
-
-Orchestrator KHÔNG có tool nghiệp vụ riêng: ba tool giao việc cho agent con
-(`appointment_task`, `shop_info_task`, `service_task`) chỉ khai
-schema rồi gọi `run_subagent`, và `decide_pending` đưa nhãn của model qua
-`veto` rồi `apply_decision` — đường ghi duy nhất cho chữ khách gõ.
-
-Schema CỐ ĐỊNH mọi lượt (không enum dựng theo lượt, không giá trị mặc định;
-tham số tuỳ chọn là `X | None`) để phần đầu prompt của Orchestrator trúng
-prompt cache. Id dịch vụ, phiên chờ, đề xuất chờ... do `ToolRulesMiddleware`
-kiểm bằng code TRƯỚC khi tool chạy (`middleware/tool_rules.py`).
-"""
+"""Request-only domain adapters and deterministic receptionist control tools."""
 from __future__ import annotations
 
 import json
 from datetime import datetime
-from typing import Annotated, Optional
+from typing import Annotated
 
 from langchain.tools import ToolRuntime, tool
 from langchain_core.messages import ToolMessage
@@ -24,11 +12,17 @@ from langgraph.types import Command
 from motor.motor_asyncio import AsyncIOMotorDatabase
 from pydantic import Field
 
-from app.agents.salon.orchestrator.decide import Aside, DecideLabel, apply_decision, veto
+from app.agents.salon.orchestrator.decide import (
+    Aside,
+    DecideLabel,
+    apply_decision,
+    veto,
+)
 from app.agents.salon.orchestrator.middleware.budget import BudgetMiddleware
 from app.agents.salon.orchestrator.state import SalonContext, SalonState
 from app.agents.salon.shared.context import SnapshotHolder, TurnSnapshot
 from app.agents.salon.shared.schemas import DecisionFact
+
 # `CONTROL_TOOLS` sống ở `shared/` (guard cần nó mà không được import
 # `orchestrator/`); re-export ở đây cho code/test cũ đọc nó từ tools.
 from app.agents.salon.shared.tool_names import CONTROL_TOOLS  # noqa: F401
@@ -46,10 +40,6 @@ logger = get_logger(__name__)
 _REQUEST_DESCRIPTION = (
     "Short English instruction for the agent: what the customer wants done. Never put ids, "
     "ISO times or computed dates here; the agent reads times itself."
-)
-_CONTINUE_DESCRIPTION = (
-    "true: the customer is answering this agent's waiting question (its waiting session). "
-    "false: a new task; replaces any waiting session of this agent."
 )
 
 
@@ -82,62 +72,29 @@ def make_orchestrator_tools(
     @tool
     async def appointment_task(
         request: Annotated[str, Field(description=_REQUEST_DESCRIPTION)],
-        continue_session: Annotated[bool, Field(description=_CONTINUE_DESCRIPTION)],
-        service_ids: Annotated[Optional[list[str]], Field(
-            description="Service ids already identified in this conversation (facts, waiting "
-                        "sessions, the pending proposal). null when none is known.")],
         runtime: ToolRuntime[SalonContext, SalonState],
-    ) -> Command:
-        """Give a task to the Appointment agent: find free times, list the customer's
-        appointments, or propose booking / moving / cancelling one. It only creates a
-        proposal; the customer confirms it on a later turn."""
-        # `run_subagent` tự `holder.mark_stale()` khi agent con tạo đề xuất / mở phiên.
-        return await run_subagent(
-            APPOINTMENT, request=request, continue_session=continue_session,
-            service_ids=list(service_ids or []), runtime=runtime, db=db, user=user, holder=holder,
-            middleware=_budget(),
-        )
+    ) -> ToolMessage:
+        """Read appointments or availability, resolve a move/cancel target, or validate a slot. Begin the request with HOLD exact requested slot for explicit booking or change. For an inquiry request check availability only."""
+        return await run_subagent(APPOINTMENT, request=request, runtime=runtime,
+                                  db=db, user=user, middleware=_budget())
 
     @tool
     async def shop_info_task(
         request: Annotated[str, Field(description=_REQUEST_DESCRIPTION)],
-        continue_session: Annotated[bool, Field(description=_CONTINUE_DESCRIPTION)],
         runtime: ToolRuntime[SalonContext, SalonState],
-    ) -> Command:
-        """Give a task to the Shop info agent: opening hours, closed days, whether the shop
-        is open at a given time, or whether it is busy right now."""
-        return await run_subagent(
-            SHOP_INFO, request=request, continue_session=continue_session, service_ids=[],
-            runtime=runtime, db=db, user=user, holder=holder, middleware=_budget(),
-        )
+    ) -> ToolMessage:
+        """Read shop opening hours, closed days or current status."""
+        return await run_subagent(SHOP_INFO, request=request, runtime=runtime,
+                                  db=db, user=user, middleware=_budget())
 
     @tool
     async def service_task(
         request: Annotated[str, Field(description=_REQUEST_DESCRIPTION)],
-        continue_session: Annotated[bool, Field(description=_CONTINUE_DESCRIPTION)],
-        asks_price: Annotated[bool, Field(
-            description="true when the customer asks about a price in this message; "
-                        "false otherwise.")],
         runtime: ToolRuntime[SalonContext, SalonState],
-    ) -> Command:
-        """Give a task to the Services agent: find the service the customer named, its
-        price range and duration, or the price list. Its facts carry the service ids to
-        pass to appointment_task."""
-        command = await run_subagent(
-            SERVICE, request=request, continue_session=continue_session, service_ids=[],
-            runtime=runtime, db=db, user=user, holder=holder, middleware=_budget(),
-        )
-        if asks_price:
-            # Code không đoán ý khách từ chữ (bẫy 21), nhưng Orchestrator hiểu ý
-            # khách — đánh dấu để kế hoạch báo giá dù lượt có đặt lịch hay không
-            # (spec "Bổ sung: asks_price"). Chỉ đánh dấu dịch vụ khách NÊU
-            # (`identified`) — khách hỏi bảng giá (nhiều dịch vụ chỉ được liệt
-            # kê, không chốt) không bắt kế hoạch báo giá từng dịch vụ liệt kê
-            # (quyết định của controller).
-            for fact in command.update.get("turn_facts", []):
-                if fact.get("kind") == "service" and fact.get("identified"):
-                    fact["asked_price"] = True
-        return command
+    ) -> ToolMessage:
+        """Look up catalog services, prices and durations."""
+        return await run_subagent(SERVICE, request=request, runtime=runtime,
+                                  db=db, user=user, middleware=_budget())
 
     @tool
     async def decide_pending(
@@ -145,7 +102,7 @@ def make_orchestrator_tools(
             description="What the customer's message means for the pending proposal: approve "
                         "(agrees), reject (declines), change (wants another time), unclear "
                         "(cannot tell), none (talks about something else).")],
-        aside: Annotated[Optional[Aside], Field(
+        aside: Annotated[Aside | None, Field(
             description="relative_free: agrees only 'if free' / relative to something; "
                         "defer_only: wants to decide later; defer_with_request: decide later "
                         "and asks something else. null otherwise.")],

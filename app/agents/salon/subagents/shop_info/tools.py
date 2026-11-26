@@ -1,13 +1,4 @@
-"""Tool của agent Thông tin tiệm (spec §3.1, §6.2). Ba tool CHỈ ĐỌC — không
-tool nào ghi gì (`tests/test_write_fence.py` không cần biết tới gói này).
-
-`get_shop_hours` / `get_shop_status` đọc `ShopService`, luôn trả MỐC giờ đầy
-đủ (`iso` + `spoken`) chứ không chỉ `HH:MM`, để `extract` trích được
-`TimeFact` mà không phải suy ngày từ chữ model. `is_open_at` CHỈ nhận một
-chuỗi ISO đầy đủ (của `parse_time`, hoặc mốc từ hai tool trên) — một
-`HH:MM` hay chuỗi không đọc được đều bị từ chối, model không được tự suy giờ
-cho ngày khác.
-"""
+"""Read opening hours, closed days and current shop status."""
 from __future__ import annotations
 
 import json

@@ -11,7 +11,7 @@ Tool không có nhãn thì không phát: `decide_pending` (việc nội bộ), t
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Any, Optional
+from typing import Any
 
 
 @dataclass
@@ -31,10 +31,9 @@ TOOL_LABELS: dict[str, str] = {
     "parse_time": "Đang xem lịch…",
     # agent Đặt lịch
     "find_free_slots": "Đang xem lịch trống…",
-    "remember_next_request": "Đang ghi nhớ lịch tiếp theo…",
     "list_my_appointments": "Đang xem lịch của anh chị…",
-    "propose_appointment": "Đang giữ chỗ cho anh chị…",
-    "propose_cancel": "Đang chuẩn bị huỷ lịch…",
+    "hold_slot": "Đang kiểm tra giờ hẹn…",
+    "resolve_target": "Đang tìm lịch hẹn…",
     # agent Thông tin tiệm
     "get_shop_hours": "Đang xem giờ mở cửa…",
     "get_shop_status": "Đang xem tiệm có rảnh không…",
@@ -46,7 +45,7 @@ TOOL_LABELS: dict[str, str] = {
 }
 
 
-def tool_event(raw: dict[str, Any]) -> Optional[AgentEvent]:
+def tool_event(raw: dict[str, Any]) -> AgentEvent | None:
     """Một sự kiện `astream_events` v2 → `tool_started` / `tool_finished`, hoặc
     `None` (mọi sự kiện khác, kể cả `on_chat_model_stream`)."""
     name = raw.get("name")

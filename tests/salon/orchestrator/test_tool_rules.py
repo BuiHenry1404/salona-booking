@@ -13,7 +13,6 @@ from __future__ import annotations
 import json
 import uuid
 from datetime import timedelta
-from typing import Optional
 
 import pytest
 from langchain.agents import create_agent
@@ -36,7 +35,13 @@ from app.services.proposal import ProposalService
 from app.services.waiting_session import WaitingSessionService
 from tests.fakes import scripted, tool_call
 from tests.salon.subagents import (
-    a_user, default_hours, moment, result, seed_services, tomorrow_at, use_model,
+    a_user,
+    default_hours,
+    moment,
+    result,
+    seed_services,
+    tomorrow_at,
+    use_model,
 )
 
 THREAD_ID = "thread-1"
@@ -45,7 +50,7 @@ THREAD_ID = "thread-1"
 class Ledger:
     """`LedgerReader` giả: dịch vụ đã nhận ra ở lượt trước tuỳ test."""
 
-    def __init__(self, known: Optional[list[ServiceFact]] = None) -> None:
+    def __init__(self, known: list[ServiceFact] | None = None) -> None:
         self.known = known or []
 
     async def service_facts(self, *, thread_id: str):
@@ -90,7 +95,7 @@ def _tool_messages(state) -> list[ToolMessage]:
     return [m for m in state["messages"] if isinstance(m, ToolMessage)]
 
 
-def _error_code(message: ToolMessage) -> Optional[str]:
+def _error_code(message: ToolMessage) -> str | None:
     if message.status != "error":
         return None
     return json.loads(message.content)["error_code"]
@@ -144,41 +149,25 @@ async def test_orchestrator_tool_schemas_do_not_change_between_turns(test_db):
 # Bảng luật — gọi thẳng awrap_tool_call
 # ---------------------------------------------------------------------------
 
-_APPT = {"request": "Book 4pm tomorrow", "continue_session": False, "service_ids": None}
-_SHOP = {"request": "Is the shop open tomorrow at 9?", "continue_session": False}
+_APPT = {"request": "HOLD exact requested slot tomorrow at 4pm"}
+_SHOP = {"request": "Is the shop open tomorrow at 9?"}
 _DECIDE = {"label": "approve", "aside": None, "reason": "customer agreed"}
 
 # (id, tool, args, setup, expected error_code hoặc None = được phép)
 _RULES = [
     # 1 — tham số sai schema
     ("bad_args_wrong_type", "appointment_task", {**_APPT, "continue_session": "yes"}, {}, "bad_args"),
-    ("bad_args_missing_key", "shop_info_task", {"request": "x"}, {}, "bad_args"),
+    ("bad_args_missing_key", "shop_info_task", {}, {}, "bad_args"),
     ("bad_args_extra_key", "decide_pending", {**_DECIDE, "extra": 1}, {"pending": True}, "bad_args"),
     ("bad_args_bad_label", "decide_pending", {**_DECIDE, "label": "yes"}, {"pending": True},
      "bad_args"),
-    # 1b — id dịch vụ phải đến từ dữ kiện của code
-    ("unknown_service", "appointment_task", {**_APPT, "service_ids": ["toc-nhuom"]}, {},
-     "unknown_service"),
-    ("service_from_turn_fact", "appointment_task", {**_APPT, "service_ids": ["toc-nhuom"]},
-     {"state": {"turn_facts": [_service_fact().model_dump(mode="json")]}}, None),
-    ("service_known_earlier", "appointment_task", {**_APPT, "service_ids": ["toc-nhuom"]},
-     {"known": [_service_fact()]}, None),
-    ("service_from_pending", "appointment_task", {**_APPT, "service_ids": ["toc-nhuom"]},
-     {"pending": True, "pending_services": ["toc-nhuom"], "state": {"pending_decided": True}}, None),
-    ("empty_service_ids", "appointment_task", {**_APPT, "service_ids": []}, {}, None),
-    # 2 — làm tiếp phiên phải có phiên còn hạn
-    ("no_session", "shop_info_task", {**_SHOP, "continue_session": True}, {}, "no_session"),
-    ("continue_expired_session", "appointment_task", {**_APPT, "continue_session": True},
-     {"session": ("appointment", 11, {})}, "no_session"),
-    ("continue_other_agents_session", "shop_info_task", {**_SHOP, "continue_session": True},
-     {"session": ("appointment", 0, {})}, "no_session"),
-    ("continue_live_session", "appointment_task", {**_APPT, "continue_session": True},
-     {"session": ("appointment", 0, {})}, None),
-    # 3 — có đề xuất chờ thì phải quyết trước khi giao Đặt lịch
-    ("must_decide_pending", "appointment_task", _APPT, {"pending": True}, "must_decide_pending"),
-    ("shop_info_while_pending", "shop_info_task", _SHOP, {"pending": True}, None),
-    ("appointment_after_decide", "appointment_task", _APPT,
-     {"pending": True, "state": {"pending_decided": True}}, None),
+    ("reject_service_ids", "appointment_task", {**_APPT, "service_ids": []}, {}, "bad_args"),
+    ("reject_session", "shop_info_task", {**_SHOP, "continue_session": True}, {}, "bad_args"),
+    ("reject_price_flag", "service_task", {"request": "Prices", "asks_price": True}, {}, "bad_args"),
+    ("valid_service", "service_task", {"request": "Prices"}, {}, None),
+    ("valid_shop", "shop_info_task", _SHOP, {}, None),
+    ("blank_request", "appointment_task", {"request": "   "}, {}, "bad_args"),
+    ("appointment_while_pending", "appointment_task", _APPT, {"pending": True}, None),
     # 4 — decide_pending
     ("no_pending", "decide_pending", _DECIDE, {}, "no_pending"),
     ("already_decided", "decide_pending", _DECIDE,
@@ -186,11 +175,6 @@ _RULES = [
     ("decide_allowed", "decide_pending", _DECIDE, {"pending": True}, None),
     ("decide_twice_in_round", "decide_pending", _DECIDE,
      {"pending": True, "round": (["decide_pending", "decide_pending"], 1)}, "already_decided"),
-    # 5 — một đề xuất mới mỗi lượt
-    ("one_proposal_per_turn", "appointment_task", _APPT, {"state": {"proposals_created": 1}},
-     "one_proposal_per_turn"),
-    ("shop_info_after_proposal", "shop_info_task", _SHOP, {"state": {"proposals_created": 1}},
-     None),
     # 6 — gọi lại agent đã failed tối đa một lần
     ("retry_once_allowed", "shop_info_task", _SHOP, {"state": {"failed_calls": ["shop_info"]}},
      None),
@@ -205,24 +189,7 @@ _RULES = [
      {"round": (["shop_info_task", "shop_info_task"], 0)}, None),
     ("two_agents_in_round", "shop_info_task", _SHOP,
      {"round": (["appointment_task", "shop_info_task"], 1)}, None),
-    # Ruling R16: luật dịch vụ nằm ở `propose_appointment` (chỉ đặt MỚI), không
-    # ở đây — xem lịch / huỷ / dời khi phiên Dịch vụ còn chờ vẫn giao được.
-    ("appointment_while_service_waits", "appointment_task", _APPT,
-     {"session": ("service", 0, {"candidates": ["nail-sua", "blk-45"], "service_ids": []})},
-     None),
-    ("appointment_after_service_failed", "appointment_task", _APPT,
-     {"state": {"turn_facts": [_status("failed")]}}, None),
-    ("known_service_without_ids", "appointment_task", _APPT, {"known": [_service_fact()]}, None),
-    # 1b — dời lịch THÊM dịch vụ: id cũ của lịch sắp tới + id mới đều hợp lệ
-    ("service_from_upcoming", "appointment_task", {**_APPT, "service_ids": ["blk-45"]},
-     {"upcoming_services": ["blk-45"]}, None),
-    ("upcoming_plus_new_service", "appointment_task",
-     {**_APPT, "service_ids": ["blk-45", "toc-nhuom"]},
-     {"upcoming_services": ["blk-45"],
-      "state": {"turn_facts": [_service_fact().model_dump(mode="json")]}}, None),
-    ("service_task_allowed", "service_task", {"request": "Price of dyeing",
-                                              "continue_session": False, "asks_price": True},
-     {"known": [_service_fact()]}, None),
+
 ]
 
 
@@ -411,102 +378,16 @@ async def test_decide_pending_refused_by_veto_records_nothing(test_db):
     assert (await ledger.record(turn_id)).decision is None
 
 
-async def test_appointment_task_is_allowed_after_decide(test_db, monkeypatch):
-    await default_hours(test_db)
+async def test_read_only_appointment_task_while_pending(test_db, monkeypatch):
     user = await a_user(test_db)
     await _pending(test_db, user)
-    use_model(monkeypatch, scripted([result(status="ok")]))
-    model = scripted([
-        tool_call("appointment_task", _APPT),
-        tool_call("decide_pending", {**_DECIDE, "label": "reject"}),
-        tool_call("appointment_task", _APPT),
-        AIMessage(content="Dạ"),
-    ])
-
-    state, *_ = await _orchestrator_turn(test_db, user, model, question="thôi, đặt 4 giờ chiều mai")
-
-    refused, decided, allowed = _tool_messages(state)
-    assert _error_code(refused) == "must_decide_pending"
-    assert json.loads(decided.content)["outcome"] == "rejected"
-    assert allowed.status != "error"
-    assert json.loads(allowed.content)["agent"] == "appointment"
-    assert state["pending_outcome"]["outcome"] == "rejected"
-    assert state["turn_facts"][-1] == {"kind": "agent_status", "agent": "appointment",
-                                       "status": "ok"}
-
-
-# ---------------------------------------------------------------------------
-# Task 2b: `service_task` gains `asks_price`
-# ---------------------------------------------------------------------------
-
-
-async def test_service_task_schema_requires_asks_price(test_db):
-    await default_hours(test_db)
-    user = await a_user(test_db)
-    holder = SnapshotHolder(test_db, user, asked_at=now_utc(), thread_id=THREAD_ID,
-                            services=Ledger())
-    tools = {tool.name: tool for tool in make_orchestrator_tools(test_db, user, holder)}
-    schema = convert_to_openai_tool(tools["service_task"], strict=True)
-    params = schema["function"]["parameters"]
-    assert "asks_price" in params["required"]
-    assert params["properties"]["asks_price"]["type"] == "boolean"
-    assert "default" not in json.dumps(params["properties"]["asks_price"])
-
-
-@pytest.mark.parametrize("asks_price", [True, False])
-async def test_service_task_marks_asked_price_facts(test_db, monkeypatch, asks_price):
-    await default_hours(test_db)
-    await seed_services(test_db)
-    user = await a_user(test_db)
-    use_model(monkeypatch, scripted([
-        tool_call("search_services", {"query": "nhuộm"}), result(status="ok"),
-    ]))
-    model = scripted([
-        tool_call("service_task", {"request": "Price of dyeing.", "continue_session": False,
-                                   "asks_price": asks_price}),
-        AIMessage(content="Dạ"),
-    ])
-
-    state, *_ = await _orchestrator_turn(test_db, user, model, question="nhuộm tóc giá bao nhiêu em")
-
+    use_model(monkeypatch, scripted([tool_call("list_my_appointments", {}), result(status="ok")]))
+    model = scripted([tool_call("appointment_task", {"request": "List upcoming appointments"}),
+                      AIMessage(content="Dạ")])
+    state, *_ = await _orchestrator_turn(test_db, user, model, question="Chị có lịch nào?")
     [message] = _tool_messages(state)
-    assert message.status != "error"
-    service_facts = [fact for fact in state["turn_facts"] if fact["kind"] == "service"]
-    assert service_facts
-    assert all(fact["asked_price"] is asks_price for fact in service_facts)
-
-
-async def test_asks_price_on_a_price_list_marks_no_fact(test_db, monkeypatch):
-    """Controller ruling: a real customer asking for the price list also makes the
-    Orchestrator set `asks_price=True`. Marking `asked_price` must still only ever
-    land on the service the customer NAMED (`identified`), never on listed
-    candidates — otherwise the plan would force a price act for every listed
-    service (spec "Bổ sung: asks_price")."""
-    await default_hours(test_db)
-    await seed_services(test_db)
-    user = await a_user(test_db)
-    use_model(monkeypatch, scripted([
-        tool_call("list_services", {"category": "toc"}), result(status="ok"),
-    ]))
-    model = scripted([
-        tool_call("service_task", {"request": "Hair price list.", "continue_session": False,
-                                   "asks_price": True}),
-        AIMessage(content="Dạ"),
-    ])
-
-    state, *_ = await _orchestrator_turn(test_db, user, model, question="bảng giá làm tóc")
-
-    [message] = _tool_messages(state)
-    assert message.status != "error"
-    service_facts = [fact for fact in state["turn_facts"] if fact["kind"] == "service"]
-    assert len(service_facts) >= 2
-    assert all(fact["identified"] is False for fact in service_facts)
-    assert all(fact["asked_price"] is False for fact in service_facts)
-
-
-# ---------------------------------------------------------------------------
-# Task 3: `remember_address`
-# ---------------------------------------------------------------------------
+    assert message.artifact["results"][0]["result"]["appointments"] == []
+    assert message.artifact["evidence"] == {}
 
 
 async def test_remember_address_rejects_unknown_form(test_db):
@@ -522,3 +403,19 @@ async def test_remember_address_rejects_unknown_form(test_db):
     [message] = _tool_messages(state)
     assert _error_code(message) == "bad_args"
     assert (await UserRepository(test_db).get_by_id(str(user.id))).self_address is None
+
+
+async def test_retry_budget_reads_stateless_specialist_failures(test_db):
+    user = await a_user(test_db)
+    request, holder = await _request(test_db, user, "appointment_task", _APPT, {})
+    turn_id = request.runtime.context.turn_id
+
+    def failure(turn):
+        return ToolMessage(content="failed", name="appointment_task", tool_call_id=uuid.uuid4().hex,
+                           status="error", artifact={"turn_id": turn, "domain": "appointment"})
+
+    request.state["messages"] += [failure("old"), failure(turn_id)]
+    middleware = ToolRulesMiddleware(holder)
+    assert await middleware._violation(request) is None
+    request.state["messages"].append(failure(turn_id))
+    assert await middleware._violation(request) == "retry_exhausted"

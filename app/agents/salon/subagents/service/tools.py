@@ -1,15 +1,4 @@
-"""Tool của agent Dịch vụ & giá (spec §3.1, §6.1). Ba tool CHỈ ĐỌC danh mục
-qua `ServiceCatalogService` — không tool nào ghi gì.
-
-Dựng lại MỖI LẦN GỌI agent con (`make_service_tools(ctx)`, async vì enum phải
-đọc DB): enum `service_id` của `get_service` là các id ĐANG HOẠT ĐỘNG lúc này
-— model không gõ được id bịa hay id dịch vụ đã ngừng. Danh mục rỗng thì không
-dựng `get_service` (Literal rỗng không hợp lệ), như `propose_cancel` khi khách
-không có lịch.
-
-Giá / thời lượng trong JSON trả model chỉ để model đọc; dữ kiện của lượt
-(`ServiceFact`) do `agent.py::extract_service` đọc LẠI từ danh mục.
-"""
+"""Read active catalog services and their current price ranges and durations."""
 from __future__ import annotations
 
 import json
@@ -54,7 +43,7 @@ async def make_service_tools(ctx: RunContext) -> list[BaseTool]:
             return _dumps({"error": "service_not_found"})
         return _dumps({"service": _view(service)})
 
-    async def list_services(category: Optional[ServiceCategory] = None) -> str:
+    async def list_services(category: ServiceCategory | None = None) -> str:
         services = await catalog.list(category)
         return _dumps({"category": category, "services": [_view(s) for s in services]})
 
@@ -86,8 +75,7 @@ async def make_service_tools(ctx: RunContext) -> list[BaseTool]:
     if active_ids:
         tools.insert(1, StructuredTool.from_function(
             coroutine=get_service, name="get_service",
-            description=("One service by its id (from a search or list result, or the session "
-                         "memory), as JSON `service` with price range and duration."),
+            description=("One service by its id (from a search or list result), as JSON `service` with price range and duration."),
             args_schema=create_model(
                 "GetServiceArgs", __base__=BaseModel,
                 service_id=(Literal[tuple(active_ids)], Field(

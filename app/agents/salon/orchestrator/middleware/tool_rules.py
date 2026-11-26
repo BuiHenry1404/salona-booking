@@ -1,37 +1,9 @@
-"""Luật kiểm tool call của Orchestrator (Task 11, spec §3.3 hàng "Kiểm tool
-call", §4.1, §8; docs/architech-agent.md luật 3, 4, 6).
-
-`ToolRulesMiddleware.awrap_tool_call` chạy TRƯỚC mỗi tool điều khiển
-(`CONTROL_TOOLS`). Vi phạm → trả `ToolMessage(status="error",
-content=JSON{error_code, hint})`, KHÔNG gọi handler (tool không chạy, DB không
-đổi); model đọc mã + gợi ý rồi tự sửa ở vòng sau. Ẩn tool theo trạng thái ở
-từng lần gọi model là việc của ContextMiddleware (Task 13) — luật ở đây là
-lưới an toàn của nó, không thay nó.
-
-Thứ tự kiểm (dừng ở luật đầu tiên trượt):
-
-1. `bad_args` — tham số sai schema (kiểm lại ở đây vì các luật sau đọc tham số).
-1b. `unknown_service` — `service_ids` ngoài các id code đã biết.
-2. `no_session` — `continue_session=true` mà agent đó không có phiên còn hạn.
-3. `must_decide_pending` — `appointment_task` khi đề xuất chờ chưa quyết.
-4. `no_pending` / `already_decided` — `decide_pending` sai lúc.
-5. `one_proposal_per_turn` — `appointment_task` khi lượt đã có đề xuất mới.
-6. `retry_exhausted` — gọi lại agent đã `failed` hai lần trong lượt.
-7. `same_agent_twice_in_round` — hai call cùng agent con trong một vòng.
-
-`remember_address` (Task 3, spec "Xưng hô") không phải agent con nên không
-có mặt trong `_TASK_AGENTS`: mọi luật từ (2) tới (6) không áp cho nó, chỉ
-`bad_args` (1) và lưới `same_agent_twice_in_round` (7, vô hại — một lượt chỉ
-cần gọi nó một lần) còn hiệu lực.
-
-`service_unclear` / `service_required` (spec §4.1, §6.2) KHÔNG ở đây (Ruling
-R16): chúng chỉ áp cho đề xuất ĐẶT MỚI, nên nằm trong `propose_appointment` của
-agent Đặt lịch — xem lịch, huỷ, dời không bị chặn vì dịch vụ.
-"""
+"""Validate public control-tool arguments and decision ordering."""
 from __future__ import annotations
 
 import json
-from typing import Any, Awaitable, Callable, Optional
+from collections.abc import Awaitable
+from typing import Any, Callable
 
 from langchain.agents.middleware import AgentMiddleware
 from langchain_core.messages import AIMessage, ToolMessage
@@ -40,7 +12,8 @@ from langgraph.types import Command
 from pydantic import ValidationError
 
 from app.agents.salon.orchestrator.state import SalonState
-from app.agents.salon.shared.context import SnapshotHolder, TurnSnapshot
+from app.agents.salon.shared.context import SnapshotHolder
+
 # Từ `shared/`, không qua `orchestrator/tools.py`: tools.py import
 # `middleware/budget.py`, import ngược lại sẽ thành vòng.
 from app.agents.salon.shared.tool_names import CONTROL_TOOLS
@@ -58,17 +31,9 @@ _TASK_AGENTS = {
 _HINTS = {
     "bad_args": "Arguments do not match the tool schema. Send every parameter with the right "
                 "type (use null for an empty optional value).",
-    "unknown_service": "service_ids may only contain service ids already identified in this "
-                       "conversation. Pass null or ask the service agent first.",
-    "no_session": "This agent has no waiting session (none, or it expired). Call it with "
-                  "continue_session=false as a new task.",
-    "must_decide_pending": "A proposal is pending. Call decide_pending first, then the "
-                           "appointment task if still needed.",
     "no_pending": "There is no pending proposal to decide.",
     "already_decided": "The pending proposal was already decided in this turn. Do not call "
                        "decide_pending again.",
-    "one_proposal_per_turn": "A new proposal was already created this turn. Answer the "
-                             "customer and let them confirm it first.",
     "retry_exhausted": "This agent already failed twice this turn. Do not call it again; "
                        "answer the customer with what is known.",
     "same_agent_twice_in_round": "Only one call per agent in the same step. Put everything "
@@ -99,20 +64,6 @@ def _bad_args(request: ToolCallRequest) -> bool:
     return False
 
 
-def _service_choices(snapshot: TurnSnapshot, state: dict) -> set[str]:
-    """Id dịch vụ code đã biết (spec §4.1): `ServiceFact` lượt này ∪ đề xuất
-    chờ ∪ dịch vụ đã chốt ở lượt trước ∪ dịch vụ của lịch sắp tới (dời lịch
-    THÊM dịch vụ truyền cả id cũ, spec §6.2)."""
-    choices = {fact["service_id"] for fact in state.get("turn_facts", [])
-               if fact.get("kind") == "service"}
-    for appt in snapshot.upcoming:
-        choices.update(appt.service_ids)
-    if snapshot.pending is not None:
-        choices.update(snapshot.pending.service_ids)
-    choices.update(fact.service_id for fact in snapshot.known_services)
-    return choices
-
-
 def _earlier_in_round(request: ToolCallRequest, state: dict) -> bool:
     """Trong AIMessage phát ra call này, có call CÙNG TÊN đứng trước nó không.
     Các call cùng vòng chạy song song trên cùng một state, nên luật đếm theo
@@ -137,36 +88,28 @@ class ToolRulesMiddleware(AgentMiddleware[SalonState, Any]):
         super().__init__()
         self.holder = holder
 
-    async def _violation(self, request: ToolCallRequest) -> Optional[str]:
+    async def _violation(self, request: ToolCallRequest) -> str | None:
         name = request.tool_call["name"]
         args = request.tool_call["args"]
         state = request.state
         if _bad_args(request):
             return "bad_args"
-        snapshot = await self.holder.current()
-
-        service_ids = args.get("service_ids") or []
-        if service_ids and not set(service_ids) <= _service_choices(snapshot, state):
-            return "unknown_service"
-
         agent = _TASK_AGENTS.get(name)
-        if agent is not None and args.get("continue_session") and agent not in snapshot.sessions:
-            return "no_session"
-
-        pending_decided = bool(state.get("pending_decided"))
-        if name == "appointment_task" and snapshot.pending is not None and not pending_decided:
-            return "must_decide_pending"
+        if agent and not args["request"].strip():
+            return "bad_args"
 
         if name == "decide_pending":
-            if pending_decided or _earlier_in_round(request, state):
+            if state.get("pending_decided") or _earlier_in_round(request, state):
                 return "already_decided"
-            if snapshot.pending is None:
+            if (await self.holder.current()).pending is None:
                 return "no_pending"
             return None
 
-        if name == "appointment_task" and state.get("proposals_created", 0) >= 1:
-            return "one_proposal_per_turn"
-        if state.get("failed_calls", []).count(agent) >= 2:
+        failures = sum(isinstance(message, ToolMessage) and message.name == name
+                       and message.status == "error" and isinstance(message.artifact, dict)
+                       and message.artifact.get("turn_id") == request.runtime.context.turn_id
+                       for message in state.get("messages", []))
+        if agent and max(failures, state.get("failed_calls", []).count(agent)) >= 2:
             return "retry_exhausted"
         if _earlier_in_round(request, state):
             return "same_agent_twice_in_round"
