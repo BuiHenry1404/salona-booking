@@ -60,7 +60,7 @@ def count_reducer(old: int, new: Any) -> int:
     return old + new
 
 
-class SalonState(AgentState):
+class SalonState(AgentState[dict]):
     """Extends `langchain.agents.AgentState` (brings `messages`) with the
     per-turn keys of spec §3.4. No `sessions` / `opened_sessions` key here —
     waiting sessions live in Mongo, see the module docstring."""
@@ -79,6 +79,14 @@ class SalonState(AgentState):
     # mẫu) đã báo — `plan.announce_turn_ids()`; `run_turn` đọc để
     # `mark_announced`.
     announced_turn_ids: NotRequired[list[str]]
+
+    booking_intent: NotRequired[Optional[dict]]
+    last_customer_at: NotRequired[Optional[str]]
+    booking_committed_turn_id: NotRequired[Optional[str]]
+    booking_control_result: NotRequired[Optional[dict]]
+    booking_commit_result: NotRequired[Optional[dict]]
+    # UI projection of the proposal persisted in Mongo.
+    proposal_interrupt_payload: NotRequired[Optional[dict]]
 
 
 def read_facts(state) -> list[TurnFact]:
