@@ -248,6 +248,21 @@ def _selected_parts(quote: str | None, destination: str, today: date) -> list[st
     return parts if all(_starts_with_slot_clock(p, today) for p in parts[1:]) else []
 
 
+def _is_source_clock(tokens: list[str]) -> bool:
+    """The entire comma suffix must be a single clock, optionally introduced by từ/lúc."""
+    for marker in ("tu", "luc"):
+        if tokens and strip_diacritics(tokens[0]) == marker:
+            tokens = tokens[1:]
+    if tokens and ":" in tokens[0] and scan_times(tokens[0]):
+        # The scanner reads a trailing period on spoken clocks (“9 giờ 00 sáng”).
+        tokens = [tokens[0].replace(":", " giờ "), *tokens[1:]]
+    clocks = scan_times(" ".join(tokens))
+    # Both edges must contribute to that same clock. An inquiry with a clock
+    # somewhere inside it cannot serve as the source of the move.
+    return (len(clocks) == 1 and clocks != scan_times(" ".join(tokens[1:]))
+            and clocks != scan_times(" ".join(tokens[:-1])))
+
+
 def _move_source_days(source: str, today: date, *, complete_quote: bool = False) -> set[date] | None:
     """Only the same appointment's source can supply an implicit destination day."""
     sentences = split_sentences(source)
@@ -263,12 +278,14 @@ def _move_source_days(source: str, today: date, *, complete_quote: bool = False)
     for i, token in enumerate(tokens):
         if token not in _SLOT_SEPARATORS | {"còn", "con"}:
             continue
-        if complete_quote and token == "," and bare[i + 1:i + 2] == ["tu"]:
-            continue  # the explicit source clock qualifies the preceding move
+        if complete_quote and token == "," and _is_source_clock(tokens[i + 1:]):
+            if scan_times(" ".join(tokens[:i])):
+                return None  # another clock precedes the source in this assignment
+            continue
         if anchor is not None and i > anchor:
             # A named move may contain service conjunctions and qualifiers,
             # including a comma before its explicit “từ [clock]” source.
-            if token in {",", ";"} and bare[i + 1:i + 2] != ["tu"]:
+            if token in {",", ";"} and (complete_quote or bare[i + 1:i + 2] != ["tu"]):
                 return None
             continue
         prefix = tokens[start:i]

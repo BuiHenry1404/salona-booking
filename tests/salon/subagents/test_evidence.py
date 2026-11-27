@@ -466,3 +466,29 @@ async def test_move_cannot_inherit_day_from_a_broader_assignment(test_db, monkey
     msg = await invoke(test_db, user, APPOINTMENT, request, model, monkeypatch, question,
                        known_day=at.date() + timedelta(days=1))
     assert msg.artifact["evidence"] == {}
+
+
+@pytest.mark.parametrize("clause,offset", [
+    ("Chuyển lịch ngày mai, lúc 9:00 sang 14:00", 0),
+    ("Chuyển lịch ngày kia, 9:00 sang 14:00", 1),
+    ("Chuyển lịch ngày mai, từ 9 giờ sáng sang 14:00", 0),
+    ("Chuyển lịch ngày kia, từ lúc 9:00 sáng sang 14:00", 1),
+    ("Tiệm rảnh lúc 16:00 ngày mai, từ 9:00 sang 14:00", None),
+    ("Chuyển lịch ngày mai, tiệm rảnh lúc 9:00 sang 14:00", None),
+])
+@pytest.mark.parametrize("known_offset", [None, 0, 1])
+async def test_quoted_move_comma_introduces_one_source_clock(
+    test_db, monkeypatch, clause, offset, known_offset,
+):
+    await default_hours(test_db)
+    user = await a_user(test_db)
+    tomorrow = tomorrow_at(14)
+    attempts = [tomorrow.replace(hour=hour) + timedelta(days=day)
+                for day in (0, 1) for hour in (9, 14, 16)]
+    model = scripted([tool_calls(*[("hold_slot", {"iso": at.isoformat()}) for at in attempts]),
+                      result(status="ok")])
+    known_day = tomorrow.date() + timedelta(days=known_offset) if known_offset is not None else None
+    msg = await invoke(test_db, user, APPOINTMENT, f'HOLD exact requested slot "{clause}"',
+                       model, monkeypatch, clause + ", còn 16:00 có trống không?", known_day=known_day)
+    expected = [(tomorrow + timedelta(days=offset)).isoformat()] if offset is not None else []
+    assert [record["item"]["iso"] for record in msg.artifact["evidence"].values()] == expected
