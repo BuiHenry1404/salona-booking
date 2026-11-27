@@ -11,6 +11,7 @@ from app.agents.salon.shared.text_scan import (
     scan_day_offsets,
     scan_times,
     scan_weekdays,
+    split_sentences,
     words,
 )
 from app.agents.salon.shared.timeparse import _to_24h
@@ -138,10 +139,18 @@ def _requested_days(phrase: str, today: date) -> set[date] | None:
     return days
 
 
+_MOVE_SEPARATORS = {"sang", "thành", "tới"}
+_SLOT_SEPARATORS = {"và", "va", "rồi", "với", ",", ";"}
+
+
+def _slot_tokens(phrase: str) -> list[str]:
+    return phrase.replace(";", " ; ").replace(",", " , ").split()
+
+
 def _split_at(phrase: str, separators: set[str]) -> list[str]:
     """Split at whole words while retaining numeric clock and date separators."""
     parts = [[]]
-    for word in phrase.split():
+    for word in _slot_tokens(phrase):
         if word in separators or word.strip(".,;:!?").casefold() in separators:
             parts.append([])
         else:
@@ -151,18 +160,20 @@ def _split_at(phrase: str, separators: set[str]) -> list[str]:
 
 def _move_sides(phrase: str) -> tuple[str, str]:
     """Keep a clock's unaccented morning marker when separating source and destination."""
-    tokens = phrase.split()
+    tokens = _slot_tokens(phrase)
     for index, token in enumerate(tokens):
         marker = token.casefold().strip(".,;:!?")
-        if marker not in {"sang", "thành", "tới"}:
+        if marker not in _MOVE_SEPARATORS:
             continue
         source = " ".join(tokens[:index])
         destination = " ".join(tokens[index + 1:])
         if marker == "sang" and scan_times(source) != scan_times(source + " sang"):
-            # The clock scanner consumed this token as a period. A following
-            # bare clock in an explicit "from ... to ..." can also start a move.
-            next_word = tokens[index + 1] if destination else ""
-            if not (next_word[:1].isdigit() and {"tu", "từ"}.intersection(words(source))):
+            # Between clocks, "sang" introduces the destination. A clock after
+            # another separator belongs to that later phrase ("9 gio sang va 2h").
+            sentence = split_sentences(" ".join(tokens[index:]))[0]
+            after_marker = sentence.partition(" ")[2]
+            following = _split_at(after_marker, _MOVE_SEPARATORS | _SLOT_SEPARATORS)[0]
+            if not scan_times(following):
                 continue
         return source, destination
     return phrase, phrase
@@ -183,8 +194,7 @@ def _requested_slot(at: datetime, ctx: RunContext) -> bool:
     destination_days = _requested_days(destination, today)
     if destination_days is None:
         return False
-    parts = _split_at(destination.replace(";", " ; ").replace(",", " , "),
-                      {"và", "va", "rồi", "với", ",", ";"})
+    parts = _split_at(destination, _SLOT_SEPARATORS)
     for part in parts:
         days = _requested_days(part, today) or destination_days or shared_days
         if not days and ctx.known_day and not scan_weekdays(phrase):

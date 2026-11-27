@@ -218,6 +218,9 @@ async def test_explicit_24_hour_clock(test_db, monkeypatch):
     ("Dời lịch ngày mai từ 9 giờ sáng sang 10 giờ sáng", 0, 9, False),
     ("Dời lịch ngày mai từ 9 giờ sáng sang ngày kia 10 giờ sáng", 1, 10, True),
     ("Dời lịch ngày mai từ 9 giờ sáng sang ngày kia 10 giờ sáng", 0, 10, False),
+    ("Dời lịch ngày mai 9 giờ sang 14:00", 0, 14, True),
+    ("Dời lịch ngày mai 9 giờ sang 14:00", 0, 9, False),
+    ("Dời lịch ngày mai 9 giờ sang ngày kia lúc 14:00", 1, 14, True),
     ("Đừng đặt ngày mai lúc 10 giờ sáng", 0, 10, False),
 ])
 async def test_explicit_customer_destination(test_db, monkeypatch, question, days, hour, expected):
@@ -239,6 +242,7 @@ async def test_explicit_customer_destination(test_db, monkeypatch, question, day
     ("Doi lich ngay mai tu 9 gio sang sang 10 gio sang", 10, True),
     ("Doi lich ngay mai tu 9 gio sang sang 10 gio sang", 9, False),
     ("Dat ngay mai 9 gio sang va 2 gio chieu", 9, True),
+    ("Dat ngay mai 9 gio sang. Lich 14:00 con trong chu?", 14, False),
 ])
 async def test_unaccented_selected_clock(test_db, monkeypatch, question, hour, expected):
     await default_hours(test_db)
@@ -258,5 +262,18 @@ async def test_move_resolves_original_clock_with_its_morning_period(test_db, mon
     model = scripted([tool_call("resolve_target", {}), result(status="ok")])
     msg = await invoke(test_db, user, APPOINTMENT, "Resolve move target", model, monkeypatch,
                        question="Doi lich ngay mai tu 9 gio sang sang 2 gio chieu")
+    [record] = msg.artifact["evidence"].values()
+    assert record["item"]["appointment_id"] == str(original.id)
+
+
+async def test_move_between_clocks_without_from_resolves_source(test_db, monkeypatch):
+    await default_hours(test_db)
+    user = await a_user(test_db)
+    appointments = AppointmentService(test_db)
+    original = await appointments.create(user, tomorrow_at(9), None)
+    await appointments.create(user, tomorrow_at(14), None)
+    model = scripted([tool_call("resolve_target", {}), result(status="ok")])
+    msg = await invoke(test_db, user, APPOINTMENT, "Resolve move target", model, monkeypatch,
+                       question="Dời lịch ngày mai 9 giờ sang 14:00")
     [record] = msg.artifact["evidence"].values()
     assert record["item"]["appointment_id"] == str(original.id)
