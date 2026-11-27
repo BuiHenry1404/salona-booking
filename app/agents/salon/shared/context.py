@@ -29,6 +29,7 @@ from app.core.errors import UnknownServiceError
 from app.core.text import single_line
 from app.core.vi_format import derive_address, format_vi_datetime, format_vi_hhmm
 from app.models.appointment import NOTE_MAX, Appointment
+from app.models.proposal import Proposal
 from app.models.shop import ShopHours, ShopStatusView
 from app.models.user import FULL_NAME_MAX, STAFF_NOTE_MAX, User
 from app.models.waiting_session import WaitingSession
@@ -223,6 +224,10 @@ def _pending_view(proposal, *, now: datetime) -> Optional[PendingView]:
     if (proposal is None or proposal.status != "pending" or proposal.expires_at <= now
             or proposal.created_at >= now):
         return None
+    return pending_view(proposal)
+
+
+def pending_view(proposal: Proposal) -> PendingView:
     return PendingView(
         id=str(proposal.id),
         kind=proposal.kind,

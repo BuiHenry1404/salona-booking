@@ -529,7 +529,7 @@ class TestCompleteProposalContract:
             # Lượt 2: hỏi giờ mở cửa — lượt gõ chữ khi có đề xuất chờ phải
             # `decide_pending` trước (nhãn `none`: nói chuyện khác), đề xuất
             # vẫn chờ, nút vẫn hiện.
-            tool_call("decide_pending", {"label": "none", "aside": None,
+            tool_call("decide_pending", {"label": "none", "aside": None, "change": None,
                                          "reason": "The customer asks about opening hours."}),
             tool_call("shop_info_task", {"request": "Opening hours.", "continue_session": False}),
             hours,

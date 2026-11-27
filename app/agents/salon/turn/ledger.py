@@ -183,6 +183,14 @@ class TurnLedger:
             error=decision.error,
         )
 
+    async def decision_for_proposal(self, *, user_id: str, thread_id: str, proposal_id: str,
+                                    outcome: str) -> TurnRecord | None:
+        doc = await self._collection.find_one(
+            {"user_id": user_id, "thread_id": thread_id, "decision.proposal_id": proposal_id,
+             "decision.outcome": outcome}, sort=[("asked_at", 1)],
+        )
+        return TurnRecord.model_validate(doc) if doc else None
+
     async def record(self, turn_id: str) -> TurnRecord | None:
         doc = await self._collection.find_one({"turn_id": turn_id})
         if doc is None:

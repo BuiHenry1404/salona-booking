@@ -93,6 +93,7 @@ class PendingView(BaseModel):
 
 
 class PendingOutcome(BaseModel):
+    change: Optional[Literal["time", "service", "both"]] = None
     outcome: PendingOutcomeName
     proposal_id: str
     kind: str

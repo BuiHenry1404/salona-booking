@@ -14,14 +14,15 @@ from pydantic import Field
 
 from app.agents.salon.orchestrator.decide import (
     Aside,
+    Change,
     DecideLabel,
-    apply_decision,
+    decide_and_advance,
     veto,
 )
 from app.agents.salon.orchestrator.middleware.budget import BudgetMiddleware
 from app.agents.salon.orchestrator.state import SalonContext, SalonState
 from app.agents.salon.shared.context import SnapshotHolder, TurnSnapshot
-from app.agents.salon.shared.schemas import DecisionFact
+from app.agents.salon.shared.schemas import DecisionFact, PendingOutcome
 
 # `CONTROL_TOOLS` sống ở `shared/` (guard cần nó mà không được import
 # `orchestrator/`); re-export ở đây cho code/test cũ đọc nó từ tools.
@@ -43,10 +44,12 @@ _REQUEST_DESCRIPTION = (
 )
 
 
-def protected_moments(snapshot: TurnSnapshot) -> list[datetime]:
+def protected_moments(snapshot: TurnSnapshot, intent: dict | None = None) -> list[datetime]:
     """Giờ đang GIỮ cho yêu cầu kế (`memory.next_requests` của phiên Đặt lịch,
     spec §5.1): khách nhắc lại các giờ này khi đồng ý đề xuất đầu không phải
     là đổi ý — `veto` không được hạ `approve` thành `change` vì chúng."""
+    if intent:
+        return [datetime.fromisoformat(item["held"]["iso"]) for item in intent["next_requests"] if item["held"]]
     session = snapshot.sessions.get("appointment")
     if session is None:
         return []
@@ -105,12 +108,14 @@ def make_orchestrator_tools(
     async def decide_pending(
         label: Annotated[DecideLabel, Field(
             description="What the customer's message means for the pending proposal: approve "
-                        "(agrees), reject (declines), change (wants another time), unclear "
+                        "(agrees), reject (declines), change (wants another time or service), unclear "
                         "(cannot tell), none (talks about something else).")],
         aside: Annotated[Aside | None, Field(
             description="relative_free: agrees only 'if free' / relative to something; "
                         "defer_only: wants to decide later; defer_with_request: decide later "
                         "and asks something else. null otherwise.")],
+        change: Annotated[Change | None, Field(
+            description="For change, specify time, service, or both. Otherwise null.")],
         reason: Annotated[str, Field(description="One short English sentence: why this label.")],
         runtime: ToolRuntime[SalonContext, SalonState],
     ) -> Command | ToolMessage:
@@ -124,17 +129,22 @@ def make_orchestrator_tools(
             return _error(runtime, "no_pending", "There is no pending proposal to decide.")
 
         checked = veto(label, aside, context.question, pending, context.asked_at,
-                       protected=protected_moments(snapshot))
+                       protected=protected_moments(snapshot, runtime.state.get("booking_intent")), change=change)
         if checked.reject_code is not None:
             return _error(runtime, checked.reject_code,
                           "The customer only repeated the proposed time; that is not a change. "
                           "Choose another label.")
 
-        outcome = await apply_decision(
-            db, user, pending=pending, label=checked.label, turn_id=context.turn_id,
-            asked_at=context.asked_at, ledger=TurnLedger(db), thread_id=context.thread_id,
+        patch = await decide_and_advance(
+            runtime.state, db=db, user=user, proposal_id=pending.id, label=checked.label,
+            change=change if label == "change" else None,
+            holder=holder, turn_id=context.turn_id, asked_at=context.asked_at,
+            ledger=TurnLedger(db), thread_id=context.thread_id,
         )
-        holder.mark_stale()
+        if "pending_outcome" not in patch:
+            detail = patch.get("booking_control_result") or patch["booking_commit_result"]
+            return _error(runtime, detail.get("code", detail["status"]), "Recheck the pending proposal.")
+        outcome = PendingOutcome.model_validate(patch["pending_outcome"])
         logger.info("pending_decided", extra={
             "user_id": str(user.id), "turn_id": context.turn_id, "thread_id": context.thread_id,
             "label": label, "applied_label": checked.label, "veto_reason": checked.reason,
@@ -156,7 +166,7 @@ def make_orchestrator_tools(
             "messages": [ToolMessage(content=json.dumps(summary, ensure_ascii=False),
                                      name="decide_pending", tool_call_id=runtime.tool_call_id)],
             "pending_decided": True,
-            "pending_outcome": outcome.model_dump(mode="json"),
+            **patch,
             "decide_calls": runtime.state.get("decide_calls", 0) + 1,
             "turn_facts": [fact.model_dump(mode="json")],
         })

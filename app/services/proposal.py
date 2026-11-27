@@ -79,6 +79,16 @@ def _checked_instant(value: str) -> datetime:
     return instant.astimezone(timezone.utc)
 
 
+def assembly_key(user_id: str, thread_id: str, intent_id: str, kind: str,
+                 start: datetime | None, service_ids: list[str] | None,
+                 target: str | None, previous: datetime | None) -> str:
+    identity = [user_id, thread_id, intent_id, kind,
+                start.astimezone(timezone.utc).isoformat() if start and kind != "cancel" else None,
+                sorted(set(service_ids or [])), target,
+                previous.astimezone(timezone.utc).isoformat() if previous else None]
+    return hashlib.sha256(json.dumps(identity, separators=(",", ":")).encode()).hexdigest()
+
+
 class PendingProposalConflict(AppError):
     status_code = 409
     message = "Đã có đề xuất đang chờ xác nhận trong cuộc trò chuyện này"
@@ -108,10 +118,7 @@ class ProposalService:
         previous_at = _checked_instant(previous) if previous else None
         ids = validated["service_ids"]
         user_id = str(user.id)
-        identity = [user_id, thread_id, intent_id, kind,
-                    start.isoformat() if kind != "cancel" else None,
-                    sorted(set(ids or [])), target, previous_at.isoformat() if previous_at else None]
-        key = hashlib.sha256(json.dumps(identity, separators=(",", ":")).encode()).hexdigest()
+        key = assembly_key(user_id, thread_id, intent_id, kind, start, ids, target, previous_at)
         now = now_utc()
         await self.repo.expire_pending(user_id, thread_id=thread_id, now=now)
         data = {

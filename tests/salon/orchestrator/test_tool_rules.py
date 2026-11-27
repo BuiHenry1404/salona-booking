@@ -151,7 +151,7 @@ async def test_orchestrator_tool_schemas_do_not_change_between_turns(test_db):
 
 _APPT = {"request": "HOLD exact requested slot tomorrow at 4pm"}
 _SHOP = {"request": "Is the shop open tomorrow at 9?"}
-_DECIDE = {"label": "approve", "aside": None, "reason": "customer agreed"}
+_DECIDE = {"label": "approve", "aside": None, "change": None, "reason": "customer agreed"}
 
 # (id, tool, args, setup, expected error_code hoặc None = được phép)
 _RULES = [
@@ -419,3 +419,18 @@ async def test_retry_budget_reads_stateless_specialist_failures(test_db):
     assert await middleware._violation(request) is None
     request.state["messages"].append(failure(turn_id))
     assert await middleware._violation(request) == "retry_exhausted"
+
+
+async def test_typed_change_service_at_same_time_updates_collecting_intent(test_db):
+    await default_hours(test_db)
+    user = await a_user(test_db)
+    await seed_services(test_db)
+    proposal = await _pending(test_db, user, hour=15, service_ids=["blk-45"])
+    model = scripted([tool_call("decide_pending", {**_DECIDE, "label": "change", "change": "service"}),
+                      AIMessage(content="Dạ")])
+    state, _, _, ledger, turn_id = await _orchestrator_turn(
+        test_db, user, model, question="Đổi sang sơn thường, vẫn giữ 3 giờ")
+    assert state["booking_intent"]["asks"] == ["service"]
+    assert state["booking_intent"]["held"]["iso"] == tomorrow_at(15).isoformat()
+    assert state["booking_control_result"]["decision"]["proposal_id"] == str(proposal.id)
+    assert (await ledger.record(turn_id)).decision.change == "service"

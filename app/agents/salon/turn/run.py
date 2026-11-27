@@ -45,7 +45,7 @@ from app.agents.salon.guard.templates import BUTTON_STALE_REPLY, button_reply, c
 from app.agents.salon.memory.long_term import consolidate_memory
 from app.agents.salon.memory.store import get_store
 from app.agents.salon.orchestrator.agent import build_orchestrator, recursion_limit
-from app.agents.salon.orchestrator.decide import apply_decision
+from app.agents.salon.orchestrator.decide import decide_and_advance
 from app.agents.salon.orchestrator.middleware.budget import LlmBudgetExceeded
 from app.agents.salon.orchestrator.middleware.turn_start import broken_message_ids
 from app.agents.salon.orchestrator.middleware.turns import BUTTON_MARK, has_calls, previous_replies
@@ -385,10 +385,10 @@ async def _typed_turn(turn: _Turn, text: str, box: _Box) -> AsyncIterator[AgentE
                                      limit=isinstance(exc, _LIMIT_ERRORS))
 
 
-async def _write_button_thread(turn: _Turn, note: str, reply: str) -> None:
+async def _write_button_thread(turn: _Turn, note: str, reply: str, patch: dict | None = None) -> None:
     """Lượt nút không gọi model: MỘT `aupdate_state` ghi việc bấm nút + câu báo,
     để lượt gõ chữ sau Orchestrator biết chuyện đã xảy ra."""
-    await turn.agent.aupdate_state(turn.config, {"messages": [
+    await turn.agent.aupdate_state(turn.config, {**(patch or {}), "messages": [
         HumanMessage(content=note, id=turn.opener_id, additional_kwargs={BUTTON_MARK: True}),
         AIMessage(content=reply, additional_kwargs=dict(CODE_SOURCE)),
     ]}, as_node="model")
@@ -451,24 +451,29 @@ async def _button_turn(turn: _Turn, button: ButtonReply, box: _Box) -> AsyncIter
         box.answer = _Answer(reply, "code", "stale_button")
         return
 
-    outcome: PendingOutcome = await _shielded(apply_decision(
-        turn.db, turn.user, pending=pending,
-        label="approve" if button.decision == "yes" else "reject",
-        turn_id=turn.turn_id, asked_at=turn.asked_at, ledger=turn.ledger,
-        thread_id=turn.thread_id,
+    state = await _state(turn)
+    patch = await _shielded(decide_and_advance(
+        state, db=turn.db, user=turn.user, proposal_id=pending.id, holder=turn.holder,
+        label="approve" if button.decision == "yes" else "reject", change=None,
+        turn_id=turn.turn_id, asked_at=turn.asked_at, ledger=turn.ledger, thread_id=turn.thread_id,
     ))
-    turn.holder.mark_stale()
+    if "pending_outcome" not in patch:
+        reply = BUTTON_STALE_REPLY.format(address=address)
+        await _shielded(_write_button_thread(turn, _stale_note(button.decision, reply), reply, patch))
+        box.answer = _Answer(reply, "code", "stale_button")
+        return
+    outcome = PendingOutcome.model_validate(patch["pending_outcome"])
     reply = button_reply(outcome, address=address, shop_phone=settings.shop_phone,
                          today=snapshot.today)
     logger.info("button_decided", extra={**turn.ids, "outcome": outcome.outcome})
 
-    if outcome.outcome == "approved" and await _has_next_request(turn.holder):
+    if outcome.outcome == "approved" and not state.get("booking_intent") and await _has_next_request(turn.holder):
         async for event in _continue_next(turn, button, outcome, reply, box):
             yield event
         return
 
     note = button_note(outcome, reply, pressed=button.decision, continue_next=False)
-    await _shielded(_write_button_thread(turn, note, reply))
+    await _shielded(_write_button_thread(turn, note, reply, patch))
     # `button_reply` đã nêu quyết định duyệt / thất bại của chính lượt này (R0).
     told = [turn.turn_id] if outcome.outcome in ("approved", "failed") else []
     box.answer = _Answer(reply, "code", "button", announced=told)

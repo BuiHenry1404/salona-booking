@@ -42,6 +42,13 @@ class ProposalRepository:
             {"$set": {"status": "expired", "updated_at": now}},
         )
 
+    async def outstanding(self, user_id: str, *, thread_id: str) -> Proposal | None:
+        doc = await self.collection.find_one(
+            {**_scope(user_id, thread_id), "status": {"$in": ["pending", "approving"]}},
+            sort=[("created_at", -1), ("_id", -1)],
+        )
+        return Proposal(**doc) if doc else None
+
     async def latest_for_user(self, user_id: str, *, thread_id: str) -> Proposal | None:
         doc = await self.collection.find_one(_scope(user_id, thread_id), sort=[("created_at", -1), ("_id", -1)])
         return Proposal(**doc) if doc else None

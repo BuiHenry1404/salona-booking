@@ -1204,7 +1204,7 @@ async def test_cancel_while_a_service_session_waits(test_db, monkeypatch):
 # Đánh dấu "đã báo"
 # ---------------------------------------------------------------------------
 
-APPROVE = {"label": "approve", "aside": None, "reason": "The customer agrees."}
+APPROVE = {"label": "approve", "aside": None, "change": None, "reason": "The customer agrees."}
 
 
 async def seed_r0(db, user, hour: int = 15) -> str:
@@ -1364,3 +1364,20 @@ async def test_continue_next_failure_template_asks_new_proposal(test_db, monkeyp
     messages = await thread_messages(test_db, user)
     assert_valid_thread(messages)
     assert messages[-1].content == done["answer"]
+
+
+async def test_button_slot_conflict_checkpoints_retry(test_db, monkeypatch):
+    await default_hours(test_db)
+    user = await a_user(test_db)
+    model = orchestrator(monkeypatch, [])
+    proposal = await a_proposal(test_db, user)
+    await block_15(test_db)
+    events = await turn(test_db, user, ButtonReply(proposal_id=str(proposal.id), decision="yes"))
+    assert completed(events)["proposal"] is None
+    assert model.calls == []
+    saved = await checkpoint.get_checkpointer().aget_tuple(
+        {"configurable": {"thread_id": await latest_thread_id(test_db, user)}})
+    state = saved.checkpoint["channel_values"]
+    assert state["booking_intent"]["asks"] == ["time"]
+    assert state["booking_intent"]["held"] is None
+    assert state["booking_control_result"]["decision"]["reason"] == "slot_taken"
