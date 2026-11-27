@@ -248,9 +248,20 @@ def _selected_parts(quote: str | None, destination: str, today: date) -> list[st
     return parts if all(_starts_with_slot_clock(p, today) for p in parts[1:]) else []
 
 
-def _is_source_clock(tokens: list[str]) -> bool:
-    """The entire comma suffix must be a single clock, optionally introduced by từ/lúc."""
-    for marker in ("tu", "luc"):
+def _is_source_clock(tokens: list[str], today: date) -> bool:
+    """Match a single source clock and its optional directly attached day."""
+    markers = ("tu", "luc")
+    for start in range(len(tokens)):
+        day = _day_prefix(tokens[start:], today)
+        if day:
+            end = start + len(day)
+            # Before the clock, only its introductory markers may precede the
+            # day. After the clock the day must finish the expression.
+            if end != len(tokens) and any(strip_diacritics(t) not in markers for t in tokens[:start]):
+                return False
+            tokens = tokens[:start] + tokens[end:]
+            break
+    for marker in markers:
         if tokens and strip_diacritics(tokens[0]) == marker:
             tokens = tokens[1:]
     if tokens and ":" in tokens[0] and scan_times(tokens[0]):
@@ -278,7 +289,7 @@ def _move_source_days(source: str, today: date, *, complete_quote: bool = False)
     for i, token in enumerate(tokens):
         if token not in _SLOT_SEPARATORS | {"còn", "con"}:
             continue
-        if complete_quote and token == "," and _is_source_clock(tokens[i + 1:]):
+        if complete_quote and token == "," and _is_source_clock(tokens[i + 1:], today):
             if scan_times(" ".join(tokens[:i])):
                 return None  # another clock precedes the source in this assignment
             continue
