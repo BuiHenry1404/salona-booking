@@ -380,6 +380,12 @@ async def test_pronoun_cannot_cut_negation_from_booking_quote(test_db, monkeypat
      "14:00", None),
     ("Dời lịch từ 9 giờ sáng sang 14:00, còn ngày mai tiệm có rảnh lúc 16:00?",
      "14:00", None),
+    ("Chị hỏi tiệm có rảnh lúc 16:00 ngày mai và dời lịch của chị sang 14:00?",
+     "14:00", None),
+    ("Chi hoi tiem co ranh luc 16:00 ngay mai con doi lich cua chi sang 14:00?",
+     "14:00", None),
+    ("Tiệm mở cửa ngày mai và dời lịch của chị sang 14:00 nhé?", "14:00 nhé?", None),
+    ("Doi lich ngay mai cua con tu 9:00 sang 14:00, con 16:00 co trong khong?", "14:00", 0),
 ])
 @pytest.mark.parametrize("known", [True, False])
 async def test_quoted_move_uses_day_from_its_own_clause(test_db, monkeypatch, question, quote, day, known):

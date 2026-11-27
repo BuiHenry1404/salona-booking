@@ -151,7 +151,10 @@ def _split_at(phrase: str, separators: set[str]) -> list[str]:
     """Split at whole words while retaining numeric clock and date separators."""
     parts = [[]]
     for word in _slot_tokens(phrase):
-        if word in separators or word.strip(".,;:!?").casefold() in separators:
+        token = word.strip(".,;:!?").casefold()
+        # “của con” / “cho con” name a person, including in unaccented text.
+        pronoun = token == "con" and parts[-1] and strip_diacritics(parts[-1][-1]) in {"cua", "cho"}
+        if (word in separators or token in separators) and not pronoun:
             parts.append([])
         else:
             parts[-1].append(word)
@@ -257,10 +260,9 @@ def _quoted_move_context(source: str, destination: str, quote: str, today: date)
     qualifiers = tokens[len(_day_prefix(tokens, today)):]
     if qualifiers and [strip_diacritics(word) for word in qualifiers] != ["luc"]:
         return quote, ""  # the quoted clause is separate from the move destination
-    source_clause = _split_at(source, {",", ";", "còn"})[-1]
-    if len(scan_times(source_clause)) > 1:
-        # Unpunctuated clock-bearing clauses can also use unaccented connectors.
-        source_clause = _split_at(source_clause, _SLOT_SEPARATORS | {"con"})[-1]
+    # A previously identified target may contribute no source clock at all.
+    # Only the clause immediately preceding the move can supply its date.
+    source_clause = _split_at(source, _SLOT_SEPARATORS | {"còn", "con"})[-1]
     return before + quote, source_clause
 
 
