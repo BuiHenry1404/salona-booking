@@ -18,12 +18,12 @@ from app.agents.salon.shared.timeparse import _to_24h
 from app.agents.salon.subagents.dispatch import RunContext
 from app.agents.salon.subagents.time_tool import parse_time, resolve_day
 from app.core.clock import TZ, now_utc, to_local
+from app.core.config import settings
 from app.core.text import strip_diacritics
 from app.core.vi_format import format_vi_datetime
 from app.models.appointment import Appointment
 from app.models.shop import ShopHours
 from app.services.appointment import AppointmentService
-from app.services.service_catalog import ServiceCatalogService
 from app.services.shop import ShopService, fits_before_closing
 
 # Đủ phủ trọn một ngày ở bước 15 phút (96 mốc), có dư — mặc định 12 mốc của
@@ -266,7 +266,6 @@ def _requested_slot(at: datetime, ctx: RunContext) -> bool:
 def make_appointment_tools(ctx: RunContext) -> list[BaseTool]:
     user = ctx.user
     appointments = AppointmentService(ctx.db)
-    catalog = ServiceCatalogService(ctx.db)
     shop = ShopService(ctx.db)
 
     async def _status_of(target: datetime, free: list[datetime], duration: int,
@@ -301,7 +300,7 @@ def make_appointment_tools(ctx: RunContext) -> list[BaseTool]:
                         if str(appt.id) == replaces_appointment_id), None)
             if old is None:
                 return _dumps({"error": "appointment_not_found"})
-        duration = old.duration_minutes if old else await catalog.duration_for([])
+        duration = settings.booking_slot_minutes
         # Đang dời: các mốc của chính lịch cũ tính là trống.
         free = await appointments.find_free_slots(
             parsed_day, limit=WHOLE_DAY, duration_minutes=duration,

@@ -105,6 +105,8 @@ def _appointment_fields(
     if "tgt" in items:
         target = items["tgt"]
         baseline = _target_services(target)
+        if request["target_id"] != target["appointment_id"] and "service" in request.get("asks", []):
+            request["asks"].remove("service")
         request["target_id"] = target["appointment_id"]
         request["previous_at"] = _moment(target["previous_at"])
 
@@ -156,7 +158,11 @@ def missing(intent: dict) -> list[str]:
     asks = []
     if kind in ("move", "cancel") and not (intent.get("target_id") and intent.get("previous_at")):
         asks.append("which_appointment")
-    if kind == "book" and intent["service_wanted"] and not intent["service_ids"]:
+    # A move usually keeps the target's services. Once validation found that
+    # baseline unusable, keep collecting until a new target or service arrives.
+    needs_services = ((kind == "book" and intent["service_wanted"])
+                      or (kind == "move" and "service" in intent.get("asks", [])))
+    if needs_services and not intent["service_ids"]:
         asks.append("service")
     if kind in ("book", "move") and not intent.get("held"):
         asks.append("time" if intent.get("day") else "day")
@@ -187,6 +193,22 @@ class BookingIntentController:
 
     missing = staticmethod(missing)
     start_turn = staticmethod(start_turn)
+
+    @staticmethod
+    def apply_invalidations(intent: dict, validation: dict) -> dict:
+        updated = deepcopy(intent)
+        fields = validation["invalid_fields"]
+        if "target_id" in fields:
+            updated.update(target_id=None, previous_at=None)
+        if "held" in fields:
+            updated["held"] = None
+        if "service_ids" in fields:
+            invalid = set(validation["invalid_service_ids"])
+            updated["service_ids"] = [sid for sid in updated["service_ids"] if sid not in invalid]
+            if updated["kind"] == "move" and not updated["service_ids"]:
+                updated["asks"] = ["service"]
+        updated["asks"] = missing(updated)
+        return updated
 
     def _persisted_target_services(self, request: dict, user_id: str, asked_at: datetime) -> list[str]:
         target = self._target_baseline

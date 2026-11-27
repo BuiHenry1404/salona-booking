@@ -1,6 +1,7 @@
 from datetime import datetime, timedelta, timezone
 
 from app.core.clock import ensure_aware
+from app.core.config import settings
 from app.core.errors import AppError
 
 SLOT_MINUTES = 15
@@ -49,3 +50,8 @@ def slot_keys_for(start_at: datetime, duration_minutes: int) -> list[str]:
         (start + timedelta(minutes=SLOT_MINUTES * i)).strftime(_KEY_FORMAT)
         for i in range(count)
     ]
+
+
+def booking_slot_keys(start_at: datetime) -> list[str]:
+    """Indexed occupancy of a newly booked or rescheduled appointment."""
+    return slot_keys_for(start_at, settings.booking_slot_minutes)

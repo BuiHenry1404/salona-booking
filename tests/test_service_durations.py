@@ -1,11 +1,4 @@
-"""Task 2: thời lượng lịch tính theo tổng thời lượng các dịch vụ được chọn,
-không còn cố định `settings.booking_slot_minutes` khi khách có chọn dịch vụ.
-
-`AppointmentService.create`/`reschedule`, `AppointmentService.find_free_slots`
-và `ProposalService.create` nhận thêm `service_ids` (keyword-only, mặc định
-giữ hành vi cũ). Dữ liệu dịch vụ mock seed qua `ServiceCatalogService.upsert_many`
-(Task 1): `toc-nhuom` 120', `nail-son-gel` 45'.
-"""
+"""Service estimates and fixed appointment occupancy."""
 from datetime import datetime, timedelta
 
 import pytest
@@ -57,15 +50,15 @@ async def a_user(db, phone="0912345678", name="Cô Lan"):
     return await AuthService(db).create_user(phone, "matkhau123", name)
 
 
-async def test_dye_booking_takes_eight_slot_keys(test_db):
+async def test_dye_booking_reserves_only_the_fixed_window(test_db):
     await seed_services(test_db)
     svc = AppointmentService(test_db)
     appt = await svc.create(make_user(), future_local(15), note="nhuộm tóc",
                             service_ids=["toc-nhuom"])
     assert appt.duration_minutes == 120
     assert appt.service_ids == ["toc-nhuom"]
-    assert len(appt.slot_keys) == 8
-    assert appt.slot_keys == slot_keys_for(appt.start_at, 120)
+    assert len(appt.slot_keys) == 4
+    assert appt.slot_keys == slot_keys_for(appt.start_at, 60)
 
 
 async def test_dye_blocks_a_nail_customer_inside_its_window(test_db):
@@ -93,7 +86,9 @@ async def test_move_keeps_old_duration_without_service_ids(test_db):
     user = make_user()
     appt = await svc.create(user, future_local(15), note="nhuộm tóc",
                             service_ids=["toc-nhuom"])
+    await test_db.services.update_one({"id": "toc-nhuom"}, {"$set": {"duration_minutes": 30}})
     moved = await svc.reschedule(user, str(appt.id), future_local(16), note=None)
+    assert moved.slot_keys == slot_keys_for(future_local(16), 60)
     assert moved.duration_minutes == 120
     assert moved.service_ids == ["toc-nhuom"]
 
@@ -111,12 +106,13 @@ async def test_move_with_service_ids_recomputes_duration(test_db):
     assert moved.service_ids == ["nail-son-gel", "toc-nhuom"]
 
 
-async def test_find_free_slots_respects_duration(test_db):
+async def test_closing_time_uses_booking_window_independently_of_estimate(test_db):
     await seed_services(test_db)
     svc = AppointmentService(test_db)
     free = await svc.find_free_slots(future_day(), limit=200, duration_minutes=120)
-    assert future_local(17, 15) not in free
-    assert future_local(17, 0) in free
+    assert future_local(18, 15) not in free
+    assert future_local(18) in free
+    await svc.create(make_user(), future_local(18), None, service_ids=["toc-nhuom"])
 
 
 async def test_proposal_create_computes_duration_from_services(test_db):
@@ -139,3 +135,68 @@ async def test_approving_a_service_proposal_books_its_duration(test_db):
     assert result.outcome == "approved"
     assert result.appointment.duration_minutes == 120
     assert result.appointment.service_ids == ["toc-nhuom"]
+
+
+@pytest.mark.parametrize("service_id", ["nail-son-gel", "toc-nhuom"])
+async def test_availability_and_index_agree_on_overlap_and_next_hour(test_db, service_id):
+    await seed_services(test_db)
+    svc = AppointmentService(test_db)
+    owner, other = make_user(), make_user()
+    appt = await svc.create(owner, future_local(14), None, service_ids=[service_id])
+    free = await svc.find_free_slots(future_day(), limit=100)
+    assert future_local(14, 45) not in free
+    assert future_local(15) in free
+    assert (await svc.own_covering(owner, future_local(14, 45))).id == appt.id
+    assert await svc.own_covering(owner, future_local(15)) is None
+    with pytest.raises(SlotTakenError):
+        await svc.create(other, future_local(14, 45), None)
+    await svc.create(other, future_local(15), None)
+
+
+async def test_existing_legacy_keys_drive_reads_and_writes(test_db):
+    svc = AppointmentService(test_db)
+    owner = make_user()
+    appt = await svc.create(owner, future_local(14), None)
+    # Historical record retains indexed keys beyond its current service estimate.
+    await test_db.appointments.update_one({"_id": appt.id}, {
+        "$set": {"slot_keys": slot_keys_for(appt.start_at, 120), "duration_minutes": 30},
+    })
+    free = await svc.find_free_slots(future_day(), limit=100)
+    assert future_local(15, 45) not in free
+    assert future_local(16) in free
+    assert (await svc.own_covering(owner, future_local(15, 45))).id == appt.id
+    with pytest.raises(SlotTakenError):
+        await svc.create(make_user(), future_local(15, 45), None)
+
+
+async def test_failed_overlapping_move_preserves_original_booking(test_db):
+    await seed_services(test_db)
+    svc = AppointmentService(test_db)
+    user = make_user()
+    appt = await svc.create(user, future_local(9), None, service_ids=["nail-son-gel"])
+    await svc.create(make_user(), future_local(10), None)
+    with pytest.raises(SlotTakenError):
+        await svc.reschedule(user, str(appt.id), future_local(9, 15), None)
+    assert [a.id for a in await svc.upcoming_for(user)] == [appt.id]
+
+
+async def test_move_with_same_start_recomputes_explicit_services(test_db):
+    await seed_services(test_db)
+    user = make_user()
+    svc = AppointmentService(test_db)
+    original = await svc.create(user, future_local(9), None, service_ids=["toc-nhuom"])
+    updated = await svc.reschedule(user, str(original.id), future_local(9), None,
+                                   service_ids=["nail-son-gel"])
+    assert updated.service_ids == ["nail-son-gel"]
+    assert updated.duration_minutes == 45
+    assert [a.id for a in await svc.upcoming_for(user)] == [updated.id]
+
+
+async def test_move_into_owners_other_booking_preserves_both(test_db):
+    svc = AppointmentService(test_db)
+    owner = make_user()
+    first = await svc.create(owner, future_local(9), None)
+    second = await svc.create(owner, future_local(11), None)
+    with pytest.raises(SlotTakenError):
+        await svc.reschedule(owner, str(first.id), future_local(11), None)
+    assert [a.id for a in await svc.upcoming_for(owner)] == [first.id, second.id]

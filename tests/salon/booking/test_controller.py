@@ -34,7 +34,7 @@ EVIDENCE = {
     "hold_abcd_2": evidence_item("appointment", "hold_slot", LATER_HOLD),
     "tgt_abcd_1": evidence_item("appointment", "resolve_target", TARGET),
     "tgt_abcd_2": evidence_item("appointment", "resolve_target", {
-        **TARGET, "appointment_id": OTHER_TARGET_ID, "service_ids": ["other"],
+        **TARGET, "appointment_id": OTHER_TARGET_ID, "service_ids": ["other"], "previous_at": LATER_HOLD,
     }),
 }
 
@@ -124,7 +124,7 @@ def apply(
     ), {"service_ids": ["prior", "gel"]}, id="move-add-starts-with-existing-selection"),
     pytest.param(active("move", target_id=TARGET_ID, previous_at=PREVIOUS), mutation(
         "continue", "move", "add", ["svc_abcd_1"], ["tgt_abcd_2"],
-    ), {"service_ids": ["other", "gel"], "target_id": OTHER_TARGET_ID}, id="move-add-refreshes-new-target"),
+    ), {"service_ids": ["other", "gel"], "target_id": OTHER_TARGET_ID, "previous_at": LATER_HOLD}, id="move-add-refreshes-new-target"),
     pytest.param(None, mutation(kind="move", action="set", services=["svc_abcd_2"],
                                 appointments=["tgt_abcd_1"]), {
         "service_ids": ["trim"], "target_id": TARGET_ID,

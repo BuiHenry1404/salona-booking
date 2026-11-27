@@ -4,14 +4,19 @@ from typing import Dict, List, Literal, Optional, Sequence, Tuple
 from motor.motor_asyncio import AsyncIOMotorDatabase
 from pydantic import BaseModel, Field
 
-from app.core.clock import local_day_bounds, now_utc, to_local
+from app.core.clock import local_day_bounds, now_utc
 from app.core.config import settings
-from app.core.errors import (ForbiddenError, NotFoundError,
-                             OutsideShopHoursError, PastTimeError,
-                             SlotTakenError)
-from app.core.slots import SLOT_MINUTES, quantize, slot_keys_for
+from app.core.errors import (
+    ForbiddenError,
+    NotFoundError,
+    OutsideShopHoursError,
+    PastTimeError,
+    SlotTakenError,
+)
+from app.core.slots import SLOT_MINUTES, booking_slot_keys, quantize, slot_keys_for
 from app.models.appointment import Appointment, CreatedVia
 from app.models.service import Service
+from app.models.shop import ShopHours
 from app.models.user import User
 from app.repositories.appointment import AppointmentRepository
 from app.services.notifications import notifications
@@ -126,20 +131,19 @@ class AppointmentService:
         """
         start = quantize(start_at)
         duration = await self.catalog.duration_for(service_ids or [])
-        # Giờ mở cửa đọc ngoài session (qua cache) — cấu hình, không phải dữ
-        # liệu transaction cần cô lập.
-        await self._validate_time(start, duration)
-
-        user_id = str(user.id)
-
-        # Idempotency: AI gọi tool hai lần cho cùng một yêu cầu thì lần thứ hai
-        # trả về chính lịch đã tạo, thay vì báo trùng cho chính khách vừa đặt.
-        existing = await self.repo.find_active_at(user_id, start, session=session)
+        await self._validate_time(start)
+        # Repeating a create is idempotent. A move into *another* booking by
+        # the same owner must still encounter the slot index conflict.
+        existing = await self.repo.find_active_at(str(user.id), start, session=session)
         if existing:
             return existing
+        return await self._create_booked(user, start, note, created_via, service_ids, duration, session)
 
-        # Hạn mức đặt SAU nhánh idempotency: lượt gọi lặp lại trả về lịch cũ
-        # thì không được tính là một lần đặt mới.
+    async def _create_booked(
+        self, user: User, start: datetime, note: Optional[str], created_via: CreatedVia,
+        service_ids: Optional[list[str]], duration: int, session,
+    ) -> Appointment:
+        user_id = str(user.id)
         await self.rate_limit.check_and_hit(
             f"booking:user:{user_id}", settings.booking_max_per_hour, 3600, session=session
         )
@@ -156,7 +160,7 @@ class AppointmentService:
                 service_ids=service_ids,
                 session=session,
             )
-        except SlotTakenError:
+        except SlotTakenError as exc:
             # Index đã chặn xong, việc còn lại chỉ là nói cho đúng người. Lịch
             # 60 phút lúc 9:00 của chính khách làm 9:15 bị trùng: bảo "đã có
             # người đặt" thì khách tưởng người lạ giành mất giờ của mình.
@@ -164,17 +168,17 @@ class AppointmentService:
             # transaction, đọc trong session đó lỗi NoSuchTransaction (nhãn
             # TransientTransactionError -> `with_transaction` chạy lại mãi).
             # Lịch chiếm chỗ là dữ liệu ĐÃ commit nên đọc ngoài session thấy.
-            clash = await self.repo.find_conflicting(slot_keys_for(start, duration))
+            clash = await self.repo.find_conflicting(booking_slot_keys(start))
             if clash and clash.user_id == user_id:
-                raise SlotTakenError("Giờ này trùng với lịch bạn đã đặt rồi")
+                raise SlotTakenError("Giờ này trùng với lịch bạn đã đặt rồi") from exc
             raise
         await self._notify("appointment_created", appointment, session)
         return appointment
 
-    async def _validate_time(self, start: datetime, duration: int) -> None:
+    async def _validate_time(self, start: datetime) -> None:
         if start < now_utc():
             raise PastTimeError()
-        if not fits_before_closing(await self.shop.get_hours(), start, duration):
+        if not fits_before_closing(await self.shop.read_current_hours(), start, settings.booking_slot_minutes):
             raise OutsideShopHoursError()
 
     async def own_booked(self, user: User, appointment_id: str, *, session=None) -> Appointment:
@@ -219,14 +223,31 @@ class AppointmentService:
 
         Ngoại lệ duy nhất: giờ mới chồng lên chính lịch cũ (9:00 → 9:15 với
         lịch 60 phút). Index sẽ báo trùng với chính nó, nên phải nhả lịch cũ
-        trước. Kiểm hết mọi thứ có thể kiểm (quá khứ, giờ mở cửa, hạn mức)
-        TRƯỚC khi nhả — sau đó chỉ còn race thuần, và không ai khác giữ được
-        các mốc đó vì chúng vừa mới thuộc về chính khách.
+        trước. Dùng transaction để nếu bất kỳ mốc mới nào bị chiếm thì lịch cũ
+        vẫn còn nguyên. Các thông báo chỉ gửi sau commit.
         """
         old = await self.own_booked(user, appointment_id, session=session)
         start = quantize(new_start_at)
-        if start == old.start_at:
+        if start == old.start_at and service_ids is None:
             return old
+        overlaps_itself = start == old.start_at or not set(old.slot_keys).isdisjoint(booking_slot_keys(start))
+        if overlaps_itself and session is None:
+            db = self.repo.db
+
+            async def move_in_transaction(transaction):
+                # A retry rereads the target and collects its own post-commit notices.
+                attempt = AppointmentService(db)
+                moved = await attempt.reschedule(
+                    user, appointment_id, new_start_at, note, created_via,
+                    service_ids=service_ids, session=transaction,
+                )
+                return moved, attempt.deferred_notices
+
+            async with await db.client.start_session() as transaction:
+                moved, notices = await transaction.with_transaction(move_in_transaction)
+            await send_notices(notices)
+            return moved
+
         note = note or old.note   # khách không nhắc lại dịch vụ thì giữ dịch vụ cũ
 
         if service_ids is None:
@@ -236,19 +257,13 @@ class AppointmentService:
             new_service_ids = service_ids
             duration = await self.catalog.duration_for(service_ids)
 
-        overlaps_itself = set(slot_keys_for(start, duration)) & set(old.slot_keys)
+        await self._validate_time(start)
         if overlaps_itself:
-            await self._validate_time(start, duration)
-            await self.rate_limit.check(
-                f"booking:user:{old.user_id}", settings.booking_max_per_hour, 3600,
-                session=session,
-            )
             await self.repo.cancel(appointment_id, session=session)
-            appointment = await self.create(user, start, note, created_via,
-                                             service_ids=new_service_ids, session=session)
-        else:
-            appointment = await self.create(user, start, note, created_via,
-                                             service_ids=new_service_ids, session=session)
+        appointment = await self._create_booked(
+            user, start, note, created_via, new_service_ids, duration, session,
+        )
+        if not overlaps_itself:
             await self.repo.cancel(appointment_id, session=session)
 
         await self._notify("appointment_cancelled", old, session)
@@ -283,59 +298,36 @@ class AppointmentService:
 
     async def own_covering(self, user: User, at: datetime, *,
                            ignore_appointment_id: Optional[str] = None) -> Optional[Appointment]:
-        """Lịch còn hiệu lực của CHÍNH khách đang chiếm mốc `at` (bắt đầu ≤ `at`
-        < bắt đầu + thời lượng) — để agent phân biệt "giờ này là lịch của anh
-        chị" với "giờ này người khác đặt rồi". `ignore_appointment_id`: lịch
-        đang được dời, coi như không có."""
-        for appt in await self.day_schedule(to_local(at).date()):
-            if appt.user_id != str(user.id) or str(appt.id) == ignore_appointment_id:
-                continue
-            if appt.start_at <= at < appt.start_at + timedelta(minutes=appt.duration_minutes):
-                return appt
-        return None
+        """The customer's active booking overlapping this proposed booking window."""
+        return await self.repo.find_conflicting(
+            booking_slot_keys(quantize(at)), user_id=str(user.id), ignore_id=ignore_appointment_id,
+        )
 
     async def find_free_slots(
         self, day: date, limit: int = 12, ignore_appointment_id: Optional[str] = None,
-        *, duration_minutes: Optional[int] = None,
+        *, duration_minutes: Optional[int] = None, hours: Optional[ShopHours] = None,
+        after: Optional[datetime] = None,
     ) -> List[datetime]:
-        """Các mốc còn trống trong ngày: nằm trong giờ mở cửa, không trùng lịch
-        đã có, và không ở quá khứ.
+        """Free booking windows on the local day. Keep duration_minutes for existing callers.
 
-        `ignore_appointment_id`: coi lịch đó như không có — dùng khi khách đang
-        DỜI chính lịch ấy, các mốc nó chiếm sẽ được nhả ra nên phải tính là trống.
-
-        `duration_minutes`: thời lượng của lịch khách SẮP đặt (tổng thời lượng
-        dịch vụ đã chọn) — mốc phải còn đủ chỗ cho NÓ, không phải cho lịch mặc
-        định. `None` giữ hành vi cũ: `settings.booking_slot_minutes`.
+        Occupancy is fixed regardless of the service estimate. For a move the
+        target's historical keys may be ignored. Validation supplies fresh DB
+        hours and the cutoff used to recheck its target.
         """
         start, end = local_day_bounds(day)
-        taken: set = set()
-        for appt in await self.repo.booked_between(start, end):
-            if ignore_appointment_id and str(appt.id) == ignore_appointment_id:
-                continue
-            steps = appt.duration_minutes // SLOT_MINUTES
-            for i in range(steps):
-                taken.add(appt.start_at + timedelta(minutes=SLOT_MINUTES * i))
-        duration = (duration_minutes if duration_minutes is not None
-                   else settings.booking_slot_minutes)
-        now = now_utc()
-        hours = await self.shop.get_hours()  # lấy một lần, không hỏi lại mỗi mốc
-
+        day_keys = slot_keys_for(start, int((end - start).total_seconds() // 60))
+        taken = await self.repo.occupied_keys(day_keys, ignore_appointment_id)
+        cutoff = after if after is not None else now_utc()
+        if hours is None:
+            hours = await self.shop.get_hours()
         free: List[datetime] = []
         cursor = start
         while cursor < end and len(free) < limit:
-            if cursor >= now and fits_before_closing(hours, cursor, duration):
-                if not self._overlaps(cursor, duration, taken):
-                    free.append(cursor)
+            if (cursor > cutoff and fits_before_closing(hours, cursor, settings.booking_slot_minutes)
+                    and taken.isdisjoint(booking_slot_keys(cursor))):
+                free.append(cursor)
             cursor += timedelta(minutes=SLOT_MINUTES)
         return free
-
-    @staticmethod
-    def _overlaps(candidate: datetime, duration: int, taken: set) -> bool:
-        steps = duration // SLOT_MINUTES
-        return any(
-            candidate + timedelta(minutes=SLOT_MINUTES * i) in taken for i in range(steps)
-        )
 
 
 async def send_notices(notices: Sequence[Tuple[str, Appointment]]) -> None:

@@ -7,7 +7,7 @@ from pymongo.errors import DuplicateKeyError
 
 from app.core.config import settings
 from app.core.errors import SlotTakenError
-from app.core.slots import slot_keys_for
+from app.core.slots import booking_slot_keys
 from app.models.appointment import Appointment, CreatedVia
 from app.repositories.base import BaseRepository
 
@@ -43,7 +43,7 @@ class AppointmentRepository(BaseRepository[Appointment]):
                 "phone": phone,
                 "start_at": start_at,
                 "duration_minutes": duration_minutes,
-                "slot_keys": slot_keys_for(start_at, duration_minutes),
+                "slot_keys": booking_slot_keys(start_at),
                 "service_ids": list(service_ids) if service_ids else [],
                 "note": note,
                 "status": "booked",
@@ -59,13 +59,22 @@ class AppointmentRepository(BaseRepository[Appointment]):
         )
         return Appointment(**doc) if doc else None
 
-    async def find_conflicting(self, slot_keys: List[str]) -> Optional[Appointment]:
-        """Lịch đang chiếm một trong các mốc này. Chỉ dùng để soạn thông báo lỗi
-        sau khi index đã từ chối — KHÔNG phải hàng rào chống trùng."""
-        doc = await self.collection.find_one(
-            {"slot_keys": {"$in": slot_keys}, "status": "booked"}
-        )
+    async def find_conflicting(self, slot_keys: List[str], *, user_id: Optional[str] = None,
+                               ignore_id: Optional[str] = None) -> Optional[Appointment]:
+        query = {"slot_keys": {"$in": slot_keys}, "status": "booked"}
+        if user_id is not None:
+            query["user_id"] = user_id
+        if ObjectId.is_valid(ignore_id):
+            query["_id"] = {"$ne": ObjectId(ignore_id)}
+        doc = await self.collection.find_one(query)
         return Appointment(**doc) if doc else None
+
+    async def occupied_keys(self, keys: list[str], ignore_id: Optional[str] = None) -> set[str]:
+        """Read the same active, stored keys that Mongo's partial unique index enforces."""
+        query = {"status": "booked", "slot_keys": {"$in": keys}}
+        if ObjectId.is_valid(ignore_id):
+            query["_id"] = {"$ne": ObjectId(ignore_id)}
+        return set(await self.collection.distinct("slot_keys", query))
 
     async def cancel(self, appointment_id: str, *, session=None) -> bool:
         """Chỉ đổi status. Document tự rơi khỏi partial index nên slot được giải
