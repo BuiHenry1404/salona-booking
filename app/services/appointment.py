@@ -141,7 +141,7 @@ class AppointmentService:
 
     async def _create_booked(
         self, user: User, start: datetime, note: Optional[str], created_via: CreatedVia,
-        service_ids: Optional[list[str]], duration: int, session,
+        service_ids: Optional[list[str]], duration: int, session, *, replaces_id: str | None = None,
     ) -> Appointment:
         user_id = str(user.id)
         await self.rate_limit.check_and_hit(
@@ -168,8 +168,10 @@ class AppointmentService:
             # transaction, đọc trong session đó lỗi NoSuchTransaction (nhãn
             # TransientTransactionError -> `with_transaction` chạy lại mãi).
             # Lịch chiếm chỗ là dữ liệu ĐÃ commit nên đọc ngoài session thấy.
-            clash = await self.repo.find_conflicting(booking_slot_keys(start))
-            if clash and clash.user_id == user_id:
+            clash = await self.repo.find_conflicting(
+                booking_slot_keys(start), user_id=user_id, ignore_id=replaces_id,
+            )
+            if clash:
                 raise SlotTakenError("Giờ này trùng với lịch bạn đã đặt rồi") from exc
             raise
         await self._notify("appointment_created", appointment, session)
@@ -261,7 +263,7 @@ class AppointmentService:
         if overlaps_itself:
             await self.repo.cancel(appointment_id, session=session)
         appointment = await self._create_booked(
-            user, start, note, created_via, new_service_ids, duration, session,
+            user, start, note, created_via, new_service_ids, duration, session, replaces_id=appointment_id,
         )
         if not overlaps_itself:
             await self.repo.cancel(appointment_id, session=session)

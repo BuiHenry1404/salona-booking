@@ -25,9 +25,10 @@ from tests.salon.subagents import (
 )
 
 
-async def invoke(db, user, spec, request, model, monkeypatch, question=""):
+async def invoke(db, user, spec, request, model, monkeypatch, question="", *, known_day=None):
     use_model(monkeypatch, model)
-    message = await run_subagent(spec, request=request, runtime=a_runtime(user, question=question), db=db, user=user)
+    message = await run_subagent(spec, request=request, runtime=a_runtime(user, question=question),
+                                 db=db, user=user, known_day=known_day)
     assert len([m for m in model.calls[0] if isinstance(m, HumanMessage)]) == 1
     assert set(message.artifact["evidence"]) <= set(json.loads(message.content)["evidence"])
     return message
@@ -308,3 +309,60 @@ async def test_move_between_clocks_without_from_resolves_source(test_db, monkeyp
                        question="Dời lịch ngày mai 9 giờ sang 14:00")
     [record] = msg.artifact["evidence"].values()
     assert record["item"]["appointment_id"] == str(original.id)
+
+
+@pytest.mark.parametrize("question", [
+    "Đặt cho chị lúc 14:00, còn ngày mai tiệm có rảnh lúc 9:00?",
+    "Tiệm có rảnh lúc 9:00 ngày mai không, còn đặt cho chị lúc 14:00?",
+    "Ngày mai tiệm có rảnh lúc 9:00? Đặt cho chị lúc 14:00.",
+])
+@pytest.mark.parametrize("known", [True, False])
+async def test_quoted_hold_excludes_inquiry_day(test_db, monkeypatch, question, known):
+    await default_hours(test_db)
+    user = await a_user(test_db)
+    inquiry = tomorrow_at(14)
+    booking = inquiry + timedelta(days=1)
+    model = scripted([tool_calls(("hold_slot", {"iso": inquiry.isoformat()}),
+                                 ("hold_slot", {"iso": booking.isoformat()})), result(status="ok")])
+    msg = await invoke(test_db, user, APPOINTMENT, 'HOLD exact requested slot "đặt cho chị lúc 14:00"',
+                       model, monkeypatch, question=question, known_day=booking.date() if known else None)
+    assert [record["item"]["iso"] for record in msg.artifact["evidence"].values()] == (
+        [booking.isoformat()] if known else [])
+
+
+@pytest.mark.parametrize("question,clause", [
+    ("Ngày mai tiệm rảnh 9 giờ sáng còn đặt cắt và gội lúc 14:00 cho chị nhé?",
+     "đặt cắt và gội lúc 14:00 cho chị nhé?"),
+    ("Con dat ngay mai luc 14:00 cho con nhe, con tiem ranh 9 gio sang khong?",
+     "Con dat ngay mai luc 14:00 cho con nhe"),
+])
+async def test_booking_clause_retains_internal_words(test_db, monkeypatch, question, clause):
+    await default_hours(test_db)
+    user = await a_user(test_db)
+    at = tomorrow_at(14).isoformat()
+    model = scripted([tool_calls(("hold_slot", {"iso": tomorrow_at(9).isoformat()}),
+                                 ("hold_slot", {"iso": at})), result(status="ok")])
+    msg = await invoke(test_db, user, APPOINTMENT, f'HOLD exact requested slot "{clause}"',
+                       model, monkeypatch, question)
+    assert [record["item"]["iso"] for record in msg.artifact["evidence"].values()] == [at]
+
+
+async def test_explicit_clock_list_with_polite_ending(test_db, monkeypatch):
+    await default_hours(test_db)
+    user = await a_user(test_db)
+    morning, afternoon = (tomorrow_at(h).isoformat() for h in (9, 14))
+    model = scripted([tool_calls(("hold_slot", {"iso": morning}), ("hold_slot", {"iso": afternoon})),
+                      result(status="ok")])
+    msg = await invoke(test_db, user, APPOINTMENT, "HOLD exact requested slots", model, monkeypatch,
+                       question="Đặt ngày mai lúc 9 giờ sáng và 14:00 nhé.")
+    assert sorted(r["item"]["iso"] for r in msg.artifact["evidence"].values()) == [morning, afternoon]
+
+
+async def test_pronoun_cannot_cut_negation_from_booking_quote(test_db, monkeypatch):
+    await default_hours(test_db)
+    user = await a_user(test_db)
+    at = tomorrow_at(14).isoformat()
+    model = scripted([tool_call("hold_slot", {"iso": at}), result(status="ok")])
+    msg = await invoke(test_db, user, APPOINTMENT, 'HOLD exact requested slot "dat luc 14:00"',
+                       model, monkeypatch, "Ngay mai tiem ranh 9 gio sang, khong cho con dat luc 14:00")
+    assert msg.artifact["evidence"] == {}

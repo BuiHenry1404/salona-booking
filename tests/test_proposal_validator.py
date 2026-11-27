@@ -178,3 +178,18 @@ async def test_booking_window_cannot_cross_daily_closing_time(test_db):
     result = await validate(test_db, make_user(), request(at=future_local(23, 15)))
     assert result["status"] == "invalid"
     assert result["invalid_fields"] == ["held"]
+
+
+async def test_move_retains_active_inherited_services(test_db):
+    await seed_services(test_db)
+    user = make_user()
+    target = await AppointmentService(test_db).create(
+        user, future_local(9), None, service_ids=["toc-goi-say", "toc-nhuom", "nail-son-gel"])
+    await test_db.services.update_one({"id": "toc-nhuom"}, {"$set": {"active": False}})
+    intent = request("move", target=target)
+    invalid = await validate(test_db, user, intent)
+    assert invalid["invalid_service_ids"] == ["toc-nhuom"]
+    updated = BookingIntentController.apply_invalidations(intent, invalid)
+    assert updated == {**intent, "service_ids": ["toc-goi-say", "nail-son-gel"]}
+    validated = await validate(test_db, user, updated)
+    assert (validated["service_ids"], validated["duration_minutes"]) == (updated["service_ids"], 75)

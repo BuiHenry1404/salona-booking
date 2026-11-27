@@ -175,8 +175,9 @@ async def test_failed_overlapping_move_preserves_original_booking(test_db):
     user = make_user()
     appt = await svc.create(user, future_local(9), None, service_ids=["nail-son-gel"])
     await svc.create(make_user(), future_local(10), None)
-    with pytest.raises(SlotTakenError):
+    with pytest.raises(SlotTakenError) as caught:
         await svc.reschedule(user, str(appt.id), future_local(9, 15), None)
+    assert caught.value.message == SlotTakenError.message
     assert [a.id for a in await svc.upcoming_for(user)] == [appt.id]
 
 

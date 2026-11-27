@@ -158,18 +158,25 @@ def _split_at(phrase: str, separators: set[str]) -> list[str]:
     return [" ".join(part) for part in parts]
 
 
+def _day_prefix(tokens: list[str], today: date) -> list[str]:
+    if not tokens:
+        return []
+    first = strip_diacritics(tokens[0])
+    length = 2 if first in {"ngay", "hom", "thu", "chu"} else 1
+    if not _requested_days(" ".join(tokens[:length]), today):
+        return []
+    if strip_diacritics(" ".join(tokens[length:length + 2])) in {"tuan nay", "tuan sau"}:
+        length += 2
+    return tokens[:length]
+
+
 def _starts_with_slot_clock(phrase: str, today: date) -> bool:
     """Match an attached [day] [lúc] clock at the start of one sentence."""
     sentences = split_sentences(phrase)
     if not sentences:
         return False
     tokens = sentences[0].casefold().split()
-    first = strip_diacritics(tokens[0])
-    day_length = 2 if first in {"ngay", "hom", "thu", "chu"} else 1
-    if _requested_days(" ".join(tokens[:day_length]), today):
-        tokens = tokens[day_length:]
-        if strip_diacritics(" ".join(tokens[:2])) in {"tuan nay", "tuan sau"}:
-            tokens = tokens[2:]
+    tokens = tokens[len(_day_prefix(tokens, today)):]
     if tokens and strip_diacritics(tokens[0]) == "luc":
         tokens = tokens[1:]
     # A clock must begin at this token, even when its unit is a separate word.
@@ -194,22 +201,31 @@ def _move_sides(phrase: str, today: date) -> tuple[str, str]:
     return phrase, phrase
 
 
-def _selected_parts(request: str, destination: str, today: date) -> list[str]:
-    # In a mixed turn only the parent knows which operation it delegated.
-    # Match its quote to a complete customer clause, retaining any negation
-    # and day qualifiers. A move source is outside the destination.
-    quoted = request.replace("“", '"').replace("”", '"').split('"')
-    if len(quoted) > 1:
-        if len(quoted) != 3:
+def _at_clause_edge(outside: str, *, before: bool) -> bool:
+    stripped = outside.strip()
+    edge = -1 if before else 0
+    if not stripped or stripped[edge] in ",;.!?…":
+        return True
+    if not outside[edge].isspace():
+        return False
+    # A conjunction between clocks can mark a clause edge. A service
+    # conjunction or the pronoun “con” inside a clause cannot cut it short.
+    sentence = split_sentences(stripped)[edge]
+    clause = _split_at(sentence, {",", ";"})[edge]
+    tokens = clause.split()
+    return (bool(tokens) and tokens[edge] in _SLOT_SEPARATORS | {"còn", "con"}
+            and (len(tokens) == 1 or bool(scan_times(clause))))
+
+
+def _selected_parts(quote: str | None, destination: str, today: date) -> list[str]:
+    if quote is not None:
+        # Examine the two edges of the actual quote. Words inside it can be
+        # service conjunctions or pronouns, even when spelled like separators.
+        if not quote or destination.count(quote) != 1 or len(scan_times(quote)) != 1:
             return []
-        quote = quoted[1].casefold().strip()
-        if not quote or quote not in destination:
-            return []
-        separators = _SLOT_SEPARATORS | {"còn", "con"}
-        for sentence in split_sentences(destination):
-            for clause in _split_at(sentence, separators):
-                if clause.strip(" .!?") == quote.strip(" .!?") and len(scan_times(quote)) == 1:
-                    return [clause]
+        before, _, after = destination.partition(quote)
+        if _at_clause_edge(before, before=True) and _at_clause_edge(after, before=False):
+            return [quote]
         return []
 
     if len(scan_times(destination)) <= 1:
@@ -219,6 +235,11 @@ def _selected_parts(request: str, destination: str, today: date) -> list[str]:
     parts = [p for p in _split_at(destination, _SLOT_SEPARATORS) if p]
     if len(parts) < 2 or len(split_sentences(destination)) > 1 or "?" in destination:
         return []
+    # Sentence-final politeness particles can follow the final clock in a list.
+    tail = parts[-1].rstrip(" .!")
+    head, _, last = tail.rpartition(" ")
+    if strip_diacritics(last) in {"nhe", "nha", "a"}:
+        parts[-1] = head
     if not all(len(scan_times(p)) == 1 and scan_times(p) != scan_times(p.rpartition(" ")[0])
                for p in parts):
         return []
@@ -233,16 +254,31 @@ def _requested_slot(at: datetime, ctx: RunContext) -> bool:
     if {"hay", "hoặc", "hoac", "đừng", "dung"}.intersection(words(phrase)):
         return False
     today = ctx.today or to_local(now_utc()).date()
-    shared_days = _requested_days(phrase, today)
-    if shared_days is None:
+    quoted = ctx.request.replace("“", '"').replace("”", '"').split('"')
+    if len(quoted) not in {1, 3}:
         return False
+    quote = quoted[1].casefold().strip() if len(quoted) == 3 else None
     _, destination = _move_sides(phrase, today)
-    destination_days = _requested_days(destination, today)
-    if destination_days is None:
+    if quote is not None:
+        # A sentence-initial date can set the topic for both clocks. A date
+        # inside a separate inquiry belongs only to that inquiry.
+        sentence = next((s for s in split_sentences(phrase) if quote in s), None)
+        if sentence is None:
+            return False
+        prefix = _day_prefix(_slot_tokens(sentence), today)
+        fallback_days = _requested_days(" ".join(prefix), today)
+    else:
+        fallback_days = _requested_days(destination, today)
+        if fallback_days == set() and destination != phrase:
+            fallback_days = _requested_days(phrase, today)
+    if fallback_days is None:
         return False
-    for part in _selected_parts(ctx.request, destination, today):
-        days = _requested_days(part, today) or destination_days or shared_days
-        if not days and ctx.known_day and not scan_weekdays(phrase):
+    for part in _selected_parts(quote, destination, today):
+        days = _requested_days(part, today)
+        if days is None:
+            continue
+        days = days or fallback_days
+        if not days and ctx.known_day:
             days = {ctx.known_day}
         if days != {at.date()} or any(at.weekday() != w for w in scan_weekdays(part)):
             continue

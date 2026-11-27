@@ -67,8 +67,11 @@ class ProposalValidator:
                         nearest.append({"iso": to_local(slot).isoformat(), "spoken": format_vi_datetime(slot)})
 
         if invalid_fields:
-            return {"status": "invalid", "invalid_fields": invalid_fields,
-                    "invalid_service_ids": invalid_ids, "nearest": nearest}
+            invalid = {"status": "invalid", "invalid_fields": invalid_fields,
+                       "invalid_service_ids": invalid_ids, "nearest": nearest}
+            if "service_ids" in invalid_fields:
+                invalid["retained_service_ids"] = [sid for sid in ids if sid not in invalid_ids]
+            return invalid
 
         previous_at = to_local(target.start_at).isoformat() if target else None
         if keep_services or kind == "cancel":

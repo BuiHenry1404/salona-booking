@@ -203,8 +203,7 @@ class BookingIntentController:
         if "held" in fields:
             updated["held"] = None
         if "service_ids" in fields:
-            invalid = set(validation["invalid_service_ids"])
-            updated["service_ids"] = [sid for sid in updated["service_ids"] if sid not in invalid]
+            updated["service_ids"] = list(validation["retained_service_ids"])
             if updated["kind"] == "move" and not updated["service_ids"]:
                 updated["asks"] = ["service"]
         updated["asks"] = missing(updated)
