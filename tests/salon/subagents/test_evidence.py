@@ -258,19 +258,31 @@ async def test_unaccented_selected_clock(test_db, monkeypatch, question, hour, e
     assert bool(msg.artifact["evidence"]) == expected
 
 
-@pytest.mark.parametrize("question", [
-    "Dat ngay mai 9 gio sang con 14:00 co trong chu?",
-    "Đặt ngày mai 9 giờ sáng, còn 14:00 có trống chứ?",
+@pytest.mark.parametrize("question,clause,hour", [
+    ("Dat ngay mai 9 gio sang con 14:00 co trong chu?", "Dat ngay mai 9 gio sang", 9),
+    ("Đặt ngày mai 9 giờ sáng, còn 14:00 có trống chứ?", "Đặt ngày mai 9 giờ sáng", 9),
+    ("Ngày mai tiệm có rảnh lúc 9 giờ sáng còn 14:00 đặt giúp chị được không?",
+     "14:00 đặt giúp chị được không?", 14),
+    ("Ngày mai tiệm có rảnh lúc 9 giờ sáng, và 14:00 đặt giúp chị được không?",
+     "14:00 đặt giúp chị được không?", 14),
 ])
-async def test_hold_preserves_selected_clock_before_side_question(test_db, monkeypatch, question):
+@pytest.mark.parametrize("selection", ["generic", "verbatim", "fabricated"])
+async def test_mixed_hold_requires_grounded_booking_clause(
+    test_db, monkeypatch, question, clause, hour, selection,
+):
     await default_hours(test_db)
     user = await a_user(test_db)
-    morning, afternoon = (tomorrow_at(hour).isoformat() for hour in (9, 14))
+    morning, afternoon = (tomorrow_at(h).isoformat() for h in (9, 14))
     model = scripted([tool_calls(("hold_slot", {"iso": morning}), ("hold_slot", {"iso": afternoon})),
                       result(status="ok")])
-    msg = await invoke(test_db, user, APPOINTMENT, "HOLD exact requested slot", model, monkeypatch,
-                       question=question)
-    assert [row["item"]["iso"] for row in msg.artifact["evidence"].values()] == [morning]
+    request = "HOLD exact requested slot"
+    if selection == "verbatim":
+        request += f' for the booking clause "{clause}"'
+    elif selection == "fabricated":
+        request += ' for the booking clause "đặt cho chị lúc 14:00"'
+    msg = await invoke(test_db, user, APPOINTMENT, request, model, monkeypatch, question=question)
+    expected = [tomorrow_at(hour).isoformat()] if selection == "verbatim" else []
+    assert [row["item"]["iso"] for row in msg.artifact["evidence"].values()] == expected
 
 
 async def test_move_resolves_original_clock_with_its_morning_period(test_db, monkeypatch):

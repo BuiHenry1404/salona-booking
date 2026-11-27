@@ -194,20 +194,35 @@ def _move_sides(phrase: str, today: date) -> tuple[str, str]:
     return phrase, phrase
 
 
-def _before_side_question(phrase: str, today: date) -> str:
-    """A contrastive question about another clock has its own subject and date."""
-    if not phrase.rstrip().endswith("?"):
-        return phrase
-    tokens = _slot_tokens(phrase)
-    for index, token in enumerate(tokens):
-        if token not in {"còn", "con"}:
-            continue
-        before = " ".join(tokens[:index]).rstrip(" ,;")
-        # Only a topic change immediately following a clock separates a selection.
-        if (scan_times(before) != scan_times(before.rpartition(" ")[0])
-                and _starts_with_slot_clock(" ".join(tokens[index + 1:]), today)):
-            return before
-    return phrase
+def _selected_parts(request: str, destination: str, today: date) -> list[str]:
+    # In a mixed turn only the parent knows which operation it delegated.
+    # Match its quote to a complete customer clause, retaining any negation
+    # and day qualifiers. A move source is outside the destination.
+    quoted = request.replace("“", '"').replace("”", '"').split('"')
+    if len(quoted) > 1:
+        if len(quoted) != 3:
+            return []
+        quote = quoted[1].casefold().strip()
+        if not quote or quote not in destination:
+            return []
+        separators = _SLOT_SEPARATORS | {"còn", "con"}
+        for sentence in split_sentences(destination):
+            for clause in _split_at(sentence, separators):
+                if clause.strip(" .!?") == quote.strip(" .!?") and len(scan_times(quote)) == 1:
+                    return [clause]
+        return []
+
+    if len(scan_times(destination)) <= 1:
+        return [destination]
+    # An unscoped assignment may cover an explicit list of clock values.
+    # Additional prose or questions with independent clocks need a quote.
+    parts = [p for p in _split_at(destination, _SLOT_SEPARATORS) if p]
+    if len(parts) < 2 or len(split_sentences(destination)) > 1 or "?" in destination:
+        return []
+    if not all(len(scan_times(p)) == 1 and scan_times(p) != scan_times(p.rpartition(" ")[0])
+               for p in parts):
+        return []
+    return parts if all(_starts_with_slot_clock(p, today) for p in parts[1:]) else []
 
 
 def _requested_slot(at: datetime, ctx: RunContext) -> bool:
@@ -218,7 +233,6 @@ def _requested_slot(at: datetime, ctx: RunContext) -> bool:
     if {"hay", "hoặc", "hoac", "đừng", "dung"}.intersection(words(phrase)):
         return False
     today = ctx.today or to_local(now_utc()).date()
-    phrase = _before_side_question(phrase, today)
     shared_days = _requested_days(phrase, today)
     if shared_days is None:
         return False
@@ -226,8 +240,7 @@ def _requested_slot(at: datetime, ctx: RunContext) -> bool:
     destination_days = _requested_days(destination, today)
     if destination_days is None:
         return False
-    parts = _split_at(destination, _SLOT_SEPARATORS)
-    for part in parts:
+    for part in _selected_parts(ctx.request, destination, today):
         days = _requested_days(part, today) or destination_days or shared_days
         if not days and ctx.known_day and not scan_weekdays(phrase):
             days = {ctx.known_day}

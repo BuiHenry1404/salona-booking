@@ -76,7 +76,8 @@ Tools:
   expressions. Use service_task for catalog, prices and durations, and shop_info_task for hours
   and current status. Use appointment_task to list upcoming bookings, resolve a cancellation
   or move target, or check availability. For explicit booking or moving to an exact time, start
-  the instruction with HOLD exact requested slot. For a time inquiry say check availability only.
+  the instruction with HOLD exact requested slot. For mixed booking and availability questions, include the exact customer booking clause
+  in double quotes in the HOLD request. For a time inquiry say check availability only.
 - A successful hold validates availability. Only a confirmed database decision books a slot.
 - Read the evidence references and facts from the specialist results. Use decide_pending for
   the customer's explicit decision on an existing proposal.
