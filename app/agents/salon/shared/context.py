@@ -22,7 +22,13 @@ from typing import Literal, Optional, Protocol
 from motor.motor_asyncio import AsyncIOMotorDatabase
 from pydantic import BaseModel
 
-from app.agents.salon.shared.schemas import Moment, PendingView, ServiceFact, TurnFact, UnannouncedDecision
+from app.agents.salon.shared.schemas import (
+    Moment,
+    PendingView,
+    ServiceFact,
+    TurnFact,
+    UnannouncedDecision,
+)
 from app.agents.salon.shared.text_scan import spoken_price
 from app.core.clock import now_utc, to_local
 from app.core.errors import UnknownServiceError
@@ -434,7 +440,7 @@ def _render_memory(memory_text: Optional[str]) -> Optional[str]:
 _AUDIENCE_BLOCKS = {
     "orchestrator": [
         _render_address, _render_shop, _render_calendar, _render_upcoming,
-        _render_pending, _render_unannounced, _render_sessions, _render_known_services,
+        _render_pending,
     ],
     "appointment": [_render_calendar, _render_shop, _render_upcoming, _render_pending],
     "shop_info": [_render_calendar, _render_shop],
@@ -451,7 +457,7 @@ def render_context(
     phải tính từ `now` MỖI LẦN gọi, không phải mốc lúc nạp `snapshot`, để một
     bối cảnh dùng lại cho nhiều lần gọi model trong cùng lượt vẫn đúng giờ).
 
-    Chỉ đưa cho mỗi audience phần nó cần: Orchestrator thấy mọi khối + memory
+    Chỉ đưa cho mỗi audience phần nó cần: Orchestrator thấy bối cảnh DB hiện tại + memory
     dài hạn; agent Đặt lịch thấy lịch/giờ tiệm/đề xuất nhưng không memory,
     không Unannounced (đó là việc của Orchestrator báo); agent Thông tin tiệm
     chỉ cần ngày/giờ tiệm; agent Dịch vụ chỉ cần biết hôm nay là ngày nào.

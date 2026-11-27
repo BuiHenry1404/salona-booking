@@ -23,7 +23,7 @@ from datetime import date
 from typing import Optional, Sequence
 
 from app.agents.salon.guard.planner import PlanAct, PlanAsk, ReplyPlan
-from app.agents.salon.guard.results import short_label
+from app.agents.salon.guard.results import TurnResults, short_label
 from app.agents.salon.shared.schemas import PendingOutcome
 from app.agents.salon.shared.text_scan import digits_in, split_sentences
 
@@ -52,13 +52,13 @@ DONE_REPLY = {
 # Dời lịch có tên dịch vụ: "dời lịch {dịch vụ} sang {giờ}" — `{what}` ("… lúc
 # {giờ}") sau "sang" sẽ thành "dời lịch sang cắt tóc nữ lúc …" (sai nghĩa).
 DONE_MOVE_SERVICES_REPLY = "Dạ em đã dời lịch {services} sang {at} cho {address} ạ."
-PROPOSAL_REPLY = "Dạ em giữ chỗ {what} cho {address}, {address} đồng ý không ạ?"
+PROPOSAL_REPLY = "Dạ em đã tạo đề xuất {action} {what} để {address} xác nhận ạ."
 # Giờ khách hỏi bị kín trong lượt (mục F3): câu mẫu báo trước rồi mới hỏi.
 TAKEN_REPLY = "Dạ {at} đã có khách rồi ạ."
 # Phiên hỏi giờ vừa mở có giờ trống (review cuối 11/11): nêu luôn các giờ đó.
 TIME_OPTIONS_QUESTION = "Dạ còn trống {options}, {address} chọn giờ nào ạ?"
 # Đề xuất huỷ: không có "chỗ" nào để giữ — hỏi khách có đồng ý huỷ không.
-CANCEL_PROPOSAL_REPLY = "Dạ em huỷ lịch {at} cho {address} nhé, {address} đồng ý không ạ?"
+CANCEL_PROPOSAL_REPLY = "Dạ em đã tạo đề xuất huỷ lịch {at} để {address} xác nhận ạ."
 # Báo giá một dịch vụ khách chọn / nêu; `{price}` đã là chuỗi nói (`spoken_price`).
 PRICE_REPLY = "Dạ {service} giá {price} ạ."
 # Kể các lịch hẹn agent Đặt lịch trả trong lượt; `{times}` = nhãn ngắn nối "và".
@@ -133,7 +133,7 @@ def _done(kind: str, at: str, *, address: str, service_names: Sequence[str] = ()
 def _proposal(kind: str, at: str, *, address: str, service_names: Sequence[str] = ()) -> str:
     if kind == "cancel":
         return CANCEL_PROPOSAL_REPLY.format(at=at, address=address)
-    return PROPOSAL_REPLY.format(what=_what(at, service_names), address=address)
+    return PROPOSAL_REPLY.format(action="dời lịch" if kind == "move" else "đặt lịch", what=_what(at, service_names), address=address)
 
 
 def _released(kind: str, at: str, *, address: str) -> str:
@@ -256,6 +256,16 @@ def compose(plan: ReplyPlan, address: str) -> str:
     if plan.is_empty():
         return _capitalized(GENERIC_FALLBACK.format(address=address))
     return " ".join(part for part in (taken_sentence(plan, address), body(plan, address)) if part)
+
+
+def grounded_fallback(results: TurnResults, plan: ReplyPlan) -> str:
+    if not plan.is_empty():
+        return compose(plan, results.address)
+    if pending := results.snapshot.pending:
+        return f"Dạ đề xuất lúc {pending.at.spoken} vẫn đang chờ {results.address} xác nhận ạ."
+    if results.active_asks:
+        return FIELD_QUESTION[results.active_asks[0]].format(address=results.address)
+    return GENERIC_FALLBACK.format(address=results.address)
 
 
 # ---------------------------------------------------------------------------

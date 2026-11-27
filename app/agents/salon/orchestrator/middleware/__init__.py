@@ -20,16 +20,22 @@ from langchain.agents.middleware import (
     ModelCallLimitMiddleware,
     ModelRetryMiddleware,
     SummarizationMiddleware,
-    ToolCallLimitMiddleware,
 )
 from motor.motor_asyncio import AsyncIOMotorDatabase
 
 from app.agents.llm import build_chat_model
 from app.agents.salon.memory.prompts import SUMMARY_PROMPT
-from app.agents.salon.orchestrator.middleware.budget import BudgetMiddleware, LlmBudgetExceeded
+from app.agents.salon.orchestrator.middleware.budget import (
+    BudgetMiddleware,
+    LlmBudgetExceeded,
+)
 from app.agents.salon.orchestrator.middleware.context import ContextMiddleware
 from app.agents.salon.orchestrator.middleware.reply_guard import ReplyGuardMiddleware
+from app.agents.salon.orchestrator.middleware.tool_limit import (
+    DomainToolCallLimitMiddleware,
+)
 from app.agents.salon.orchestrator.middleware.tool_rules import ToolRulesMiddleware
+from app.agents.salon.orchestrator.middleware.turn_commit import TurnCommitMiddleware
 from app.agents.salon.orchestrator.middleware.turn_start import TurnStartMiddleware
 from app.agents.salon.orchestrator.middleware.turns import GUARD_HINT_MARK
 from app.agents.salon.shared.context import SnapshotHolder
@@ -66,13 +72,12 @@ def orchestrator_middleware(db: AsyncIOMotorDatabase, user: User, holder: Snapsh
         ),
         ContextMiddleware(db, holder, store),
         ToolRulesMiddleware(holder),
-        ModelCallLimitMiddleware(run_limit=settings.salon_model_calls_per_turn,
-                                 exit_behavior="error"),
-        ToolCallLimitMiddleware(run_limit=settings.salon_tool_calls_per_turn,
-                                exit_behavior="error"),
         ReplyGuardMiddleware(db, holder),
         ModelRetryMiddleware(max_retries=1, retry_on=is_transient, on_failure="error",
                              initial_delay=MODEL_RETRY_DELAY_SECONDS),
+        TurnCommitMiddleware(db, user, holder),
+        ModelCallLimitMiddleware(run_limit=settings.salon_model_calls_per_turn, exit_behavior="error"),
+        DomainToolCallLimitMiddleware(run_limit=settings.salon_tool_calls_per_turn, exit_behavior="error"),
         # Trong cùng: mỗi lần thử lại cũng được đếm.
         BudgetMiddleware(db, str(user.id)),
     ]

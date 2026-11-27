@@ -13,7 +13,6 @@ import pytest
 from app.agents.salon.shared.context import (
     MEMORY_LABEL,
     UNTRUSTED_LABEL,
-    CustomerView,
     SnapshotHolder,
     _render_fact,
     address_phrase,
@@ -160,8 +159,8 @@ async def test_first_line_states_today(test_db):
     [
         ("orchestrator",
          ["Address", "Shop hours", "Calendar", "Upcoming", "Pending proposal",
-          "Unannounced", "Waiting sessions", "Services identified", "Facts this turn"],
-         []),
+          "Facts this turn"],
+         ["Unannounced", "Waiting sessions", "Services identified"]),
         ("appointment",
          ["Calendar", "Shop hours", "Upcoming", "Pending proposal"],
          ["Address", "Unannounced", "Waiting sessions", "Services identified",
@@ -329,17 +328,16 @@ async def test_times_in_context_block_use_vn_local_offset(test_db):
 
     upcoming_block = text.split("Upcoming:", 1)[1].split("\n\n", 1)[0]
     pending_block = text.split("Pending proposal:", 1)[1].split("\n\n", 1)[0]
-    sessions_block = text.split("Waiting sessions:", 1)[1].split("\n\n", 1)[0]
     assert "+07:00" in upcoming_block
     assert "+07:00" in pending_block
-    assert "+07:00" in sessions_block
+    assert "Waiting sessions:" not in text
 
 
 def test_old_session_document_reads_as_one_field():
     assert SessionQuestion.model_validate({"field": "time", "text": "x"}).fields == ["time"]
 
 
-async def test_context_lists_session_fields(test_db):
+async def test_context_omits_legacy_waiting_questions(test_db):
     user = await _make_user(test_db)
     waiting = WaitingSessionService(test_db)
     now = now_utc()
@@ -354,8 +352,8 @@ async def test_context_lists_session_fields(test_db):
         snapshot, audience="orchestrator", turn_facts=[], memory_text=None, now=now_utc(),
     )
 
-    sessions_block = text.split("Waiting sessions:", 1)[1].split("\n\n", 1)[0]
-    assert "fields=day,time" in sessions_block
+    assert "fields=day,time" not in text
+    assert "Waiting sessions:" not in text
 
 
 async def test_snapshot_lists_only_active_sessions(test_db):
@@ -384,9 +382,7 @@ async def test_snapshot_lists_only_active_sessions(test_db):
         snapshot, audience="orchestrator", turn_facts=[], memory_text=None,
         now=now_utc(),
     )
-    sessions_block = text.split("Waiting sessions:", 1)[1].split("\n\n", 1)[0]
-    assert "appointment" in sessions_block
-    assert "shop_info" not in sessions_block
+    assert "Waiting sessions:" not in text
 
 
 async def test_holder_reloads_after_mark_stale(test_db):
@@ -414,7 +410,7 @@ async def test_holder_reloads_after_mark_stale(test_db):
     assert after.upcoming[0].id == str(result.appointment.id)
 
 
-async def test_facts_this_turn_and_known_services_render_for_orchestrator(test_db):
+async def test_context_keeps_turn_facts_and_omits_historical_decisions_and_services(test_db):
     user = await _make_user(test_db)
     asked_at = now_utc()
     moment = Moment(iso=asked_at.isoformat(), spoken="9 giờ sáng")
@@ -433,8 +429,8 @@ async def test_facts_this_turn_and_known_services_render_for_orchestrator(test_d
         memory_text=None, now=asked_at,
     )
 
-    assert NAIL.id in text and NAIL.name in text
-    assert "approved" in text
+    assert NAIL.id not in text and NAIL.name not in text
+    assert "approved" not in text
     assert "Facts this turn:" in text
     assert moment.iso in text
 

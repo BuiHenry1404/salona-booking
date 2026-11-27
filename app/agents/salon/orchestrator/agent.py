@@ -1,27 +1,13 @@
-"""Dựng Orchestrator cho MỘT lượt (spec §3.2, §3.3; docs/architech-agent.md
-luật 6, 8).
-
-`create_agent` của Orchestrator CHÍNH LÀ graph của một lượt: tool giao việc +
-`decide_pending` (`tools.py`), chồng middleware (`middleware/`), state và
-context của gói (`state.py`), checkpointer dùng chung (thread =
-`conversation_id`) và store bộ nhớ dài hạn.
-
-`system_prompt=ORCHESTRATOR_PROMPT` là phần CỐ ĐỊNH (nằm trong prompt cache);
-khối bối cảnh của lượt do `ContextMiddleware` chèn thành SystemMessage THỨ HAI
-ở mỗi lần gọi model (CONTEXT.md bẫy 8-9).
-
-Câu trả lời cuối là chữ thường — không `response_format` (spec guard rebuild,
-mục "LLM (Orchestrator)"); `ReplyGuardMiddleware` kiểm nó với kế hoạch câu
-trả lời.
-"""
+"""Build the structured receptionist subgraph for one customer turn."""
 from __future__ import annotations
 
 from langchain.agents import create_agent
+from langchain.agents.structured_output import ToolStrategy
 from langgraph.graph.state import CompiledStateGraph
 from motor.motor_asyncio import AsyncIOMotorDatabase
 
-from app.agents.checkpoint import get_checkpointer
 from app.agents.llm import build_chat_model
+from app.agents.salon.booking.contracts import TurnOutcomeDict
 from app.agents.salon.memory.store import get_store
 from app.agents.salon.orchestrator.middleware import orchestrator_middleware
 from app.agents.salon.orchestrator.prompt import ORCHESTRATOR_PROMPT
@@ -46,7 +32,8 @@ def build_orchestrator(db: AsyncIOMotorDatabase, user: User,
         middleware=orchestrator_middleware(db, user, holder, store),
         state_schema=SalonState,
         context_schema=SalonContext,
-        checkpointer=get_checkpointer(),
+        checkpointer=None,
+        response_format=ToolStrategy(TurnOutcomeDict),
         store=store,
         name="orchestrator",
     )

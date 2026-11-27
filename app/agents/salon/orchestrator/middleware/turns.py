@@ -11,7 +11,13 @@ from __future__ import annotations
 
 from typing import Optional, Sequence
 
-from langchain_core.messages import AIMessage, BaseMessage, HumanMessage
+from langchain_core.messages import (
+    AIMessage,
+    BaseMessage,
+    HumanMessage,
+    RemoveMessage,
+    ToolMessage,
+)
 
 # Khoá `additional_kwargs` trên HumanMessage nhắc lỗi của guard; giá trị là
 # danh sách mã từ chối (đọc lại ở `ContextMiddleware` để chọn tool cho lần viết lại).
@@ -103,3 +109,31 @@ def hint_codes(messages: Sequence[BaseMessage]) -> list[str]:
         if is_guard_hint(message):
             return list(message.additional_kwargs[GUARD_HINT_MARK])
     return []
+
+
+OUTCOME_TOOL = "TurnOutcomeDict"
+
+
+def waiting_for_tools(state: dict) -> bool:
+    """Leave domain calls and answered ToolStrategy validation errors on their native edges."""
+    messages = state["messages"]
+    for index in range(len(messages) - 1, -1, -1):
+        message = messages[index]
+        if not isinstance(message, AIMessage):
+            continue
+        answered = {m.tool_call_id for m in messages[index + 1:] if isinstance(m, ToolMessage)}
+        return any(c["name"] != OUTCOME_TOOL for c in message.tool_calls) or (
+            not state.get("structured_response")
+            and any(c["name"] == OUTCOME_TOOL and c["id"] in answered for c in message.tool_calls)
+        )
+    return False
+
+
+def clean_model_output(messages: Sequence[BaseMessage]) -> list[RemoveMessage]:
+    """Remove draft replies, validation pairs and hints, retaining this turn's domain evidence."""
+    segment = messages[current_turn_start(messages):]
+    ids = {call["id"] for m in segment if isinstance(m, AIMessage)
+           for call in [*m.tool_calls, *m.invalid_tool_calls] if call["name"] == OUTCOME_TOOL}
+    return [RemoveMessage(id=m.id) for m in segment if is_guard_hint(m)
+            or isinstance(m, ToolMessage) and m.tool_call_id in ids
+            or isinstance(m, AIMessage) and (not m.tool_calls or call_ids(m) <= ids)]

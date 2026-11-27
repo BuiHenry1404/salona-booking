@@ -7,7 +7,7 @@ turn's facts rebuilt by hand in minimal form, run through `build_plan` +
 - `ok` replies blocked by mistake (false blocks) may not exceed
   `max_false_blocks` (starts at 0);
 - `accepted_leak` replies are wrong in a way the spec accepts the validator
-  cannot see ("booked" claim on a proposal time, wrong form of address): they
+  cannot see (such as a wrong form of address): they
   must pass, and are only counted.
 
 `cases.json` holds BOT text only. A case's `turn`:

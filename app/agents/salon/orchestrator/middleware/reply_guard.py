@@ -1,176 +1,127 @@
-"""Guard câu cuối của Orchestrator (spec guard rebuild, mục "Chính sách trong
-ReplyGuardMiddleware"; docs/architech-agent.md luật 4-5).
-
-`ReplyGuardMiddleware.aafter_model` chỉ xét AIMessage KHÔNG có tool call —
-đó chính là câu trả lời (cách `create_agent` kết thúc). Câu trả lời là chữ
-thường. Dữ kiện đối chiếu do code dựng (`reply_inputs_for` → `TurnResults` +
-`ReplyPlan`), không tin chữ model; `validator.validate` kiểm chữ model.
-
-- Đạt → câu báo kín của code + chữ model (đã qua `strip_tool_text`;
-  `templates.with_taken` bỏ tiếng "Dạ" mở đầu chữ model khi có câu báo kín)
-  thay câu gốc, và ghi `announced_turn_ids =
-  plan.announce_turn_ids()`; lời nhắc của lần viết lại (nếu có) bị xoá.
-- Sai lần đầu → **xoá câu bị loại khỏi state** (model không được thấy lại câu
-  sai của chính nó — bẫy 17), thêm lời nhắc JSON tiếng Anh (mã, hành động
-  còn thiếu, câu nhắc) và `jump_to: "model"`. Lần gọi đó quay lại
-  `before_model` đầu tiên: vẫn qua nén và kiểm trần; `ContextMiddleware` ẩn
-  tool cho lần viết lại.
-- Sai lần hai → câu mẫu `templates.compose(plan)` (hoặc `GENERIC_FALLBACK` khi
-  kế hoạch rỗng), ghi `announced_turn_ids`, đóng phiên chờ mở trong lượt trừ
-  phiên câu mẫu hỏi (R12), `jump_to: "end"`.
-
-Câu bị loại không được `ModelCallLimitMiddleware` đếm (`jump_to` bỏ qua các
-`after_model` còn lại, gồm bộ đếm) — trần lệch tối đa 1, chấp nhận (spec §3.3).
-"""
-from __future__ import annotations
-
+"""Validate structured replies after commit, with one grounded rewrite or fallback."""
 import json
-from typing import Any, Optional
 
 from langchain.agents.middleware import AgentMiddleware, hook_config
-from langchain_core.messages import AIMessage, HumanMessage, RemoveMessage
-from langgraph.runtime import Runtime
-from motor.motor_asyncio import AsyncIOMotorDatabase
+from langchain_core.messages import AIMessage, HumanMessage
 
-from app.agents.salon.guard.planner import ReplyPlan, build_plan
-from app.agents.salon.guard.results import TurnResults, build_turn_results
-from app.agents.salon.guard.templates import compose, with_taken
-from app.agents.salon.guard.validator import Verdict, validate
+from app.agents.salon.guard.planner import build_plan
+from app.agents.salon.guard.results import (
+    artifact_facts,
+    build_turn_results,
+    current_artifacts,
+)
+from app.agents.salon.guard.templates import grounded_fallback, with_taken
+from app.agents.salon.guard.validator import validate
 from app.agents.salon.orchestrator.middleware.turns import (
     GUARD_HINT_MARK,
+    clean_model_output,
     current_question,
-    is_guard_hint,
     previous_replies,
+    waiting_for_tools,
 )
-from app.agents.salon.orchestrator.state import (
-    SalonContext,
-    SalonState,
-    read_facts,
-    read_pending_outcome,
-)
-from app.agents.salon.shared.context import SnapshotHolder
+from app.agents.salon.orchestrator.state import SalonContext, SalonState
+from app.agents.salon.shared.context import pending_view
+from app.agents.salon.shared.schemas import ProposalFact
+from app.agents.salon.turn.ledger import TurnLedger
+from app.core.clock import now_utc
+from app.core.config import settings
 from app.core.logging import get_logger
-from app.services.waiting_session import WaitingSessionService
-
-__all__ = ["GUARD_HINT_MARK", "HINTS", "ReplyGuardMiddleware", "guard_hint", "reply_inputs_for"]
+from app.repositories.proposal import ProposalRepository
 
 logger = get_logger(__name__)
 
-# Một câu nhắc tiếng Anh cho mỗi mã của `validator.CODES`.
 HINTS = {
-    "bad_tool_call": "Your last message had a tool call with invalid arguments.",
-    "pending_undecided": "A proposal is pending and was not decided this turn. Call "
-                         "decide_pending first (label none if the customer talks about "
-                         "something else), then reply.",
-    "plan_missing": "Tell every act and the ask in the Reply plan, with every time, price and "
-                    "service name in it.",
-    "unknown_time": "Mention only times from the context block.",
-    "unknown_price": "Mention only prices inside this turn's price ranges.",
-    "wrong_service": "Name only the services of this turn.",
-    "taken_mentioned": "Do not mention the times in taken_told_by_code; the customer was "
-                       "already told.",
-    "machine_time": "Write times the way the reply plan writes them (the spoken hour with the "
-                    "part of day), never as 15:00 or a date-time code.",
-    "machine_price": "Write prices exactly as the price strings in the facts or the reply plan "
-                     "say them; never as raw digits.",
-    "missing_question": "End with the question of the Reply plan: whether they agree to the "
-                        "proposal, which offered time they choose, or the ask fields.",
-    # `{phone}`: số tiệm của hành động `failed` (`plan.phone`).
-    "missing_phone": "Give the shop phone number {phone} from the failed act.",
-    "phone_not_allowed": "Do not give the shop phone number; nothing failed to be written.",
-    "empty": "Your reply was empty. Write the reply to the customer in plain words; never "
-             "write a tool call as text.",
-    "foreign_script": "Write only Vietnamese letters.",
-    "repeat": "Do not reuse a sentence from your earlier replies.",
+    "bad_tool_call": "Send valid tool arguments.",
+    "missing_outcome": "Return a final TurnOutcomeDict with a reply and booking decision.",
+    "must_decide_pending": "Resolve the existing proposal using decide_pending before changing the booking.",
+    "invalid_booking_outcome": "Correct the booking action and transitions, or keep the current intent.",
+    "invalid_booking_evidence": "Use only successful evidence references from this turn, or keep the intent.",
+    "proposal_invariant_conflict": "The proposal changed. Ground the reply in the current state.",
+    "ungrounded_booking_claim": "Report only the actual booking decision or proposal. Availability does not reserve a slot.",
+    "unknown_time": "Mention only times supported by the facts.",
+    "unknown_price": "Mention only prices in this turn's verified ranges.",
+    "wrong_service": "Name only services verified for this turn.",
+    "taken_mentioned": "Omit the occupied times that code reports separately.",
+    "machine_time": "Use spoken Vietnamese times.",
+    "machine_price": "Write the verified price in spoken Vietnamese.",
+    "missing_phone": "Give the shop phone number {phone} for the failed write.",
+    "phone_not_allowed": "Omit the shop phone number.",
+    "empty": "Give a customer-visible Vietnamese reply.",
+    "foreign_script": "Use Vietnamese letters.",
+    "repeat": "Avoid repeating an earlier reply.",
 }
 
 
-def guard_hint(codes: list[str], verdict: Verdict, plan: ReplyPlan) -> str:
-    """Lời nhắc JSON cho lần viết lại: mã bị loại, hành động còn thiếu (JSON
-    như trong plan), câu nhắc ghép theo mã. Không chép lại câu bị loại."""
-    hint = " ".join(HINTS[code].format(phone=plan.phone or "") for code in codes)
-    return json.dumps({"rejected": codes, "missing": verdict.missing, "hint": hint},
-                      ensure_ascii=False)
-
-
-async def reply_inputs_for(db: AsyncIOMotorDatabase, holder: SnapshotHolder, state: SalonState,
-                           context: Optional[SalonContext]) -> tuple[TurnResults, ReplyPlan]:
-    """Dữ kiện + kế hoạch câu trả lời của lượt, dựng từ state và bối cảnh hiện
-    tại — `ContextMiddleware` (khối bối cảnh) và guard dùng chung."""
+async def reply_inputs_for(db, holder, state, context):
+    """Read current, scoped DB events. Never infer a successful write from a model message."""
     messages = state["messages"]
+    turn_id = context.turn_id
+    snapshot = await holder.current()
+    live = await ProposalRepository(db).outstanding(context.user_id, thread_id=context.thread_id)
+    pending = pending_view(live) if live and live.status == "pending" and live.expires_at > now_utc() else None
+    snapshot = snapshot.model_copy(update={"pending": pending, "unannounced": None, "sessions": {}})
+    facts = artifact_facts(current_artifacts(messages, turn_id))
+    commit = state.get("booking_commit_result") or {}
+    if pending and pending.id == commit.get("proposal_id"):
+        facts.append(ProposalFact(proposal_id=pending.id, proposal_kind=pending.kind, at=pending.at,
+                                  service_ids=pending.service_ids))
+    record = await TurnLedger(db).decision_for_turn(user_id=context.user_id, thread_id=context.thread_id,
+                                                    turn_id=turn_id)
+    decision = record.decision if record else None
+    control = state.get("booking_control_result") or {}
+    if decision and control.get("decision") and control["decision"] != decision.model_dump(mode="json"):
+        decision = None
     results = await build_turn_results(
-        db, snapshot=await holder.current(), turn_facts=read_facts(state),
-        pending_outcome=read_pending_outcome(state),
-        turn_id=state.get("turn_id") or getattr(context, "turn_id", None) or "",
-        turn_kind=state.get("turn_kind") or "typed",
-        question=current_question(messages),
-        previous_replies=previous_replies(messages),
-        # Cờ của STATE, không suy từ ToolMessage: decide_pending bị từ chối /
-        # bị veto vẫn để lại ToolMessage nhưng cờ vẫn False.
-        pending_decided=bool(state.get("pending_decided")),
+        db, snapshot=snapshot, turn_facts=facts, pending_outcome=decision, turn_id=turn_id,
+        turn_kind=state.get("turn_kind", "typed"), question=current_question(messages),
+        previous_replies=previous_replies(messages), pending_decided=bool(decision),
+        intent=state.get("booking_intent"),
     )
     return results, build_plan(results)
 
 
+def _visible(state, text, *, code=False):
+    kwargs = {"salon_source": "code"} if code else {}
+    return {"messages": [*clean_model_output(state["messages"]), AIMessage(content=text, additional_kwargs=kwargs)],
+            "structured_response": None, "jump_to": "end"}
+
+
+async def rejected_reply(state, context, db, holder, codes, *, inputs=None, force_end=False):
+    results, plan = inputs or await reply_inputs_for(db, holder, state, context)
+    quota = state.get("run_model_call_count", 0) < settings.salon_model_calls_per_turn
+    if not force_end and not state.get("guard_rewrites") and quota:
+        logger.info("guard_rejected", extra={"turn_id": context.turn_id, "codes": codes})
+        hint = " ".join(HINTS.get(c, HINTS["invalid_booking_outcome"]).format(phone=plan.phone or "")
+                        for c in codes)
+        return {"messages": [*clean_model_output(state["messages"]),
+                             HumanMessage(content=json.dumps({"rejected": codes, "hint": hint}),
+                                          additional_kwargs={GUARD_HINT_MARK: codes})],
+                "guard_rewrites": 1, "structured_response": None, "jump_to": "model"}
+    return _visible(state, grounded_fallback(results, plan), code=True)
+
+
 class ReplyGuardMiddleware(AgentMiddleware[SalonState, SalonContext]):
-    def __init__(self, db: AsyncIOMotorDatabase, holder: SnapshotHolder) -> None:
-        super().__init__()
+    def __init__(self, db, holder):
         self.db = db
         self.holder = holder
 
     @hook_config(can_jump_to=["model", "end"])
-    async def aafter_model(self, state: SalonState, runtime: Runtime[SalonContext],
-                           ) -> Optional[dict[str, Any]]:
-        messages = state["messages"]
-        reply = messages[-1] if messages else None
-        if not isinstance(reply, AIMessage) or reply.tool_calls:
+    async def aafter_model(self, state, runtime):
+        if waiting_for_tools(state):
             return None
-
         context = runtime.context
-        results, plan = await reply_inputs_for(self.db, self.holder, state, context)
-        # Tool call hỏng: `create_agent` coi là câu cuối (không có tool call
-        # hợp lệ) — không bao giờ gửi khách (`bad_tool_call`).
-        verdict = validate(reply.text, plan, results,
-                           invalid_tool_call=bool(reply.invalid_tool_calls))
+        outcome = state.get("structured_response")
+        if outcome is None:
+            return await rejected_reply(state, context, self.db, self.holder, ["missing_outcome"])
+        inputs = await reply_inputs_for(self.db, self.holder, state, context)
+        results, plan = inputs
+        verdict = validate(outcome["reply"], plan, results)
+        commit = state.get("booking_commit_result") or {}
         codes = list(verdict.codes)
-        address = results.address
-        hints = [RemoveMessage(id=m.id) for m in messages if is_guard_hint(m)]
-        log_extra = {"user_id": context.user_id, "turn_id": context.turn_id,
-                     "thread_id": context.thread_id, "codes": codes}
-
-        if not codes:
-            # Câu báo kín do code ghép SAU khi kiểm (validator không thấy nó).
-            text = with_taken(plan, address, verdict.text)
-            return {
-                "messages": [*hints, reply.model_copy(update={"content": text})],
-                "announced_turn_ids": plan.announce_turn_ids(),
-            }
-
-        # Câu của BOT bị loại (không phải câu khách) — thiếu nó thì không biết
-        # guard chặn vì số / giờ nào (live run 1, 11/11).
-        log_extra["rejected_reply"] = verdict.text or reply.text
-        if state.get("guard_rewrites", 0) == 0:
-            logger.info("guard_rejected", extra=log_extra)
-            return {
-                "messages": [
-                    RemoveMessage(id=reply.id),
-                    HumanMessage(content=guard_hint(codes, verdict, plan),
-                                 additional_kwargs={GUARD_HINT_MARK: codes}),
-                ],
-                "guard_rewrites": 1,
-                "jump_to": "model",
-            }
-
-        # Phiên mà câu mẫu hỏi câu hỏi của nó vẫn mở (Ruling R12).
-        closed = await WaitingSessionService(self.db).close_opened_in_turn(
-            context.user_id, state.get("turn_id") or context.turn_id, reason="fallback",
-            keep=plan.asked_session)
-        logger.warning("guard_violation", extra={**log_extra, "closed_sessions": closed})
-        return {
-            "messages": [
-                RemoveMessage(id=reply.id), *hints,
-                AIMessage(content=compose(plan, address), additional_kwargs={"salon_source": "code"}),
-            ],
-            "announced_turn_ids": plan.announce_turn_ids(),
-            "jump_to": "end",
-        }
+        if commit.get("status") == "rejected":
+            codes.append(commit["code"])
+        elif commit.get("validation", {}).get("status") == "invalid" and not state.get("guard_rewrites"):
+            codes.append("invalid_booking_evidence")
+        if codes:
+            return await rejected_reply(state, context, self.db, self.holder, codes, inputs=inputs)
+        return _visible(state, with_taken(plan, results.address, verdict.text))

@@ -1,39 +1,39 @@
-"""Validator câu trả lời của Orchestrator (spec guard rebuild, mục "Validator
-(validator.py)"): kiểm CHỮ của model (hoặc `templates.body`) CHỈ trên dữ kiện
-trích được — giờ, giá, tên dịch vụ trong danh mục, chữ số điện thoại, dấu `?`,
-loại ký tự, tool call. Không danh sách từ ngữ pháp: không bao giờ đoán nghĩa
-từ hư từ tiếng Việt. Bộ từ con số (buổi, đơn vị tiền, "tới / đến") nằm trong
-`text_scan.py` / `clocks.py`, không ở đây.
-
-Câu báo kín do code ghép vào SAU khi kiểm, nên không bao giờ qua đây.
-
-Chỉ import `clocks.py`, `results.py`, `planner.py` trong `guard/`. Không regex.
-"""
+"""Check factual claims in the customer-visible reply against verified turn results."""
 from __future__ import annotations
 
 import unicodedata
+from datetime import datetime, timedelta
 from difflib import SequenceMatcher
 from typing import Optional, Sequence
 
 from pydantic import BaseModel
 
-from app.agents.salon.guard.clocks import Reading, clocks_in_text, is_known
-from app.agents.salon.guard.planner import PlanAct, ReplyPlan
+from app.agents.salon.guard.clocks import (
+    Reading,
+    clocks_in_text,
+    clocks_of_moment,
+    is_known,
+)
+from app.agents.salon.guard.planner import ReplyPlan
 from app.agents.salon.guard.results import TurnResults
+from app.agents.salon.shared.schemas import Moment, ProposalFact
 from app.agents.salon.shared.text_scan import (
     digits_in,
     is_money_unit,
     is_range_word,
+    scan_day_offsets,
     scan_money,
+    scan_weekdays,
     split_sentences,
     words,
 )
 from app.agents.salon.shared.tool_names import CONTROL_TOOLS, SUBAGENT_TOOLS
-from app.core.text import normalize_for_match
+from app.core.clock import to_local
+from app.core.text import normalize_for_match, strip_diacritics
 
 # Mọi mã vi phạm — thứ tự cố định dùng để sắp `Verdict.codes`.
-CODES = ("bad_tool_call", "pending_undecided", "plan_missing", "unknown_time", "unknown_price",
-         "wrong_service", "taken_mentioned", "machine_time", "machine_price", "missing_question",
+CODES = ("bad_tool_call", "invalid_booking_evidence", "ungrounded_booking_claim", "unknown_time",
+         "unknown_price", "wrong_service", "taken_mentioned", "machine_time", "machine_price",
          "missing_phone", "phone_not_allowed", "empty", "foreign_script", "repeat")
 
 REPEAT_RATIO = 0.85
@@ -75,10 +75,6 @@ def _says(said: list[Reading], clock: tuple[int, int]) -> bool:
     return any(clock in reading for reading in said)
 
 
-def _act_json(act: PlanAct) -> dict:
-    return {"act": act.act, **act.fields}
-
-
 def _turn_names(results: TurnResults) -> list[str]:
     return [results.services[sid].name for sid in results.turn_service_ids
             if sid in results.services]
@@ -93,22 +89,6 @@ def _turn_prices(plan: ReplyPlan, results: TurnResults) -> list[tuple[int, int]]
 # ---------------------------------------------------------------------------
 # các phép kiểm
 # ---------------------------------------------------------------------------
-
-
-def _missing_acts(said: list[Reading], amounts: list[int], text_words: list[str],
-                  plan: ReplyPlan) -> list[dict]:
-    """Hành động còn thiếu: một giờ của nó không có trong câu (giờ:phút có trong
-    một cách đọc của giờ nào đó trong câu), một khoảng giá không có số tiền nào
-    nằm trong, hay một tên dịch vụ (`proposal` / `done` / `price`) không có."""
-    missing: list[dict] = []
-    for act in plan.acts:
-        lacks_clock = any(not _says(said, clock) for clock in act.clocks)
-        lacks_price = any(not any(low <= amount <= high for amount in amounts)
-                          for low, high in act.prices)
-        lacks_name = any(not _names_word(text_words, name) for name in act.service_names)
-        if lacks_clock or lacks_price or lacks_name:
-            missing.append(_act_json(act))
-    return missing
 
 
 def _foreign_names(text_words: list[str], names: Sequence[str], allowed: Sequence[str]) -> list[str]:
@@ -311,10 +291,98 @@ def _repeats(text: str, previous_replies: list[str]) -> bool:
 # ---------------------------------------------------------------------------
 
 
+_ACTIONS = {"dat": "book", "doi": "move", "huy": "cancel", "tao": "proposal",
+            "gui": "proposal", "giu": "hold", "chot": "hold"}
+
+
+def _claim_kinds(clause: str):
+    original = words(clause)
+    tokens = [strip_diacritics(w) for w in original]
+    for i, word in enumerate(tokens):
+        kind = _ACTIONS.get(word)
+        if kind is None or original[i] == "đợi":
+            continue
+        before, after = original[:i], tokens[i + 1:]
+        if (not after or "chờ" in before or "để" in before
+                or {"neu", "khi", "se", "muon", "can", "chua", "khong"}.intersection(tokens[:i])
+                or "co the" in " ".join(tokens[:i])):
+            continue
+        if kind == "proposal" and after[:2] != ["de", "xuat"]:
+            continue
+        if kind != "proposal" and "de xuat" in " ".join(tokens[:i]):
+            continue
+        if word == "chot" and after[0] == "lich":
+            kind = "book"
+        if kind == "hold" and after[0] not in {"cho", "lich", "gio"} and not clocks_in_text(clause):
+            continue
+        if kind in {"book", "move", "cancel"} and not (
+                "lich" in after or "xong" in after or after[0] == "sang"):
+            continue
+        if any(w in {"đã", "da"} for w in before[-2:]) or "xong" in after or "roi" in after and "em" in before:
+            yield kind, after
+
+
+def _claim_clauses(text: str):
+    # A comma before a numeric clock in a spoken date belongs to the same event.
+    text = normalize_for_match(text)
+    for boundary in (";", "!", ".", " nhưng ", "\n"):
+        text = text.replace(boundary, "|")
+    for subject in ("em", "chị", "anh"):
+        text = text.replace(f" và {subject} ", f"|{subject} ")
+    text = text.replace("?", "?|")
+    for sentence in text.split("|"):
+        parts = sentence.split(",")
+        clause = parts[0]
+        for part in parts[1:]:
+            if part.lstrip()[:1].isdigit() or part.lstrip().startswith("lúc "):
+                clause += "," + part
+            else:
+                yield clause
+                clause = part
+        yield clause
+
+
+def _matches_event(clause: str, moment: Moment, service_ids: list[str], results: TurnResults) -> bool:
+    event_day = to_local(datetime.fromisoformat(moment.iso)).date()
+    if (any(results.today + timedelta(days=n) != event_day for n in scan_day_offsets(clause))
+            or any(day != event_day.weekday() for day in scan_weekdays(clause))):
+        return False
+    for token in clause.split():
+        parts = token.strip(",.?!").split("/")
+        if len(parts) in (2, 3) and all(p.isdecimal() for p in parts):
+            if [int(p) for p in parts] != [event_day.day, event_day.month, event_day.year][:len(parts)]:
+                return False
+    names = [results.services[sid].name for sid in service_ids if sid in results.services]
+    return (not _foreign_names(_match_words(clause), _turn_names(results), names)
+            and all(is_known(clock, clocks_of_moment(moment)) for clock in clocks_in_text(clause)))
+
+
+def _unsupported_claim(text: str, results: TurnResults) -> bool:
+    for clause in _claim_clauses(text):
+        if clause.rstrip().endswith("?"):
+            continue
+        for kind, after in _claim_kinds(clause):
+            event = results.pending_outcome
+            if kind == "proposal":
+                proposals = [(f.proposal_kind, f.at, f.service_ids) for f in results.turn_facts
+                             if isinstance(f, ProposalFact)]
+                if results.snapshot.pending:
+                    pending = results.snapshot.pending
+                    proposals.append((pending.kind, pending.at, pending.service_ids))
+                kinds = {_ACTIONS[w] for w in after if _ACTIONS.get(w) in {"book", "move", "cancel"}}
+                events = [(at, ids) for proposal_kind, at, ids in proposals if not kinds or kinds == {proposal_kind}]
+            elif event and event.outcome == "approved" and event.kind == kind:
+                events = [(event.at, event.service_ids)]
+            else:
+                return True
+            if not any(_matches_event(clause, at, ids, results) for at, ids in events):
+                return True
+    return False
+
+
 def validate(text: str, plan: ReplyPlan, results: TurnResults, *,
              invalid_tool_call: bool = False) -> Verdict:
-    """Kiểm `text` (chữ model, hay `templates.body`) với kế hoạch và dữ kiện của
-    lượt. `codes` rỗng = câu được gửi (sau câu báo kín của code)."""
+    """Use factual constraints only. An answer can cover any subset of verified results."""
     text = strip_tool_text(text or "")
     said = clocks_in_text(text)
     amounts = scan_money(text)
@@ -323,12 +391,8 @@ def validate(text: str, plan: ReplyPlan, results: TurnResults, *,
 
     if invalid_tool_call:
         found.add("bad_tool_call")
-    if results.pending_undecided:
-        found.add("pending_undecided")
-
-    missing = _missing_acts(said, amounts, text_words, plan)
-    if missing:
-        found.add("plan_missing")
+    if _unsupported_claim(text, results):
+        found.add("ungrounded_booking_claim")
     if any(not is_known(reading, results.valid_clocks) for reading in said):
         found.add("unknown_time")
     ranges = _turn_prices(plan, results)
@@ -343,13 +407,6 @@ def validate(text: str, plan: ReplyPlan, results: TurnResults, *,
         found.add("machine_time")
     if _has_machine_price(text, _phone_digits(results.shop_phone)):
         found.add("machine_price")
-
-    asks = plan.ask is not None or any(act.act in ("proposal", "offer") for act in plan.acts)
-    if asks and "?" not in text:
-        found.add("missing_question")
-        # `ask` không có giờ / giá / tên bắt buộc: nó chỉ thiếu khi câu không hỏi.
-        if plan.ask is not None:
-            missing.append({"ask": plan.to_json()["ask"]})
 
     required_phone = _phone_digits(plan.phone)
     if required_phone and not _mentions(text, required_phone):
@@ -367,7 +424,7 @@ def validate(text: str, plan: ReplyPlan, results: TurnResults, *,
     if plan.is_empty() and _repeats(text, results.previous_replies):
         found.add("repeat")
 
-    return Verdict(text=text, codes=[code for code in CODES if code in found], missing=missing)
+    return Verdict(text=text, codes=[code for code in CODES if code in found], missing=[])
 
 
 # ---------------------------------------------------------------------------

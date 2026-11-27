@@ -75,9 +75,7 @@ class SalonState(AgentState[dict]):
     pending_outcome: NotRequired[Optional[dict]]
     decide_calls: NotRequired[int]
     guard_rewrites: NotRequired[int]
-    # `turn_id` trong sổ lượt mà câu guard gửi (câu model được nhận hoặc câu
-    # mẫu) đã báo — `plan.announce_turn_ids()`; `run_turn` đọc để
-    # `mark_announced`.
+    # Legacy transport still reads this list during cutover.
     announced_turn_ids: NotRequired[list[str]]
 
     booking_intent: NotRequired[Optional[dict]]

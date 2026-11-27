@@ -16,9 +16,11 @@ Chỉ import `clocks.py` trong `guard/`. Không regex.
 """
 from __future__ import annotations
 
+from collections.abc import Iterable, Iterator, Sequence
 from datetime import date, datetime, timedelta, timezone
-from typing import Iterable, Literal, Optional
+from typing import Literal, Optional
 
+from langchain_core.messages import BaseMessage, ToolMessage
 from motor.motor_asyncio import AsyncIOMotorDatabase
 from pydantic import BaseModel
 
@@ -39,7 +41,7 @@ from app.agents.salon.shared.schemas import (
     TimeFact,
     TurnFact,
 )
-from app.agents.salon.shared.text_scan import spoken_price
+from app.agents.salon.shared.text_scan import spoken_price as spoken_price
 from app.core.clock import to_local
 from app.core.config import settings
 from app.core.errors import UnknownServiceError
@@ -117,6 +119,7 @@ class TurnResults(BaseModel):
     shop_phone: Optional[str]
     previous_replies: list[str]
     # Có đề xuất chờ, lượt gõ chữ, chưa `decide_pending`.
+    active_asks: list[str] = []
     pending_undecided: bool
 
     @property
@@ -147,6 +150,57 @@ def instant_of(moment: Moment) -> Optional[str]:
 
 def _dedupe(ids: Iterable[str]) -> list[str]:
     return list(dict.fromkeys(ids))
+
+
+def current_artifacts(messages: Sequence[BaseMessage], turn_id: str) -> Iterator[dict]:
+    """Read only successful specialist ToolMessages stamped by this server turn."""
+    for message in messages:
+        if not isinstance(message, ToolMessage) or message.status != "success":
+            continue
+        artifact = message.artifact
+        if (not isinstance(artifact, dict) or artifact.get("turn_id") != turn_id
+                or artifact.get("stale") or artifact.get("error") or artifact.get("status") == "error"
+                or artifact.get("domain") not in {"appointment", "service", "shop_info"}
+                or message.name != f"{artifact['domain']}_task"):
+            continue
+        yield artifact
+
+
+def artifact_facts(artifacts: Iterable[dict]) -> list[TurnFact]:
+    """Project typed tool results only. Specialist summaries and customer notes carry no facts."""
+    facts = []
+    for artifact in artifacts:
+        for entry in artifact.get("results", []):
+            data = entry["result"]
+            if (data.get("error") or data.get("stale") or entry.get("stale")
+                    or entry.get("error") or entry.get("status") == "error"):
+                continue
+            tool = entry["source_tool"]
+            moments = []
+            if artifact["domain"] == "service" and tool in {"search_services", "list_services", "get_service"}:
+                rows = [data["service"]] if tool == "get_service" else data["services"]
+                facts.extend(ServiceFact(service_id=row["id"], asked_price=True, **row) for row in rows)
+            elif tool == "parse_time" and data.get("iso"):
+                moments.append(("asked", data))
+            elif artifact["domain"] == "appointment":
+                if tool == "hold_slot":
+                    moments.append(("held", data["held"]))
+                elif tool == "resolve_target":
+                    moments.extend(("appointment", row["previous_at"]) for row in data["candidates"])
+                elif tool == "list_my_appointments":
+                    moments.extend(("appointment", row["at"]) for row in data["appointments"])
+                elif tool == "find_free_slots":
+                    moments.extend(("free", slot) for slot in data["slots"])
+                    role = "taken" if data.get("asked_status") == "taken" else "asked"
+                    if data.get("asked"):
+                        moments.append((role, data["asked"]))
+            elif artifact["domain"] == "shop_info":
+                for key, role in (("open", "shop_open"), ("close", "shop_close"),
+                                  ("busy_until", "busy_until"), ("at", "at")):
+                    if isinstance(data.get(key), dict):
+                        moments.append((role, data[key]))
+            facts.extend(TimeFact(role=role, moment=value) for role, value in moments)
+    return facts
 
 
 def _turn_service_ids(snapshot: TurnSnapshot, turn_facts: list[TurnFact],
@@ -264,7 +318,7 @@ def _valid_clocks(snapshot: TurnSnapshot, turn_facts: list[TurnFact],
 async def build_turn_results(
     db: AsyncIOMotorDatabase, *, snapshot: TurnSnapshot, turn_facts: list[TurnFact],
     pending_outcome: Optional[PendingOutcome], turn_id: str, turn_kind: Literal["typed", "button"],
-    question: str, previous_replies: list[str], pending_decided: bool,
+    question: str, previous_replies: list[str], pending_decided: bool, intent: dict | None = None,
 ) -> TurnResults:
     """Dựng `TurnResults` cho lượt.
 
@@ -274,14 +328,23 @@ async def build_turn_results(
     """
     catalog = ServiceCatalogService(db)
     candidate_ids = _turn_service_ids(snapshot, turn_facts, pending_outcome)
-    return turn_results_from(
+    ids = (intent or {}).get("service_ids", [])
+    result = turn_results_from(
         snapshot=snapshot, turn_facts=turn_facts, pending_outcome=pending_outcome,
         turn_id=turn_id, turn_kind=turn_kind, question=question,
         previous_replies=previous_replies, pending_decided=pending_decided,
-        catalog_services=await _services_by_id(catalog, candidate_ids),
+        catalog_services=await _services_by_id(catalog, _dedupe([*candidate_ids, *ids])),
+        intent_service_ids=ids,
         shop_service_names=[service.name for service in await catalog.list()],
         shop_phone=settings.shop_phone or None,
     )
+
+    if intent:
+        result.active_asks = intent["asks"]
+        for key in ("held", "previous_at"):
+            if intent.get(key):
+                result.valid_clocks |= clocks_of_moment(Moment.model_validate(intent[key]))
+    return result
 
 
 def turn_results_from(
@@ -289,12 +352,13 @@ def turn_results_from(
     pending_outcome: Optional[PendingOutcome], turn_id: str, turn_kind: Literal["typed", "button"],
     question: str, previous_replies: list[str], pending_decided: bool,
     catalog_services: dict[str, Service], shop_service_names: list[str],
-    shop_phone: Optional[str],
+    shop_phone: Optional[str], intent_service_ids: Iterable[str] = (),
 ) -> TurnResults:
     """Phần không đọc DB của `build_turn_results`: `catalog_services` là các
     dịch vụ đã tra được theo id (thừa id không sao — chỉ dịch vụ của lượt được
     đọc). Test dựng `TurnResults` không cần DB qua hàm này."""
     candidate_ids = _turn_service_ids(snapshot, turn_facts, pending_outcome)
+    candidate_ids = _dedupe([*candidate_ids, *intent_service_ids])
     services = _service_items(candidate_ids, catalog_services, turn_facts)
     return TurnResults(
         snapshot=snapshot,

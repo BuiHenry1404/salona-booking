@@ -11,6 +11,7 @@ from langgraph.prebuilt.tool_node import ToolCallRequest
 from langgraph.types import Command
 from pydantic import ValidationError
 
+from app.agents.salon.orchestrator.middleware.turns import hint_codes
 from app.agents.salon.orchestrator.state import SalonState
 from app.agents.salon.shared.context import SnapshotHolder
 
@@ -29,6 +30,7 @@ _TASK_AGENTS = {
 }
 
 _HINTS = {
+    "rewrite_tool_forbidden": "Use the existing results to rewrite the outcome.",
     "bad_args": "Arguments do not match the tool schema. Send every parameter with the right "
                 "type (use null for an empty optional value).",
     "no_pending": "There is no pending proposal to decide.",
@@ -92,6 +94,9 @@ class ToolRulesMiddleware(AgentMiddleware[SalonState, Any]):
         name = request.tool_call["name"]
         args = request.tool_call["args"]
         state = request.state
+        if state.get("guard_rewrites") and not (
+                name == "decide_pending" and "must_decide_pending" in hint_codes(state["messages"])):
+            return "rewrite_tool_forbidden"
         if _bad_args(request):
             return "bad_args"
         agent = _TASK_AGENTS.get(name)

@@ -21,7 +21,7 @@ from langchain.agents.middleware import (
 from langchain.agents.structured_output import StructuredOutputError, ToolStrategy
 from langchain.tools import ToolRuntime
 from langchain_core.exceptions import ModelError
-from langchain_core.messages import BaseMessage, HumanMessage, ToolMessage
+from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, ToolMessage
 from langchain_core.tools import BaseTool
 from motor.motor_asyncio import AsyncIOMotorDatabase
 from pydantic import BaseModel, Field, model_validator
@@ -40,7 +40,7 @@ logger = get_logger(__name__)
 MODEL_RETRIES = 1
 MODEL_RETRY_DELAY_SECONDS = 0.5
 
-ErrorCode = Literal["timeout", "model_error", "schema_invalid"]
+ErrorCode = Literal["timeout", "model_error", "schema_invalid", "content_filter"]
 
 
 class SubagentResult(BaseModel):
@@ -82,9 +82,25 @@ class SubagentSpec:
     build_tools: Callable[[RunContext], list[BaseTool] | Awaitable[list[BaseTool]]]
 
 
+def is_content_filter(exc: BaseException) -> bool:
+    if isinstance(exc, openai.ContentFilterFinishReasonError):
+        return True
+    body = getattr(exc, "body", None)
+    if isinstance(body, dict):
+        error = body.get("error", body)
+        if isinstance(error, dict) and error.get("code") == "content_filter":
+            return True
+    return getattr(exc, "code", None) == "content_filter" or (
+        isinstance(exc, ValueError) and str(exc) ==
+        "Azure has not provided the response due to a content filter being triggered"
+    )
+
+
 def is_transient(exc: BaseException) -> bool:
     """Lỗi TẠM THỜI — thử lại có thể khác: timeout, mất kết nối, 429, 5xx.
     400/401/403/404 và lỗi lập trình thì thử lại vẫn vậy."""
+    if is_content_filter(exc):
+        return False
     if isinstance(exc, ModelError):
         return exc.is_retryable
     if isinstance(exc, (openai.APIConnectionError, httpx.TimeoutException,
@@ -138,6 +154,9 @@ async def _invoke(make_agent: Callable[[], Awaitable[Any]], message: HumanMessag
     async def _drive() -> None:
         agent = await make_agent()
         async for state in agent.astream({"messages": [message]}, stream_mode="values", context=context):
+            if any(isinstance(m, AIMessage) and m.response_metadata.get("finish_reason") == "content_filter"
+                   for m in state["messages"]):
+                raise openai.ContentFilterFinishReasonError()
             latest.update(state)
 
     error: ErrorCode | None = None
@@ -155,7 +174,11 @@ async def _invoke(make_agent: Callable[[], Awaitable[Any]], message: HumanMessag
         # (`ModelCallLimitExceededError`), lỗi tool ngoài dự kiến, lỗi DB lúc dựng tool.
         error = "model_error"
         # Có traceback để soi lỗi lập trình trong tool; không có chữ khách.
-        logger.exception("subagent_error", extra={**log_extra, "error_type": type(exc).__name__})
+        if is_content_filter(exc):
+            error = "content_filter"
+            logger.warning("model_filtered", extra={"category": "content_filter", "model": log_extra["agent"]})
+        else:
+            logger.exception("subagent_error", extra={**log_extra, "error_type": type(exc).__name__})
     output = latest.get("structured_response")
     if error is None and not isinstance(output, SubagentResult):
         error = "schema_invalid"
@@ -227,6 +250,8 @@ async def run_subagent(spec: SubagentSpec, *, request: str, runtime: ToolRuntime
                              "source_tool": message.name, "item": item}
     artifact = {"turn_id": context.turn_id, "domain": spec.name,
                 "results": results, "evidence": evidence}
+    if error == "content_filter":
+        artifact["error"] = error
     summary = result.model_dump() if result else {"status": "failed", "error_code": error}
     content = {**summary, "agent": spec.name, "results": results, "errors": errors,
                "evidence": {ref: record["item"] for ref, record in evidence.items()}}

@@ -120,7 +120,7 @@ def make_orchestrator_tools(
         runtime: ToolRuntime[SalonContext, SalonState],
     ) -> Command | ToolMessage:
         """Record the customer's decision on the pending proposal. Call it once per turn,
-        before any new appointment task, whenever a proposal is pending."""
+        when the customer answers a pending proposal. Inquiries can proceed independently."""
         context: SalonContext = runtime.context
         snapshot = await holder.current()
         pending = snapshot.pending

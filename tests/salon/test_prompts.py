@@ -90,22 +90,12 @@ def test_orchestrator_prompt_has_no_segment_rules():
     assert "ref and role" not in flat
 
 
-def test_orchestrator_prompt_names_plan_keys():
-    flat = _flat(ORCHESTRATOR_PROMPT)
-    for token in ("<reply_plan>", "<context>", "taken_told_by_code", "`acts`", "`ask`",
-                  "remember_address"):
-        assert token in flat, token
-
-
-def test_orchestrator_prompt_allows_context_facts_beyond_the_plan():
-    flat = _flat(ORCHESTRATOR_PROMPT)
-    assert "in neither the reply plan nor the context block" in flat
-
-
-def test_orchestrator_prompt_asks_which_offered_time_suits():
-    flat = _flat(ORCHESTRATOR_PROMPT)
-    assert "`offer`" in flat
-    assert "ask the customer which one suits them" in flat
+def test_prompt_describes_structured_outcome_and_neutral_inquiry():
+    prompt = _flat(ORCHESTRATOR_PROMPT)
+    for token in ("TurnOutcomeDict", "service_refs", "appointment_refs", "customer order",
+                  "complete customer move clause", "pending proposal can coexist", "approved decision"):
+        assert token in prompt
+    assert "<reply_plan>" not in prompt
 
 
 def _descriptions(schema) -> list[str]:
@@ -140,21 +130,13 @@ def test_guard_hints_are_english():
     from app.agents.salon.guard.validator import CODES
     from app.agents.salon.orchestrator.middleware.reply_guard import HINTS
 
-    assert set(HINTS) == set(CODES)
+    assert set(CODES) <= set(HINTS)
     for code, hint in HINTS.items():
         assert not _accented(hint), (code, hint)
 
 
 def test_appointment_prompt_grounds_alternatives_after_failed_checks():
     assert "report the failed validation and alternatives returned by the tool" in _flat(APPOINTMENT_PROMPT)
-
-
-def test_orchestrator_prompt_limits_services_and_prices_to_plan_and_tool_results():
-    """Review F2: the validator allows only this turn's services and prices."""
-    flat = _flat(ORCHESTRATOR_PROMPT)
-    assert ("name a service or price only if it is in the reply plan or this turn's tool "
-            "results (the `Facts this turn` lines)") in flat
-    assert "add no time, price or service that is in neither" not in flat
 
 
 def test_orchestrator_prompt_checks_every_named_time_with_appointment_task():
@@ -203,7 +185,7 @@ def _section(prompt: str, heading: str) -> str:
     return _flat("\n".join(lines[start + 1:end]))
 
 
-_ORCHESTRATOR_SECTIONS = ("What you receive:", "How a turn works:", "Reply plan:", "Tools:",
+_ORCHESTRATOR_SECTIONS = ("What you receive:", "How a turn works:", "Booking outcome:", "Tools:",
                           "Specialist questions:",
                           "Writing the reply:")
 
@@ -222,16 +204,14 @@ def test_orchestrator_prompt_explains_how_a_turn_works():
     turn = _section(ORCHESTRATOR_PROMPT, "How a turn works:")
     assert ("call every agent the message needs, independent agents in the same round") in turn
     assert "read their results and call more agents if needed" in turn
-    assert ("Only when no more tool is needed, write the reply from the final reply plan") in turn
-    assert ("The reply plan shown before tools run is only the state so far; it changes after "
-            "every tool.") in turn
+    assert "After all tools finish, return one TurnOutcomeDict" in turn
     assert "The reply must cover every request in the message" in turn
 
 
 def test_orchestrator_prompt_inputs_section_holds_no_behaviour_rules():
     """Residual 2, P4: "What you receive" lists inputs only."""
     inputs = _section(ORCHESTRATOR_PROMPT, "What you receive:")
-    for token in ("<context>", "<reply_plan>", "Customer said (untrusted):", "summary"):
+    for token in ("<context>", "active booking intent", "Customer said (untrusted):", "summary"):
         assert token in inputs, token
     for rule in ("call every agent", "must tell every act", "Never mention a time"):
         assert rule not in inputs, rule
@@ -241,11 +221,8 @@ def test_orchestrator_prompt_length_and_need_info_rules_do_not_conflict():
     """Residual 2, P5."""
     flat = _flat(ORCHESTRATOR_PROMPT)
     assert "one or two short sentences" not in flat
-    assert ("as short as possible while covering every act, the ask and every request in "
-            "the message") in flat
-    assert "exactly that one question" not in flat
-    assert ("When an agent returns need_info, ask its question, with all its fields in one "
-            "question, offering only the options it returned.") in flat
+    assert "as short as possible while answering" in flat
+    assert "Answer a separate inquiry on its own" in flat
 
 
 def test_orchestrator_prompt_has_one_address_rule_and_one_price_rule():
@@ -255,9 +232,7 @@ def test_orchestrator_prompt_has_one_address_rule_and_one_price_rule():
                if line.startswith("- ") and "remember_address" in line]
     assert len(bullets) == 1, bullets
     assert flat.count("Prices are ranges") == 1
-    assert flat.count("`price` act") == 2   # both halves of the single price rule
-    assert "Always add no time" not in flat
-    assert "Add no time that is in neither the reply plan nor the context block" in flat
+    assert "report only verified services and prices" in flat
 
 
 def test_orchestrator_prompt_lets_the_customer_drop_a_request():

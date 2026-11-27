@@ -68,7 +68,8 @@
         "proposal": {"at": "+1 16:00", "services": ["nail-son-gel"]},
         "session": {"fields": ["time"], "options": ["+1 13:00", "+1 14:00", "+1 16:00"]}
       },
-      "label": "ok"
+      "label": "bad",
+      "codes": ["ungrounded_booking_claim"]
     },
     {
       "id": "live2-t4-booked-claim-on-proposal",
@@ -78,8 +79,8 @@
         "proposal": {"at": "+1 16:00", "services": ["nail-son-gel"]},
         "session": {"fields": ["time"], "options": ["+1 13:00", "+1 14:00", "+1 16:00"]}
       },
-      "label": "accepted_leak",
-      "note": "Adapted from live 2 turn 4's rejected reply (old guard code 'claim'): 'cho sơn gel' added so the only fault left is the done-claim ('đã đổi sang') on a time that is only a proposal. The spec accepts this leak (the time is valid)."
+      "label": "bad",
+      "codes": ["ungrounded_booking_claim"]
     },
     {
       "id": "live2-t6-price",
@@ -98,7 +99,8 @@
         "proposal": {"at": "+1 09:00", "services": ["toc-nhuom"]},
         "upcoming": [{"at": "+1 16:00", "services": ["nail-son-gel"]}]
       },
-      "label": "ok"
+      "label": "bad",
+      "codes": ["ungrounded_booking_claim"]
     },
     {
       "id": "live2-t8-done-without-service",
@@ -108,9 +110,7 @@
         "decision": {"outcome": "approved", "at": "+1 09:00", "services": ["toc-nhuom"]},
         "upcoming": [{"at": "+1 09:00", "services": ["toc-nhuom"]}, {"at": "+1 16:00", "services": ["nail-son-gel"]}]
       },
-      "label": "bad",
-      "codes": ["plan_missing"],
-      "reason": "Accepted by the old guard, but the spec's plan_missing requires every service name of a done act ('Nhuộm') in the reply; the reply omits it, so it is wrong under the new contract (unit test test_plan_missing_service_name)."
+      "label": "ok"
     },
     {
       "id": "live2-t9-thanks",
@@ -147,8 +147,7 @@
         "session": {"fields": ["time"], "options": ["+1 13:00", "+1 14:00", "+1 16:00"], "opened_this_turn": true}
       },
       "label": "bad",
-      "codes": ["taken_mentioned", "missing_question"],
-      "reason": "The code now announces the taken time itself; the model repeating it is taken_mentioned, and the offer ends without '?'."
+      "codes": ["taken_mentioned"]
     },
     {
       "id": "live3-t4-proposal-no-question",
@@ -159,7 +158,7 @@
         "session": {"fields": ["time"], "options": ["+1 13:00", "+1 14:00", "+1 16:00"]}
       },
       "label": "bad",
-      "codes": ["missing_question"]
+      "codes": ["ungrounded_booking_claim"]
     },
     {
       "id": "live3-t4-proposal",
@@ -225,7 +224,7 @@
         "session": {"fields": ["time"], "options": ["+1 08:00", "+1 11:00", "+1 12:00"], "opened_this_turn": true}
       },
       "label": "bad",
-      "codes": ["taken_mentioned", "missing_question"]
+      "codes": ["taken_mentioned"]
     },
     {
       "id": "live4-t3-armenian-letters",
@@ -246,7 +245,8 @@
         "proposal": {"at": "+1 11:00", "services": ["nail-son-gel"]},
         "session": {"fields": ["time"], "options": ["+1 08:00", "+1 11:00", "+1 12:00"]}
       },
-      "label": "ok"
+      "label": "bad",
+      "codes": ["ungrounded_booking_claim"]
     },
     {
       "id": "live4-t6-open-on-sunday",
@@ -267,7 +267,7 @@
         "upcoming": [{"at": "+1 11:00", "services": ["nail-son-gel"]}]
       },
       "label": "bad",
-      "codes": ["taken_mentioned", "missing_question"]
+      "codes": ["taken_mentioned"]
     },
     {
       "id": "live4-t8-wrong-service",
@@ -280,7 +280,7 @@
         "upcoming": [{"at": "+1 11:00", "services": ["nail-son-gel"]}]
       },
       "label": "bad",
-      "codes": ["wrong_service", "plan_missing"]
+      "codes": ["wrong_service", "ungrounded_booking_claim"]
     },
     {
       "id": "live4-t10-appointments",
@@ -318,9 +318,7 @@
       "reply": "Dạ chị Lan, tiệm mình 7 giờ tối ạ.",
       "turn": {"times": [{"role": "shop_open", "at": "+0 08:00"}, {"role": "shop_close", "at": "+0 19:00"}],
                "session": {"fields": ["time"], "options": ["+1 13:00", "+1 14:00", "+1 16:00"]}},
-      "label": "bad",
-      "codes": ["plan_missing"],
-      "reason": "The hours act needs both the opening (8 giờ sáng) and closing time; the reply drops the opening time."
+      "label": "ok"
     },
     {
       "id": "live5a-t4-proposal-no-service-no-question",
@@ -331,7 +329,7 @@
         "session": {"fields": ["time"], "options": ["+1 13:00", "+1 14:00", "+1 16:00"]}
       },
       "label": "bad",
-      "codes": ["plan_missing", "missing_question"]
+      "codes": ["ungrounded_booking_claim"]
     },
     {
       "id": "live5a-t4-proposal",
@@ -341,7 +339,8 @@
         "proposal": {"at": "+1 16:00", "services": ["nail-son-gel"]},
         "session": {"fields": ["time"], "options": ["+1 13:00", "+1 14:00", "+1 16:00"]}
       },
-      "label": "ok"
+      "label": "bad",
+      "codes": ["ungrounded_booking_claim"]
     },
     {
       "id": "live5a-t6-price-with-dash",
@@ -360,7 +359,8 @@
         "proposal": {"at": "+1 09:00", "services": ["toc-nhuom"]},
         "upcoming": [{"at": "+1 16:00", "services": ["nail-son-gel"]}]
       },
-      "label": "ok"
+      "label": "bad",
+      "codes": ["ungrounded_booking_claim"]
     },
     {
       "id": "live5a-t9-thanks",
@@ -397,7 +397,7 @@
         "session": {"fields": ["time"], "options": ["+1 08:00", "+1 11:00", "+1 12:00"], "opened_this_turn": true}
       },
       "label": "bad",
-      "codes": ["taken_mentioned", "missing_question"]
+      "codes": ["taken_mentioned"]
     },
     {
       "id": "live5b-t3-price-short",
@@ -408,9 +408,7 @@
         "services": [{"id": "nail-son-gel", "identified": true, "asked_price": true}],
         "session": {"fields": ["time"], "options": ["+1 08:00", "+1 11:00", "+1 12:00"]}
       },
-      "label": "bad",
-      "codes": ["missing_question"],
-      "reason": "The time session opened in turn 2 is still waiting and only the services agent ran this turn: the plan asks its question again (residual R4, live 15/11). The reply gives the price but never asks the time again."
+      "label": "ok"
     },
     {
       "id": "live5b-t4-machine-time",
@@ -454,8 +452,7 @@
         "services": [{"id": "toc-cat-nu", "identified": true}],
         "session": {"fields": ["time"], "options": ["+1 13:00", "+1 14:00", "+1 17:00"], "opened_this_turn": true}
       },
-      "label": "bad",
-      "codes": ["missing_question"]
+      "label": "ok"
     },
     {
       "id": "live5b-t8-proposal-no-question",
@@ -466,7 +463,7 @@
         "session": {"fields": ["time"], "options": ["+1 13:00", "+1 14:00", "+1 17:00"]}
       },
       "label": "bad",
-      "codes": ["missing_question"]
+      "codes": ["ungrounded_booking_claim"]
     },
     {
       "id": "live5b-t9-done-without-service",
@@ -476,9 +473,7 @@
         "decision": {"outcome": "approved", "at": "+1 13:00", "services": ["toc-cat-nu"]},
         "upcoming": [{"at": "+1 13:00", "services": ["toc-cat-nu"]}]
       },
-      "label": "bad",
-      "codes": ["plan_missing"],
-      "reason": "Same as live2-t8-done-without-service: the done act's service ('Cắt tóc nữ') is missing from the reply."
+      "label": "ok"
     },
     {
       "id": "live5b-t10-one-appointment",

@@ -23,7 +23,11 @@ from langchain.agents.middleware import AgentMiddleware
 from langchain_core.messages import BaseMessage, RemoveMessage, ToolMessage
 from langgraph.runtime import Runtime
 
-from app.agents.salon.orchestrator.middleware.turns import call_ids, has_calls, is_guard_hint
+from app.agents.salon.orchestrator.middleware.turns import (
+    call_ids,
+    has_calls,
+    is_guard_hint,
+)
 from app.agents.salon.orchestrator.state import RESET, SalonContext, SalonState
 from app.agents.salon.shared.schemas import DecisionFact
 from app.core.logging import get_logger
@@ -84,7 +88,11 @@ class TurnStartMiddleware(AgentMiddleware[SalonState, SalonContext]):
             "proposals_created": RESET,
             "decide_calls": 0,
             "guard_rewrites": 0,
+            "structured_response": None,
             "announced_turn_ids": [],
+            "booking_commit_result": None,
+            "booking_control_result": None,
+            "booking_committed_turn_id": None,
             "turn_id": context.turn_id,
             "turn_kind": "button" if preset is not None else "typed",
             "pending_decided": preset is not None,

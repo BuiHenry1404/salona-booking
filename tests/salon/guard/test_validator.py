@@ -48,8 +48,7 @@ def test_taken_mentioned():
     plan = build_plan(results)
     verdict = validate("Chị chọn 3 giờ hay 4 giờ chiều mai ạ?", plan, results)
     assert "taken_mentioned" in verdict.codes
-    assert "plan_missing" in verdict.codes
-    assert verdict.missing == [{"act": "offer", "times": ["4 giờ chiều mai", "5 giờ chiều mai"]}]
+    assert verdict.missing == []
 
 
 def test_taken_clock_equal_to_an_act_clock_is_allowed():
@@ -66,21 +65,13 @@ def test_taken_clock_equal_to_an_act_clock_is_allowed():
 # -- plan_missing ----------------------------------------------------------------
 
 
-def test_plan_missing_service_name():
+def test_verified_approval_may_omit_optional_details():
     results = RESULTS["done_with_services"]
-    plan = build_plan(results)
-    assert plan.acts[0].act == "done" and plan.acts[0].service_names == ["Sơn gel"]
-    verdict = validate("Dạ em đã đặt xong lịch 4 giờ chiều mai cho chị ạ.", plan, results)
-    assert verdict.codes == ["plan_missing"]
-    assert verdict.missing == [{"act": "done", "kind": "book", "at": "4 giờ chiều mai",
-                                "services": ["Sơn gel"]}]
+    assert _codes("Dạ em đã đặt xong lịch 4 giờ chiều mai cho chị ạ.", results) == []
 
 
-def test_missing_ask_is_reported_as_ask():
-    results = RESULTS["ask_combined"]
-    verdict = validate("Dạ chị muốn đặt lúc nào ạ.", build_plan(results), results)
-    assert verdict.codes == ["missing_question"]
-    assert verdict.missing == [{"ask": {"fields": ["day", "time"], "options": []}}]
+def test_followup_does_not_require_question_punctuation():
+    assert _codes("Dạ chị muốn đặt lúc nào ạ.", RESULTS["ask_combined"]) == []
 
 
 # -- unknown_time ----------------------------------------------------------------
@@ -118,9 +109,7 @@ def test_price_act_needs_an_amount_in_range():
     results = RESULTS["identified_no_booking"]
     assert _codes("Dạ sơn gel giá 120 đến 150 nghìn ạ.", results) == []
     verdict = validate("Dạ sơn gel giá 200 nghìn ạ.", build_plan(results), results)
-    assert verdict.codes == ["plan_missing", "unknown_price"]
-    assert verdict.missing == [{"act": "price", "service": "Sơn gel",
-                                "price": "120 đến 150 nghìn"}]
+    assert verdict.codes == ["unknown_price"]
 
 
 # -- wrong_service ---------------------------------------------------------------
@@ -130,7 +119,6 @@ def test_wrong_service():
     results = turn_results(turn_facts=[proposal_fact(at(14), service_ids=[CAT.id])])
     codes = _codes("em giữ chỗ sơn gel 2 giờ chiều mai", results)
     assert "wrong_service" in codes
-    assert "plan_missing" in codes
 
 
 def test_name_inside_a_longer_turn_name_is_not_wrong_service():
@@ -147,14 +135,8 @@ def test_name_inside_a_longer_turn_name_is_not_wrong_service():
 # -- missing_question ------------------------------------------------------------
 
 
-def test_missing_question():
-    results = turn_results(turn_facts=[proposal_fact(at(16), service_ids=[GEL.id])])
-    assert _codes("Dạ em giữ chỗ sơn gel lúc 4 giờ chiều mai cho chị ạ.", results) == [
-        "missing_question"]
-    assert _codes("Còn trống 4 giờ hoặc 5 giờ chiều mai ạ.", _taken_results()) == [
-        "missing_question"]
-    assert _codes("Dạ chị muốn ngày nào, mấy giờ ạ.", RESULTS["ask_combined"]) == [
-        "missing_question"]
+def test_offers_can_be_statement_replies():
+    assert _codes("Còn trống 4 giờ hoặc 5 giờ chiều mai ạ.", _taken_results()) == []
 
 
 # -- phone -----------------------------------------------------------------------
@@ -183,10 +165,10 @@ def test_phone_and_date_are_not_prices():
 # -- pending / empty / script / repeat / tool call --------------------------------
 
 
-def test_pending_undecided():
+def test_inquiry_with_pending_proposal_needs_no_decision():
     results = turn_results(snapshot=a_snapshot(pending=pending_at(at(11), service_ids=[CAT.id])))
     assert results.pending_undecided
-    assert _codes("Dạ chị cần gì thêm không ạ?", results) == ["pending_undecided"]
+    assert _codes("Dạ chị cần gì thêm không ạ?", results) == []
 
 
 def test_empty_after_strip():
@@ -289,7 +271,7 @@ def test_codes_follow_codes_order():
                            turn_facts=[service_fact(GEL, identified=True)])
     codes = _codes("Dạ Լ 9 giờ tối ạ.", results)
     assert codes == [code for code in CODES if code in codes]
-    assert codes == ["pending_undecided", "plan_missing", "unknown_time", "foreign_script"]
+    assert codes == ["unknown_time", "foreign_script"]
 
 
 # -- word lists / templates --------------------------------------------------------
@@ -323,7 +305,9 @@ def test_template_body_passes_validator():
         text = (templates.body(plan, results.address) if not plan.is_empty()
                 else templates.compose(plan, results.address))
         verdict = validate(text, plan, results)
-        assert verdict.codes == [], f"{name}: {text!r} -> {verdict.codes} {verdict.missing}"
+        expected = ["ungrounded_booking_claim"] if results.snapshot.unannounced and (
+            results.snapshot.unannounced.outcome == "approved" and not results.pending_outcome) else []
+        assert verdict.codes == expected, f"{name}: {text!r} -> {verdict.codes}"
 
 
 # -- tool-name canary (moved from test_checks.py, Task 8) ----------------------
@@ -348,3 +332,44 @@ async def test_tool_name_set_covers_every_subagent_tool(test_db):
     assert {"search_services", "get_service", "list_services"} <= names
     assert names <= SUBAGENT_TOOLS
     assert orchestrator_tools.CONTROL_TOOLS is CONTROL_TOOLS
+
+
+@pytest.mark.parametrize("text", [
+    "Em đã giữ chỗ.", "Em giữ chỗ cho chị rồi.", "Em đã chốt giờ.",
+    "Em đã đặt lịch. Chị cần gì thêm không?", "Em dời lịch xong rồi.",
+    "Em gửi đề xuất rồi.", "Em đã huỷ lịch, chị cần gì thêm không?",
+])
+def test_unsupported_booking_claim_is_rejected_by_clause(text):
+    assert "ungrounded_booking_claim" in _codes(text, turn_results())
+
+
+@pytest.mark.parametrize("text", [
+    "Chị cho em giờ cụ thể để em đặt lịch nhé.", "Chị muốn em đặt lịch lúc 3 giờ không?",
+    "Em chưa đặt lịch.", "Nếu em đã gửi đề xuất thì chị sẽ thấy tin nhắn.",
+    "Khi chị đồng ý em sẽ đặt lịch.", "Em có thể giữ chỗ cho chị.",
+])
+def test_inquiry_purpose_and_unrealized_actions_are_allowed(text):
+    assert _codes(text, turn_results(question="3 giờ")) == []
+
+
+def test_approval_grounds_only_its_own_kind_and_time():
+    results = turn_results(pending_outcome=outcome(at(15), kind="move"), question="3 giờ hoặc 5 giờ?")
+    assert _codes("Em đã dời lịch sang 3 giờ chiều.", results) == []
+    for text in ["Em đã đặt lịch.", "Em đã dời lịch sang 5 giờ chiều.", "Em đã giữ chỗ."]:
+        assert "ungrounded_booking_claim" in _codes(text, results)
+
+
+def test_other_known_service_and_day_cannot_describe_the_approved_event():
+    approved = outcome(at(15), service_ids=[GEL.id])
+    results = turn_results(pending_outcome=approved, turn_facts=[service_fact(CAT), service_fact(GEL)])
+    for text in ["Em đã đặt lịch cắt tóc nữ 3 giờ chiều mai.", "Em đã đặt lịch sơn gel 3 giờ chiều hôm nay."]:
+        assert "ungrounded_booking_claim" in _codes(text, results)
+
+
+@pytest.mark.parametrize("text", [
+    "Nếu chị xác nhận, em sẽ đặt lịch.", "Em chua dat lich xong.",
+    "Nếu em đặt lịch xong, chị có nhận được tin không?",
+    "Chị có thể hỏi xem em đã đặt lịch chưa?",
+])
+def test_conditional_and_unaccented_negation_have_no_completed_event(text):
+    assert "ungrounded_booking_claim" not in _codes(text, turn_results())
