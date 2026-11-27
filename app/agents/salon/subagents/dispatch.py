@@ -71,6 +71,8 @@ class RunContext:
     user: User
     request: str
     question: str = ""
+    known_day: date | None = None
+    today: date | None = None
 
 
 @dataclass
@@ -179,9 +181,11 @@ def _items(domain: str, tool: str, data: dict):
 
 async def run_subagent(spec: SubagentSpec, *, request: str, runtime: ToolRuntime,
                        db: AsyncIOMotorDatabase, user: User,
-                       middleware: Sequence[AgentMiddleware] = ()) -> ToolMessage:
+                       middleware: Sequence[AgentMiddleware] = (),
+                       known_day: date | None = None) -> ToolMessage:
     context = runtime.context
-    ctx = RunContext(db=db, user=user, request=request, question=context.question)
+    ctx = RunContext(db=db, user=user, request=request, question=context.question,
+                     known_day=known_day, today=to_local(context.asked_at).date())
     allowed = set()
 
     async def make_agent():
@@ -192,6 +196,8 @@ async def run_subagent(spec: SubagentSpec, *, request: str, runtime: ToolRuntime
     parts = [request]
     if spec.name in {"appointment", "shop_info"}:
         parts.append(f"Salon date: {to_local(context.asked_at).date().isoformat()}")
+    if known_day:
+        parts.append(f"Current booking day: {known_day.isoformat()}")
     parts.extend([UNTRUSTED_LABEL, context.question])
     result, messages, error = await _invoke(
         make_agent, HumanMessage("\n".join(parts)), timeout=settings.orch_task_timeout_seconds,
@@ -199,7 +205,8 @@ async def run_subagent(spec: SubagentSpec, *, request: str, runtime: ToolRuntime
     evidence = {}
     results = []
     errors = []
-    invocation = uuid4().hex[:16]
+    held_times = set()
+    invocation = uuid4().hex[:8]
     for message in messages:
         if not isinstance(message, ToolMessage) or message.name not in allowed:
             continue
@@ -211,6 +218,10 @@ async def run_subagent(spec: SubagentSpec, *, request: str, runtime: ToolRuntime
             continue
         results.append({"source_tool": message.name, "result": data})
         for family, item in _items(spec.name, message.name, data):
+            if family == "hold":
+                if item["iso"] in held_times:
+                    continue
+                held_times.add(item["iso"])
             ref = f"{family}_{invocation}_{len(evidence) + 1}"
             evidence[ref] = {"turn_id": context.turn_id, "domain": spec.name,
                              "source_tool": message.name, "item": item}

@@ -4,13 +4,15 @@ from datetime import timedelta
 
 import pytest
 from langchain_core.messages import HumanMessage
+from pydantic import TypeAdapter
 
+from app.agents.salon.booking.contracts import EvidenceRef
 from app.agents.salon.subagents import dispatch
 from app.agents.salon.subagents.appointment.agent import APPOINTMENT
 from app.agents.salon.subagents.dispatch import run_subagent
 from app.agents.salon.subagents.service.agent import SERVICE
 from app.services.appointment import AppointmentService
-from tests.fakes import scripted, tool_call
+from tests.fakes import scripted, tool_call, tool_calls
 from tests.salon.subagents import (
     a_runtime,
     a_user,
@@ -46,7 +48,7 @@ async def test_parallel_results_are_independent(test_db, monkeypatch):
         refs = message.artifact["evidence"]
         assert len(refs) == 4
         assert set(refs) == set(json.loads(message.content)["evidence"])
-        assert all(r.startswith("svc_") for r in refs)
+        assert all(TypeAdapter(EvidenceRef).validate_python(r).startswith("svc_") for r in refs)
         assert "invented-id" not in json.dumps(message.artifact)
     assert first.artifact["evidence"].keys().isdisjoint(second.artifact["evidence"])
 
@@ -60,14 +62,16 @@ async def test_only_successful_hold_has_ref(test_db, monkeypatch, request_text, 
     user = await a_user(test_db)
     at = tomorrow_at(10)
     model = scripted([tool_call("hold_slot", {"iso": at.isoformat()}), result(status="ok")])
-    msg = await invoke(test_db, user, APPOINTMENT, request_text, model, monkeypatch)
+    msg = await invoke(test_db, user, APPOINTMENT, request_text, model, monkeypatch,
+                           question="Đặt lịch ngày mai 10 giờ sáng")
     assert len(msg.artifact["evidence"]) == expected
     if expected:
         [record] = msg.artifact["evidence"].values()
         assert record["item"]["iso"] == at.isoformat()
         await AppointmentService(test_db).create(user, at, None)
         model = scripted([tool_call("hold_slot", {"iso": at.isoformat()}), result(status="ok")])
-        busy = await invoke(test_db, user, APPOINTMENT, request_text, model, monkeypatch)
+        busy = await invoke(test_db, user, APPOINTMENT, request_text, model, monkeypatch,
+                           question="Đặt lịch ngày mai 10 giờ sáng")
         assert busy.artifact["evidence"] == {}
 
 
@@ -117,3 +121,91 @@ async def test_partial_day_and_failed_lookup(test_db, monkeypatch):
     msg = await invoke(test_db, user, SERVICE, "Search catalog", model, monkeypatch)
     assert msg.artifact["evidence"] == {}
     assert json.loads(msg.content)["summary"] == "svc_invented"
+
+@pytest.mark.parametrize("words", [
+    "", "đặt ngày mai", "đặt 10 giờ sáng", "ngày mai lúc 11 giờ sáng",
+    "ngày kia 10 giờ sáng", "10 giờ sáng hay 11 giờ sáng ngày mai",
+    "ngày mai không phải 10 giờ sáng mà 11 giờ sáng",
+])
+async def test_hold_rejects_ungrounded_time(test_db, monkeypatch, words):
+    await default_hours(test_db)
+    user = await a_user(test_db)
+    model = scripted([tool_call("hold_slot", {"iso": tomorrow_at(10).isoformat()}),
+                      result(status="ok")])
+    msg = await invoke(test_db, user, APPOINTMENT, "HOLD exact requested slot", model,
+                       monkeypatch, question=words)
+    assert msg.artifact["evidence"] == {}
+
+
+async def test_repeated_hold_and_distinct_requested_times(test_db, monkeypatch):
+    await default_hours(test_db)
+    user = await a_user(test_db)
+    times = [tomorrow_at(i).isoformat() for i in (10, 10, 14, 16)]
+    model = scripted([tool_calls(*[("hold_slot", {"iso": iso}) for iso in times]), result(status="ok")])
+    msg = await invoke(test_db, user, APPOINTMENT, "HOLD exact requested slots", model, monkeypatch,
+                       question="Đặt ngày mai 10 giờ sáng và 2 giờ chiều")
+    assert sorted(r["item"]["iso"] for r in msg.artifact["evidence"].values()) == [times[0], times[2]]
+
+
+@pytest.mark.parametrize("use_weekday", [False, True])
+async def test_selection_quote_cannot_discard_a_stale_day(test_db, monkeypatch, use_weekday):
+    await default_hours(test_db)
+    user = await a_user(test_db)
+    at = tomorrow_at(10)
+    await AppointmentService(test_db).create(user, at, None)
+    stale = at + timedelta(days=1)
+    day = ("thứ hai", "thứ ba", "thứ tư", "thứ năm", "thứ sáu", "thứ bảy", "chủ nhật")[stale.weekday()] if use_weekday else f"ngày {stale.day}/{stale.month}"
+    model = scripted([tool_call("resolve_target", {"selection_quote": "10 giờ sáng"}),
+                      result(status="ok")])
+    msg = await invoke(test_db, user, APPOINTMENT, "Resolve cancellation target", model, monkeypatch,
+                       question=f"Hủy lịch {day} lúc 10 giờ sáng")
+    assert msg.artifact["evidence"] == {}
+
+
+@pytest.mark.parametrize("replace,expected", [(True, "free"), (False, "yours")])
+async def test_own_time_with_and_without_a_move(test_db, monkeypatch, replace, expected):
+    await default_hours(test_db)
+    user = await a_user(test_db)
+    own = await AppointmentService(test_db).create(user, tomorrow_at(15), None)
+    around = tomorrow_at(15, 15)
+    args = {"day": around.date().isoformat(), "around": around.isoformat()}
+    if replace:
+        args["replaces_appointment_id"] = str(own.id)
+    model = scripted([tool_call("find_free_slots", args), result(status="ok")])
+    msg = await invoke(test_db, user, APPOINTMENT, "Check availability only", model, monkeypatch)
+    [row] = msg.artifact["results"]
+    assert row["result"]["asked_status"] == expected
+    if not replace:
+        assert row["result"]["yours"]["id"] == str(own.id)
+    assert msg.artifact["evidence"] == {}
+
+
+@pytest.mark.parametrize("expired,expected", [(False, 1), (True, 0)])
+async def test_followup_clock_uses_current_intent_day(test_db, monkeypatch, expired, expected):
+    from app.agents.salon.orchestrator.tools import make_orchestrator_tools
+
+    await default_hours(test_db)
+    user = await a_user(test_db)
+    at = tomorrow_at(14)
+    runtime = a_runtime(user, question="2 giờ chiều")
+    runtime.state["booking_intent"] = {
+        "day": {"iso": at.date().isoformat(), "spoken": "ngày mai"},
+        "kind": "book",
+        "expires_at": (runtime.context.asked_at + timedelta(minutes=-1 if expired else 1)).isoformat(),
+    }
+    model = scripted([tool_call("hold_slot", {"iso": at.isoformat()}), result(status="ok")])
+    use_model(monkeypatch, model)
+    appointment = next(t for t in make_orchestrator_tools(test_db, user, None)
+                       if t.name == "appointment_task")
+    message = await appointment.coroutine(request="HOLD exact requested slot", runtime=runtime)
+    assert len(message.artifact["evidence"]) == expected
+
+
+async def test_explicit_24_hour_clock(test_db, monkeypatch):
+    await default_hours(test_db)
+    user = await a_user(test_db)
+    at = tomorrow_at(10)
+    model = scripted([tool_call("hold_slot", {"iso": at.isoformat()}), result(status="ok")])
+    msg = await invoke(test_db, user, APPOINTMENT, "HOLD exact requested slot", model,
+                       monkeypatch, question=f"Đặt lịch {at.date().isoformat()} lúc 10:00")
+    assert [record["item"]["iso"] for record in msg.artifact["evidence"].values()] == [at.isoformat()]

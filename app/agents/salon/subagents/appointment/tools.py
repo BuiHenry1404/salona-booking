@@ -15,7 +15,7 @@ from app.agents.salon.shared.text_scan import (
 )
 from app.agents.salon.shared.timeparse import _to_24h
 from app.agents.salon.subagents.dispatch import RunContext
-from app.agents.salon.subagents.time_tool import parse_time
+from app.agents.salon.subagents.time_tool import parse_time, resolve_day
 from app.core.clock import TZ, now_utc, to_local
 from app.core.text import strip_diacritics
 from app.core.vi_format import format_vi_datetime
@@ -84,12 +84,12 @@ def _dumps(payload: dict) -> str:
     return json.dumps(payload, ensure_ascii=False)
 
 
-def _matching_appointments(upcoming: list[Appointment], phrase: str) -> list[Appointment]:
+def _matching_appointments(upcoming: list[Appointment], phrase: str, today: date) -> list[Appointment]:
     clocks = scan_times(phrase)
-    offsets = scan_day_offsets(phrase)
+    days = _requested_days(phrase, today)
     weekdays = scan_weekdays(phrase)
-    dates = re.findall(r"(?<!\d)(\d{1,2})/(\d{1,2})(?:/(\d{4}))?(?!\d)", phrase)
-    today = to_local(now_utc()).date()
+    if days is None:
+        return []
 
     def matches(appt: Appointment) -> bool:
         at = to_local(appt.start_at)
@@ -102,12 +102,63 @@ def _matching_appointments(upcoming: list[Appointment], phrase: str) -> list[App
                 return False
             if at.minute != (minute or 0):
                 return False
-        return (all(at.date() == today + timedelta(days=d) for d in offsets)
-                and all(at.weekday() == d for d in weekdays)
-                and all(at.day == int(d) and at.month == int(m) and (not y or at.year == int(y))
-                        for d, m, y in dates))
+        return (all(at.date() == day for day in days)
+                and all(at.weekday() == weekday for weekday in weekdays))
 
     return [appt for appt in upcoming if matches(appt)]
+
+
+def _requested_days(phrase: str, today: date) -> set[date] | None:
+    """Dates explicitly identified in one customer phrase, in the salon timezone."""
+    days = {today + timedelta(days=n) for n in scan_day_offsets(phrase)}
+    bare = strip_diacritics(phrase.casefold())
+    next_week = True if "tuan sau" in bare else False if "tuan nay" in bare else None
+    for weekday in scan_weekdays(phrase):
+        iso, _ = resolve_day(today, day=None, weekday=weekday, day_offset=None, next_week=next_week)
+        if iso:
+            days.add(date.fromisoformat(iso))
+    for iso in re.findall(r"\b\d{4}-\d{2}-\d{2}\b", phrase):
+        try:
+            days.add(date.fromisoformat(iso))
+        except ValueError:
+            return None
+    for d, m, y in re.findall(r"(?<!\d)(\d{1,2})/(\d{1,2})(?:/(\d{4}))?(?!\d)", phrase):
+        try:
+            days.add(date(int(y or today.year), int(m), int(d)))
+        except ValueError:
+            return None
+    return days
+
+
+def _requested_slot(at: datetime, ctx: RunContext) -> bool:
+    # Distinct requests may share a day. Do not combine one request's clock
+    # with another request's day, or silently choose between alternatives.
+    phrase = ctx.question.casefold()
+    if re.search(r"\b(hay|hoặc|hoac)\b", phrase):
+        return False
+    if re.search(r"\b(dời|đổi|chuyển)\b", phrase):
+        phrase = re.split(r"\b(?:sang|thành|tới)\b", phrase)[-1]
+    today = ctx.today or to_local(now_utc()).date()
+    shared_days = _requested_days(phrase, today)
+    if shared_days is None:
+        return False
+    parts = re.split(r"\s+(?:và|va|rồi|với)\s+|[;,]", phrase)
+    for part in parts:
+        days = _requested_days(part, today) or shared_days
+        if not days and ctx.known_day and not scan_weekdays(phrase):
+            days = {ctx.known_day}
+        if days != {at.date()} or any(at.weekday() != w for w in scan_weekdays(part)):
+            continue
+        clocks = scan_times(part)
+        if len(clocks) != 1 or re.search(r"\b(?:không|khong|đừng|dung)\b", part):
+            continue
+        hour, period, minute = clocks[0]
+        resolved = _to_24h(hour, strip_diacritics(period) if period else None)
+        if resolved is None and re.search(r"(?<!\d)\d{1,2}:\d{2}(?!\d)", part):
+            resolved = hour
+        if (at.hour, at.minute) == (resolved, minute or 0):
+            return True
+    return False
 
 
 def make_appointment_tools(ctx: RunContext) -> list[BaseTool]:
@@ -185,9 +236,12 @@ def make_appointment_tools(ctx: RunContext) -> list[BaseTool]:
         upcoming = await appointments.upcoming_for(user)
         if selection_quote and selection_quote.casefold() not in ctx.question.casefold():
             return _dumps({"error": "unknown_selection"})
-        phrase = selection_quote or ctx.question
-        if selected_iso or selection_quote or "cancel" in ctx.request.lower():
-            upcoming = _matching_appointments(upcoming, phrase)
+        phrase = ctx.question
+        if "cancel" not in ctx.request.lower():
+            # A move can name both the original booking and its destination.
+            # Only the source portion identifies which appointment should move.
+            phrase = re.split(r"\b(?:sang|thành|tới)\b", phrase, maxsplit=1, flags=re.I)[0]
+        upcoming = _matching_appointments(upcoming, phrase, ctx.today or to_local(now_utc()).date())
         if selected_iso:
             try:
                 selected = datetime.fromisoformat(selected_iso)
@@ -215,6 +269,8 @@ def make_appointment_tools(ctx: RunContext) -> list[BaseTool]:
         if at.tzinfo is None or at <= now_utc():
             return _dumps({"error": "invalid_time"})
         local = to_local(at)
+        if not _requested_slot(local, ctx):
+            return _dumps({"error": "time_not_selected"})
         checked = json.loads(await find_free_slots(
             local.date().isoformat(), local.isoformat(), replaces_appointment_id))
         if checked.get("asked_status") != "free":

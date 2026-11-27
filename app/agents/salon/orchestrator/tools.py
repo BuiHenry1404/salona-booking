@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 import json
-from datetime import datetime
+from datetime import date, datetime
 from typing import Annotated
 
 from langchain.tools import ToolRuntime, tool
@@ -75,8 +75,13 @@ def make_orchestrator_tools(
         runtime: ToolRuntime[SalonContext, SalonState],
     ) -> ToolMessage:
         """Read appointments or availability, resolve a move/cancel target, or validate a slot. Begin the request with HOLD exact requested slot for explicit booking or change. For an inquiry request check availability only."""
+        known_day = None
+        intent = runtime.state.get("booking_intent")
+        if (intent and intent["kind"] in {"book", "move"} and intent["day"]
+                and runtime.context.asked_at < datetime.fromisoformat(intent["expires_at"])):
+            known_day = date.fromisoformat(intent["day"]["iso"])
         return await run_subagent(APPOINTMENT, request=request, runtime=runtime,
-                                  db=db, user=user, middleware=_budget())
+                                  db=db, user=user, middleware=_budget(), known_day=known_day)
 
     @tool
     async def shop_info_task(
