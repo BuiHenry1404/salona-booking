@@ -36,11 +36,15 @@ class Proposal(BaseDocument):
     """
 
     user_id: str
+    # Historical documents predate thread-scoped assembly.
+    thread_id: Optional[str] = None
+    intent_id: Optional[str] = None
+    assembly_key: Optional[str] = None
     kind: ProposalKind
     start_at: datetime
     note: Optional[str] = None
     duration_minutes: int
-    service_ids: List[str] = Field(default_factory=list)
+    service_ids: Optional[List[str]] = Field(default_factory=list)  # None keeps the move target’s services
     appointment_id: Optional[str] = None          # lịch đích của move/cancel
     target_snapshot: Optional[TargetSnapshot] = None
     status: ProposalStatus = "pending"

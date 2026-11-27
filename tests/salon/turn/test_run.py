@@ -51,6 +51,7 @@ from tests.fakes import Hang, ScriptedChatModel, scripted, tool_call, tool_calls
 from tests.salon.subagents import (
     a_user, default_hours, moment, result, seed_mock_catalogue, tomorrow_at, use_model,
 )
+from tests.proposal_fixtures import prepare_proposal
 
 S15 = moment(tomorrow_at(15))["spoken"]
 S16 = moment(tomorrow_at(16))["spoken"]
@@ -178,7 +179,9 @@ async def block_15(db) -> None:
 
 
 async def a_proposal(db, user, hour: int = 15):
-    proposal = await ProposalService(db).create(user, "book", tomorrow_at(hour), None)
+    from app.services.conversation_thread import ConversationThreadService
+    thread, _ = await ConversationThreadService(db).current(str(user.id), now_utc())
+    proposal = await prepare_proposal(db, user, "book", tomorrow_at(hour), thread_id=str(thread.id))
     # `approve` chỉ nhận đề xuất tạo TRƯỚC lượt bấm nút (so mốc mili-giây).
     await asyncio.sleep(0.01)
     return proposal
@@ -403,7 +406,7 @@ async def test_session_continues_on_the_next_turn(test_db, monkeypatch):
         isinstance(m, HumanMessage) and "4 giờ đi" in m.content for m in c))
     human = next(m for m in call if isinstance(m, HumanMessage))
     assert "Session memory:" in human.content
-    proposal = await ProposalService(test_db).latest(user)
+    proposal = await ProposalService(test_db).latest(user, thread_id=await latest_thread_id(test_db, user))
     assert to_local(proposal.start_at) == tomorrow_at(16)
     rows = await ledger_rows(test_db, user)
     assert [(row["ended_by"], row["answer_source"]) for row in rows] == [("answer", "llm")] * 3
@@ -431,7 +434,7 @@ async def test_session_expires_after_ten_minutes(test_db, monkeypatch):
     refused = [m for m in await thread_messages(test_db, user)
                if isinstance(m, ToolMessage) and m.name == "appointment_task"]
     assert json.loads(refused[-1].content)["error_code"] == "no_session"
-    assert await ProposalService(test_db).latest(user) is None
+    assert await ProposalService(test_db).latest(user, thread_id=await latest_thread_id(test_db, user)) is None
 
 
 async def test_waiting_session_survives_a_restart(test_db, monkeypatch):
@@ -534,7 +537,7 @@ async def test_button_reject_replies_in_code(test_db, monkeypatch):
         "proposal": None,
     }
     assert model.calls == []
-    assert (await ProposalService(test_db).get(user, str(proposal.id))).status == "rejected"
+    assert (await ProposalService(test_db).get(user, str(proposal.id), thread_id=await latest_thread_id(test_db, user))).status == "rejected"
     assert await booked_starts(test_db, user) == []
 
 
@@ -1014,7 +1017,7 @@ async def test_service_known_earlier_is_reusable(test_db, monkeypatch):
     assert done["proposal"]["when_spoken"] == S9
     refused, made = sub_results(sub, "propose_appointment")
     assert refused["error"] == "service_required" and "proposal_id" in made
-    proposal = await ProposalService(test_db).latest(user)
+    proposal = await ProposalService(test_db).latest(user, thread_id=await latest_thread_id(test_db, user))
     assert (proposal.service_ids, proposal.duration_minutes) == (["toc-nhuom"], 120)
 
 
@@ -1062,7 +1065,7 @@ async def test_dye_booking_proposes_a_two_hour_slot(test_db, monkeypatch):
     done = completed(events)
     assert done["answer"] == OFFER_9_DYE_TEXT
     assert done["proposal"]["when_spoken"] == S9
-    proposal = await ProposalService(test_db).latest(user)
+    proposal = await ProposalService(test_db).latest(user, thread_id=await latest_thread_id(test_db, user))
     assert (proposal.service_ids, proposal.duration_minutes) == (["toc-nhuom"], 120)
     started = [event.data for event in events if event.type == "tool_started"]
     labels = {data["name"]: data["label"] for data in started}
@@ -1091,7 +1094,7 @@ async def test_named_but_unclear_service_is_asked_not_proposed(test_db, monkeypa
 
     assert done == {"answer": ASK_NAIL_TEXT, "proposal": None}
     assert [r["error"] for r in sub_results(sub, "propose_appointment")] == ["service_unclear"]
-    assert await ProposalService(test_db).latest(user) is None
+    assert await ProposalService(test_db).latest(user, thread_id=await latest_thread_id(test_db, user)) is None
     session = (await active_sessions(test_db, user))["service"]
     assert session.memory["candidates"] == ["nail-son-thuong", "nail-son-gel"]
 
@@ -1118,8 +1121,8 @@ async def test_move_after_a_price_question_keeps_its_length(test_db, monkeypatch
     # Bối cảnh đưa id dịch vụ của lịch (dời THÊM dịch vụ thì truyền đủ id cũ + mới).
     assert f"- {appt.id}: {S10} " in model.calls[2][1].content
     assert "services=[nail-son-gel]" in model.calls[2][1].content
-    proposal = await ProposalService(test_db).latest(user)
-    assert (proposal.kind, proposal.duration_minutes, proposal.service_ids) == ("move", 45, [])
+    proposal = await ProposalService(test_db).latest(user, thread_id=await latest_thread_id(test_db, user))
+    assert (proposal.kind, proposal.duration_minutes, proposal.service_ids) == ("move", 45, None)
 
     completed(await turn(test_db, user, ButtonReply(str(proposal.id), "yes")))
     [moved] = await AppointmentService(test_db).upcoming_for(user)
@@ -1167,7 +1170,7 @@ async def test_booking_after_a_price_list_uses_the_default_length(test_db, monke
     done = completed(await turn(test_db, user, "đặt cho chị 9 giờ sáng mai"))
 
     assert done["answer"] == OFFER_9_TEXT
-    proposal = await ProposalService(test_db).latest(user)
+    proposal = await ProposalService(test_db).latest(user, thread_id=await latest_thread_id(test_db, user))
     assert (proposal.duration_minutes, proposal.service_ids) == (settings.booking_slot_minutes, [])
 
 

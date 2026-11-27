@@ -229,7 +229,7 @@ def _pending_view(proposal, *, now: datetime) -> Optional[PendingView]:
         at=_local_moment(proposal.start_at),
         expires_at=proposal.expires_at,
         target_id=proposal.appointment_id,
-        service_ids=list(proposal.service_ids),
+        service_ids=list(proposal.service_ids or []),
         unclear_count=proposal.unclear_count,
     )
 
@@ -262,7 +262,7 @@ async def load_snapshot(
         shop.get_hours(),
         shop.get_status(),
         appointments.upcoming_for(user),
-        proposals.latest(user),
+        proposals.latest(user, thread_id=thread_id),
         # `now_utc()` thật, không phải `asked_at` của lượt: phiên chờ hết hạn
         # theo đồng hồ hiện tại (task brief), không theo mốc câu hỏi đã cũ.
         waiting.active(user_id, now=now_utc()),

@@ -154,12 +154,17 @@ def _hhmm(moment: datetime) -> str:
 
 async def _snapshot(db: AsyncIOMotorDatabase, user_id: str, since: datetime,
                     record: TurnRecord) -> None:
-    names = await _service_names(db)
-    async for doc in db["proposals"].find(
-            {"user_id": user_id, "created_at": {"$gte": since}}, sort=[("created_at", 1)]):
-        record.proposals_created.append(ProposalSeen(
-            kind=doc["kind"], start_local=_hhmm(doc["start_at"]),
-            service_names=[names.get(str(sid), str(sid)) for sid in doc.get("service_ids", [])]))
+    ledger = await db[LEDGER_COLLECTION].find_one(
+        {"user_id": user_id, "asked_at": {"$gte": since}}, sort=[("asked_at", -1)])
+    if ledger and ledger.get("thread_id"):
+        scope = {"user_id": user_id, "thread_id": ledger["thread_id"]}
+        names = await _service_names(db)
+        async for doc in db["proposals"].find(
+                {**scope, "created_at": {"$gte": since}}, sort=[("created_at", 1)]):
+            record.proposals_created.append(ProposalSeen(
+                kind=doc["kind"], start_local=_hhmm(doc["start_at"]),
+                service_names=[names.get(str(sid), str(sid)) for sid in (doc.get("service_ids") or [])]))
+        record.pending = await db["proposals"].count_documents({**scope, "status": "pending"})
     async for doc in db["appointments"].find({"user_id": user_id, "status": "booked"},
                                              sort=[("start_at", 1)]):
         record.booked.append(_hhmm(doc["start_at"]))
@@ -167,17 +172,9 @@ async def _snapshot(db: AsyncIOMotorDatabase, user_id: str, since: datetime,
     async for doc in db["waiting_sessions"].find(
             {"user_id": user_id, "status": "waiting", "expires_at": {"$gt": now}}):
         record.waiting.append(doc["agent"])
-    record.pending = await db["proposals"].count_documents({"user_id": user_id, "status": "pending"})
     user_doc = await db["users"].find_one({"_id": ObjectId(user_id)}, {"self_address": 1})
     record.self_address = (user_doc or {}).get("self_address")
-    ledger = await db[LEDGER_COLLECTION].find_one({"user_id": user_id}, sort=[("asked_at", -1)])
     record.source = ledger.get("answer_source") if ledger else None
-
-
-async def _latest_pending(db: AsyncIOMotorDatabase, user_id: str) -> Optional[str]:
-    doc = await db["proposals"].find_one({"user_id": user_id, "status": "pending"},
-                                         sort=[("created_at", -1)])
-    return str(doc["_id"]) if doc else None
 
 
 async def run_scenario(db: AsyncIOMotorDatabase, scenario: Scenario, *,
@@ -192,13 +189,13 @@ async def run_scenario(db: AsyncIOMotorDatabase, scenario: Scenario, *,
     run = ScenarioRun(scenario_id=scenario.id, today=today)
     user_id = str(user.id)
 
+    proposal_id = None
     for turn in scenario.turns:
         if turn.say is not None:
             question: Any = turn.say
             action = turn.say
         else:
             action = f"[nút {turn.press}]"
-            proposal_id = await _latest_pending(db, user_id)
             if proposal_id is None:
                 record = TurnRecord(action=action, error="không có đề xuất chờ để bấm nút")
                 run.turns.append(TurnResult(record, check_turn(record, turn.expect, ctx)))
@@ -206,6 +203,7 @@ async def run_scenario(db: AsyncIOMotorDatabase, scenario: Scenario, *,
             question = ButtonReply(proposal_id=proposal_id, decision=turn.press)
 
         record = TurnRecord(action=action)
+        proposal_id = None
         since = now_utc()
         since = since.replace(microsecond=since.microsecond // 1000 * 1000)  # Mongo lưu tới ms
         started = time.monotonic()
@@ -215,6 +213,7 @@ async def run_scenario(db: AsyncIOMotorDatabase, scenario: Scenario, *,
                     record.tools.append(event.data.get("name", ""))
                 elif event.type == "complete":
                     record.answer = event.data.get("answer") or ""
+                    proposal_id = (event.data.get("proposal") or {}).get("id")
                 elif event.type == "error":
                     record.error = str(event.data.get("message") or event.data)
         except Exception as exc:          # một lượt hỏng không được làm hỏng cả lần chạy

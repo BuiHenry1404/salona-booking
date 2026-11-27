@@ -70,13 +70,13 @@ class ShopService:
         self.hours = db["shop_hours"]
         self.status = db["shop_status"]
 
-    async def _load_hours_raw(self) -> dict:
-        doc = await self.hours.find_one(_SINGLETON)
+    async def _load_hours_raw(self, *, session=None) -> dict:
+        doc = await self.hours.find_one(_SINGLETON, session=session)
         return _hours_doc_to_raw(doc or {})
 
-    async def read_current_hours(self) -> ShopHours:
+    async def read_current_hours(self, *, session=None) -> ShopHours:
         """Read directly from Mongo for booking validation and writes."""
-        return ShopHours(**await self._load_hours_raw())
+        return ShopHours(**await self._load_hours_raw(session=session))
 
     async def get_hours(self) -> ShopHours:
         raw = await cache_get_or_load(

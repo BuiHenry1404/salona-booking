@@ -526,11 +526,11 @@ async def _end_with_error(turn: _Turn) -> None:
         logger.warning("ledger_finish_failed", extra={**turn.ids, "error_type": type(exc).__name__})
 
 
-async def _proposal_payload(db: AsyncIOMotorDatabase, user: User, ids: dict) -> Optional[dict]:
+async def _proposal_payload(db: AsyncIOMotorDatabase, user: User, ids: dict, *, thread_id: str) -> Optional[dict]:
     """Nút Đồng ý/Không: đề xuất `pending` CÒN HẠN mới nhất, đọc lại từ DB. Lỗi
     đọc chỉ đáng mất nút, không mất cả lượt."""
     try:
-        proposal = await ProposalService(db).latest(user)
+        proposal = await ProposalService(db).latest(user, thread_id=thread_id)
     except Exception as exc:
         logger.warning("pending_proposal_payload_failed",
                        extra={**ids, "error_type": type(exc).__name__})
@@ -650,7 +650,7 @@ async def _run_turn(db: AsyncIOMotorDatabase, user: User, question: "str | Butto
 
         customer_text = BUTTON_LABELS[button.decision] if button is not None else text
         await _shielded(_record(turn, answer, customer_text))
-        proposal = await _proposal_payload(db, user, turn.ids)
+        proposal = await _proposal_payload(db, user, turn.ids, thread_id=turn.thread_id)
         progress.completed = True
         logger.info("turn_finished", extra={**turn.ids, "ended_by": answer.ended_by,
                                             "answer_source": answer.source})

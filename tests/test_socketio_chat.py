@@ -557,7 +557,9 @@ class TestCompleteProposalContract:
 
         # Lượt 1: tạo đề xuất → nút hiện.
         await service.handle_message(sid="s1", user=user, message="đặt cho chị 3 giờ chiều mai")
-        pending = await ProposalService(test_db).latest(user)
+        turn = await test_db.salon_turns.find_one({"user_id": str(user.id)})
+        thread_id = turn["thread_id"]
+        pending = await ProposalService(test_db).latest(user, thread_id=thread_id)
         assert pending is not None and pending.status == "pending"
         assert to_local(pending.start_at) == tomorrow_at(15)
         first = last_complete()
@@ -578,7 +580,7 @@ class TestCompleteProposalContract:
                                     data={"proposal_id": proposal["id"], "decision": decision})
         assert service.sio.events()[-1] == "complete"
         assert last_complete()["proposal"] is None
-        decided = await ProposalService(test_db).get(user, proposal["id"])
+        decided = await ProposalService(test_db).get(user, proposal["id"], thread_id=thread_id)
         assert decided.status == ("approved" if decision == "yes" else "rejected")
         assert orchestrator.replies == [] and subagent.replies == []
         # Mỗi lượt mở bằng `turn_started`, đóng bằng đúng một `complete`; không

@@ -120,6 +120,7 @@ class AppointmentService:
         created_via: CreatedVia = "chat",
         *,
         service_ids: Optional[List[str]] = None,
+        checked_duration: Optional[int] = None,
         session=None,
     ) -> Appointment:
         """`session`: mọi đọc/ghi Mongo đi trong transaction của caller (chỉ
@@ -130,13 +131,17 @@ class AppointmentService:
         nào (None hoặc rỗng) giữ hành vi cũ: `settings.booking_slot_minutes`.
         """
         start = quantize(start_at)
-        duration = await self.catalog.duration_for(service_ids or [])
-        await self._validate_time(start)
-        # Repeating a create is idempotent. A move into *another* booking by
-        # the same owner must still encounter the slot index conflict.
-        existing = await self.repo.find_active_at(str(user.id), start, session=session)
-        if existing:
-            return existing
+        duration = checked_duration
+        if duration is None:
+            duration = await self.catalog.duration_for(service_ids or [])
+        await self._validate_time(start, session=session)
+        if checked_duration is None:
+            # Ordinary create retries by the same customer reuse the booking.
+            existing = await self.repo.find_active_at(str(user.id), start, session=session)
+            if existing:
+                return existing
+        # Proposal approvals are idempotent at claim. Every distinct proposal
+        # must acquire its own slot under the common appointment index.
         return await self._create_booked(user, start, note, created_via, service_ids, duration, session)
 
     async def _create_booked(
@@ -177,10 +182,10 @@ class AppointmentService:
         await self._notify("appointment_created", appointment, session)
         return appointment
 
-    async def _validate_time(self, start: datetime) -> None:
+    async def _validate_time(self, start: datetime, *, session=None) -> None:
         if start < now_utc():
             raise PastTimeError()
-        if not fits_before_closing(await self.shop.read_current_hours(), start, settings.booking_slot_minutes):
+        if not fits_before_closing(await self.shop.read_current_hours(session=session), start, settings.booking_slot_minutes):
             raise OutsideShopHoursError()
 
     async def own_booked(self, user: User, appointment_id: str, *, session=None) -> Appointment:
@@ -201,6 +206,7 @@ class AppointmentService:
         created_via: CreatedVia = "chat",
         *,
         service_ids: Optional[List[str]] = None,
+        checked_duration: Optional[int] = None,
         session=None,
     ) -> Appointment:
         """Dời một lịch sang giờ khác. Kết quả LUÔN là đúng một lịch.
@@ -241,7 +247,7 @@ class AppointmentService:
                 attempt = AppointmentService(db)
                 moved = await attempt.reschedule(
                     user, appointment_id, new_start_at, note, created_via,
-                    service_ids=service_ids, session=transaction,
+                    service_ids=service_ids, checked_duration=checked_duration, session=transaction,
                 )
                 return moved, attempt.deferred_notices
 
@@ -257,9 +263,11 @@ class AppointmentService:
             duration = old.duration_minutes
         else:
             new_service_ids = service_ids
-            duration = await self.catalog.duration_for(service_ids)
+            duration = checked_duration
+            if duration is None:
+                duration = await self.catalog.duration_for(service_ids)
 
-        await self._validate_time(start)
+        await self._validate_time(start, session=session)
         if overlaps_itself:
             await self.repo.cancel(appointment_id, session=session)
         appointment = await self._create_booked(

@@ -43,6 +43,7 @@ from tests.salon.subagents import (
     tomorrow_at,
     use_model,
 )
+from tests.proposal_fixtures import prepare_proposal
 
 THREAD_ID = "thread-1"
 
@@ -87,8 +88,7 @@ async def _open_session(db, user, *, agent="appointment", asked_minutes_ago=0, m
 
 
 async def _pending(db, user, *, hour=15, service_ids=None):
-    return await ProposalService(db).create(user, "book", tomorrow_at(hour), None,
-                                            service_ids=service_ids)
+    return await prepare_proposal(db, user, "book", tomorrow_at(hour), thread_id=THREAD_ID, service_ids=service_ids)
 
 
 def _tool_messages(state) -> list[ToolMessage]:
@@ -374,7 +374,7 @@ async def test_decide_pending_refused_by_veto_records_nothing(test_db):
     assert _error_code(refused) == "same_time_as_pending"
     assert not state.get("pending_decided")
     assert state.get("pending_outcome") is None
-    assert (await ProposalService(test_db).get(user, str(proposal.id))).status == "pending"
+    assert (await ProposalService(test_db).get(user, str(proposal.id), thread_id=THREAD_ID)).status == "pending"
     assert (await ledger.record(turn_id)).decision is None
 
 

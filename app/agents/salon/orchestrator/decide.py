@@ -206,7 +206,7 @@ async def _apply_approved(result: ApprovalResult, pending: PendingView) -> Pendi
 
 
 async def _current_state_outcome(
-    db: AsyncIOMotorDatabase, user: User, pending: PendingView, session
+    db: AsyncIOMotorDatabase, user: User, pending: PendingView, session, *, thread_id: str
 ) -> PendingOutcome:
     """Đề xuất không còn `pending` (bị đóng ở nơi khác đúng lúc này — nút bấm,
     lượt khác) khi `reject`/`supersede` trả `False` hay `mark_unclear` trả
@@ -214,7 +214,7 @@ async def _current_state_outcome(
     của `label` (review round 1, Task 8 #3): đã `approved` thì báo `approved`
     với đúng lịch đã ghi, không phải `rejected`/`superseded` bịa; còn lại báo
     `not_approvable` với `reason` là trạng thái thật."""
-    current = await ProposalService(db).get(user, pending.id, session=session)
+    current = await ProposalService(db).get(user, pending.id, thread_id=thread_id, session=session)
     if current is None:
         return _outcome("not_approvable", pending, reason="not_found")
     if current.status == "approved":
@@ -227,10 +227,10 @@ async def _current_state_outcome(
 
 
 async def _apply_unclear(db: AsyncIOMotorDatabase, user: User, pending: PendingView,
-                         session) -> PendingOutcome:
-    proposal = await ProposalService(db).mark_unclear(user, pending.id, session=session)
+                         session, *, thread_id: str) -> PendingOutcome:
+    proposal = await ProposalService(db).mark_unclear(user, pending.id, thread_id=thread_id, session=session)
     if proposal is None:
-        return await _current_state_outcome(db, user, pending, session)
+        return await _current_state_outcome(db, user, pending, session, thread_id=thread_id)
     if proposal.status == "rejected":
         return _outcome("rejected", pending)
     return _outcome("clarify", pending)
@@ -238,7 +238,7 @@ async def _apply_unclear(db: AsyncIOMotorDatabase, user: User, pending: PendingV
 
 async def apply_decision(
     db: AsyncIOMotorDatabase, user: User, *, pending: PendingView, label: DecideLabel,
-    turn_id: str, asked_at: datetime, ledger: TurnLedger, thread_id: Optional[str] = None,
+    turn_id: str, asked_at: datetime, ledger: TurnLedger, thread_id: str,
 ) -> PendingOutcome:
     """Ghi lịch (nếu `approve`) và quyết định (`salon_turns`) trong CÙNG MỘT
     transaction Mongo (CONTEXT.md quyết định 4): cả hai cùng có hoặc cùng
@@ -247,18 +247,9 @@ async def apply_decision(
     `label` đã qua `veto()` — `reject_code` của nó bị chặn TRƯỚC khi gọi đây
     (caller không bao giờ truyền label của một veto bị từ chối).
 
-    `thread_id`: chỉ để GHI LOG có cấu trúc (`user_id`/`turn_id`/`thread_id`
-    luôn đi cùng nhau — Global Constraints); không ảnh hưởng quyết định ghi.
-    Task 11's tool biết `thread_id` của lượt nên truyền vào; không có thì log
-    thiếu trường đó, không chặn đường ghi.
+    `thread_id` comes from the trusted runtime conversation.
     """
     log_extra = {"user_id": str(user.id), "turn_id": turn_id, "thread_id": thread_id}
-
-    if label == "none":
-        # Không đụng đề xuất — một lệnh ghi ledger duy nhất, tự nó đã nguyên tử.
-        outcome = _outcome("kept", pending)
-        await ledger.set_decision(turn_id, outcome)
-        return outcome
 
     notices: List = []
 
@@ -266,9 +257,13 @@ async def apply_decision(
         # `with_transaction` có thể chạy lại cả callback (TransientTransactionError)
         # — báo tin của lần bị abort phải bỏ đi.
         notices.clear()
-        if label == "approve":
+        if label == "none":
+            current = await ProposalService(db).get(user, pending.id, thread_id=thread_id, session=session)
+            outcome = (_outcome("kept", pending) if current and current.status == "pending"
+                       else await _current_state_outcome(db, user, pending, session, thread_id=thread_id))
+        elif label == "approve":
             result = await ProposalService(db).approve(
-                user, pending.id, turn_at=asked_at, session=session
+                user, pending.id, thread_id=thread_id, turn_at=asked_at, session=session
             )
             notices.extend(result.notices)
             if result.outcome == "approved":
@@ -276,15 +271,15 @@ async def apply_decision(
             else:
                 outcome = _outcome("not_approvable", pending, reason=result.reason)
         elif label == "reject":
-            flipped = await ProposalService(db).reject(user, pending.id, session=session)
+            flipped = await ProposalService(db).reject(user, pending.id, thread_id=thread_id, session=session)
             outcome = (_outcome("rejected", pending) if flipped
-                      else await _current_state_outcome(db, user, pending, session))
+                      else await _current_state_outcome(db, user, pending, session, thread_id=thread_id))
         elif label == "change":
-            flipped = await ProposalService(db).supersede(user, pending.id, session=session)
+            flipped = await ProposalService(db).supersede(user, pending.id, thread_id=thread_id, session=session)
             outcome = (_outcome("superseded", pending) if flipped
-                      else await _current_state_outcome(db, user, pending, session))
+                      else await _current_state_outcome(db, user, pending, session, thread_id=thread_id))
         else:  # "unclear"
-            outcome = await _apply_unclear(db, user, pending, session)
+            outcome = await _apply_unclear(db, user, pending, session, thread_id=thread_id)
         await ledger.set_decision(turn_id, outcome, session=session)
         return outcome
 
@@ -293,7 +288,7 @@ async def apply_decision(
             outcome = await session.with_transaction(_write)
     except ApprovalFailed as exc:
         return await _record_failure(
-            db, user, pending, exc.result, turn_id=turn_id, ledger=ledger, log_extra=log_extra,
+            db, user, pending, exc.result, turn_id=turn_id, thread_id=thread_id, ledger=ledger, log_extra=log_extra,
         )
 
     if notices:
@@ -304,7 +299,7 @@ async def apply_decision(
 
 async def _record_failure(
     db: AsyncIOMotorDatabase, user: User, pending: PendingView, result: ApprovalResult, *,
-    turn_id: str, ledger: TurnLedger, log_extra: dict,
+    turn_id: str, thread_id: str, ledger: TurnLedger, log_extra: dict,
 ) -> PendingOutcome:
     """Transaction duyệt đã abort sạch (`ApprovalFailed`, vd giờ vừa bị người
     khác lấy) — đọc 3 mốc trống gần nhất NGOÀI transaction, rồi ghi `failed` +
@@ -315,12 +310,15 @@ async def _record_failure(
     outcome = _outcome("failed", pending, error=result.error, nearest=nearest)
 
     async def _write(session) -> PendingOutcome:
-        flipped = await ProposalService(db).mark_failed(user, pending.id, error, session=session)
+        flipped = await ProposalService(db).mark_failed(user, pending.id, error, thread_id=thread_id, session=session)
         if not flipped:
             logger.warning(
                 "approve_failed_not_recorded",
                 extra={**log_extra, "proposal_id": pending.id},
             )
+            actual = await _current_state_outcome(db, user, pending, session, thread_id=thread_id)
+            await ledger.set_decision(turn_id, actual, session=session)
+            return actual
         await ledger.set_decision(turn_id, outcome, session=session)
         return outcome
 

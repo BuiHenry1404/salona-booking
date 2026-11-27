@@ -146,7 +146,8 @@ async def dump_state(db, user: User) -> Dict[str, Any]:
     """Trạng thái nghiệp vụ đọc lại từ Mongo — gói salon không giữ phiên /
     đề xuất / lịch trong state của graph (docs/architech-agent.md luật 7, 8)."""
     sessions = await WaitingSessionService(db).active(str(user.id), now=now_utc())
-    latest_proposal = await ProposalService(db).latest(user)
+    turn = await db["salon_turns"].find_one({"user_id": str(user.id)}, sort=[("asked_at", -1)])
+    latest_proposal = await ProposalService(db).latest(user, thread_id=turn["thread_id"]) if turn else None
     appointments = await AppointmentService(db).upcoming_for(user)
     return {"sessions": sessions, "proposal": latest_proposal, "appointments": appointments}
 

@@ -12,6 +12,7 @@ from app.services.appointment import AppointmentService
 from app.services.auth import AuthService
 from app.services.proposal import ProposalService
 from app.services.service_catalog import ServiceCatalogService
+from tests.proposal_fixtures import prepare_proposal
 
 pytestmark = pytest.mark.asyncio
 
@@ -118,9 +119,7 @@ async def test_closing_time_uses_booking_window_independently_of_estimate(test_d
 async def test_proposal_create_computes_duration_from_services(test_db):
     await seed_services(test_db)
     user = await a_user(test_db)
-    proposals = ProposalService(test_db)
-    p = await proposals.create(user, "book", future_local(15), "nhuộm tóc",
-                               service_ids=["toc-nhuom"])
+    p = await prepare_proposal(test_db, user, "book", future_local(15), thread_id="main", service_ids=["toc-nhuom"])
     assert p.duration_minutes == 120
     assert p.service_ids == ["toc-nhuom"]
 
@@ -129,9 +128,8 @@ async def test_approving_a_service_proposal_books_its_duration(test_db):
     await seed_services(test_db)
     user = await a_user(test_db)
     proposals = ProposalService(test_db)
-    p = await proposals.create(user, "book", future_local(15), "nhuộm tóc",
-                               service_ids=["toc-nhuom"])
-    result = await proposals.approve(user, str(p.id), turn_at=later())
+    p = await prepare_proposal(test_db, user, "book", future_local(15), thread_id="main", service_ids=["toc-nhuom"])
+    result = await proposals.approve(user, str(p.id), thread_id="main", turn_at=later())
     assert result.outcome == "approved"
     assert result.appointment.duration_minutes == 120
     assert result.appointment.service_ids == ["toc-nhuom"]
@@ -201,3 +199,22 @@ async def test_move_into_owners_other_booking_preserves_both(test_db):
     with pytest.raises(SlotTakenError):
         await svc.reschedule(owner, str(first.id), future_local(11), None)
     assert [a.id for a in await svc.upcoming_for(owner)] == [first.id, second.id]
+
+
+@pytest.mark.parametrize("selected,expected", [(None, 120), (["nail-son-gel"], 45)])
+async def test_move_proposal_uses_the_checked_service_choice(test_db, selected, expected):
+    await seed_services(test_db)
+    user = await a_user(test_db)
+    old = await AppointmentService(test_db).create(
+        user, future_local(10), None, service_ids=["toc-nhuom"])
+    proposal = await prepare_proposal(test_db, user, "move", future_local(13), thread_id="a",
+                                      target=old, service_ids=selected)
+    doc = await test_db.proposals.find_one({"_id": proposal.id})
+    assert doc["service_ids"] == selected
+    assert doc["duration_minutes"] == expected
+    assert doc["target_snapshot"]["start_at"] == old.start_at
+    await test_db.services.update_many({}, {"$set": {"duration_minutes": 15}})
+    result = await ProposalService(test_db).approve(user, str(proposal.id), thread_id="a", turn_at=later())
+    assert result.outcome == "approved"
+    assert result.appointment.duration_minutes == expected
+    assert result.appointment.service_ids == (selected or ["toc-nhuom"])

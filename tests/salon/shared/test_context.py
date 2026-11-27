@@ -36,6 +36,7 @@ from app.services.proposal import ProposalService
 from app.services.service_catalog import ServiceCatalogService
 from app.services.shop import ShopService
 from app.services.waiting_session import WaitingSessionService
+from tests.proposal_fixtures import prepare_proposal
 
 HAIR = Service(id="toc-cat", category="toc", name="Cắt tóc", price_min=50000,
                price_max=50000, duration_minutes=30)
@@ -102,7 +103,7 @@ async def _snapshot(db, user, *, thread_id=None, services=None, asked_at=None):
     return await load_snapshot(
         db, user,
         asked_at=asked_at or now_utc(),
-        thread_id=thread_id or str(uuid.uuid4()),
+        thread_id=thread_id or "context",
         services=services or _Ledger(),
     )
 
@@ -208,9 +209,7 @@ async def test_ids_and_isos_come_from_objects(test_db):
     await catalog.upsert_many([HAIR])
     appts = AppointmentService(test_db)
     appt = await appts.create(user, _tomorrow_at(10), None, service_ids=[HAIR.id])
-    proposals = ProposalService(test_db)
-    proposal = await proposals.create(user, "book", _tomorrow_at(15), None,
-                                      service_ids=[HAIR.id])
+    proposal = await prepare_proposal(test_db, user, "book", _tomorrow_at(15), thread_id="context", service_ids=[HAIR.id])
 
     snapshot = await _snapshot(test_db, user)
     text = render_context(
@@ -260,8 +259,7 @@ async def test_memory_sits_under_its_label(test_db):
 
 async def test_expired_pending_is_not_listed(test_db):
     user = await _make_user(test_db)
-    proposals = ProposalService(test_db)
-    proposal = await proposals.create(user, "book", _tomorrow_at(15), None)
+    proposal = await prepare_proposal(test_db, user, "book", _tomorrow_at(15), thread_id="context")
     await test_db["proposals"].update_one(
         {"_id": proposal.id}, {"$set": {"expires_at": now_utc() - timedelta(minutes=1)}}
     )
@@ -314,8 +312,7 @@ async def test_times_in_context_block_use_vn_local_offset(test_db):
     await catalog.upsert_many([HAIR])
     appts = AppointmentService(test_db)
     await appts.create(user, _tomorrow_at(10), None, service_ids=[HAIR.id])
-    proposals = ProposalService(test_db)
-    await proposals.create(user, "book", _tomorrow_at(15), None, service_ids=[HAIR.id])
+    await prepare_proposal(test_db, user, "book", _tomorrow_at(15), thread_id="context", service_ids=[HAIR.id])
     waiting = WaitingSessionService(test_db)
     now = now_utc()
     question = SessionQuestion(field="time", options=[], text="Mấy giờ ạ?")
@@ -395,17 +392,17 @@ async def test_snapshot_lists_only_active_sessions(test_db):
 async def test_holder_reloads_after_mark_stale(test_db):
     user = await _make_user(test_db)
     proposals = ProposalService(test_db)
-    proposal = await proposals.create(user, "book", _tomorrow_at(15), None)
+    proposal = await prepare_proposal(test_db, user, "book", _tomorrow_at(15), thread_id="context")
     asked_at = now_utc()
 
     holder = SnapshotHolder(
-        test_db, user, asked_at=asked_at, thread_id=str(uuid.uuid4()), services=_Ledger(),
+        test_db, user, asked_at=asked_at, thread_id="context", services=_Ledger(),
     )
     before = await holder.current()
     assert before.pending is not None
     assert before.pending.id == str(proposal.id)
 
-    result = await proposals.approve(user, str(proposal.id), turn_at=asked_at + timedelta(seconds=1))
+    result = await proposals.approve(user, str(proposal.id), thread_id="context", turn_at=asked_at + timedelta(seconds=1))
     assert result.outcome == "approved"
     assert result.appointment is not None
 

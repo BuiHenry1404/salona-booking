@@ -1,37 +1,24 @@
-"""Vòng đời đề xuất: tạo (tool) → khách trả lời ở lượt sau → duyệt/từ chối (code).
+"""Thread-scoped booking proposals and the approval gate for chat appointments.
 
-Đây là CỔNG GHI DUY NHẤT của chat. Agent không có tool ghi; `propose_appointment`
-và `cancel_appointment` chỉ tạo đề xuất, node `confirm` gọi `approve` khi lưới
-code + bộ phân loại cùng nói "đồng ý". `approve` không tin gì từ graph ngoài
-`proposal_id`: chủ sở hữu, hạn 10 phút, lượt sau, một lần duy nhất, lịch đích
-chưa đổi — đều kiểm ở đây, trên DB.
-
-Không `session` (REST, Telegram, nút bấm cũ): giao thức claim, không transaction.
-1. `find_one_and_update` pending → approving (lọc chủ, hạn, lượt) — chỉ một lần thắng.
-2. Ghi lịch qua `AppointmentService` — index unique partial `slot_keys` là bước
-   kiểm lại lúc ghi (giờ vừa bị người khác lấy → `SlotTakenError`).
-3. approved + `result_appointment_id`; lỗi nghiệp vụ → failed + `error`.
-Duyệt lại một đề xuất đã approved trả đúng kết quả cũ (idempotent). `approving`
-treo quá 60 giây (tiến trình chết giữa chừng) đọc ra là `failed`.
-
-Task 3.6 (quyết định chủ dự án 05/11): Mongo chạy replica set một node, và
-`approve(..., session=...)` chạy cả giao thức trên TRONG transaction của caller
-(`decide.apply_decision` ghi luôn `turn_ledger` cùng transaction). Không có
-`session` (REST, Telegram, nút bấm cũ) thì hành vi giữ nguyên như trên.
+Only validated booking facts can be assembled. Decisions claim a previously
+created proposal, recheck its target and write the appointment plus ledger in
+the caller's Mongo transaction. The caller sends notices after commit.
 """
 import asyncio
+import hashlib
+import json
 from dataclasses import dataclass, field
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from typing import List, Literal, Optional, Tuple
 
 from motor.motor_asyncio import AsyncIOMotorDatabase
+from pymongo.errors import DuplicateKeyError
 
 from app.core.clock import now_utc
-from app.core.config import settings
 from app.core.errors import AppError, NotFoundError
 from app.core.logging import get_logger
 from app.models.appointment import Appointment
-from app.models.proposal import Proposal, ProposalKind
+from app.models.proposal import Proposal
 from app.models.user import User
 from app.repositories.proposal import ProposalRepository
 from app.services.appointment import AppointmentService
@@ -85,78 +72,85 @@ class ApprovalFailed(Exception):
         self.result = result
 
 
+def _checked_instant(value: str) -> datetime:
+    instant = datetime.fromisoformat(value)
+    if instant.utcoffset() is None:
+        raise ValueError("Validated timestamps must include the salon offset")
+    return instant.astimezone(timezone.utc)
+
+
+class PendingProposalConflict(AppError):
+    status_code = 409
+    message = "Đã có đề xuất đang chờ xác nhận trong cuộc trò chuyện này"
+
+
 class ProposalService:
     def __init__(self, db: AsyncIOMotorDatabase):
         self.repo = ProposalRepository(db)
         self.appointments = AppointmentService(db)
 
-    async def create(self, user: User, kind: ProposalKind, start_at: datetime,
-                     note: Optional[str], *, target: Optional[Appointment] = None,
-                     service_ids: Optional[List[str]] = None) -> Proposal:
-        """Đề xuất mới; đề xuất pending trước đó của khách thành `superseded`.
-
-        Kiểm nghiệp vụ (giờ trống, lịch đích của chính khách) vẫn do tool làm
-        TRƯỚC khi gọi đây, đúng như A. `target` là lịch đã qua `own_booked`.
-
-        `service_ids`: dịch vụ khách chọn cho đề xuất này (toàn bộ, không phải
-        phần thêm). `move` mà không mang dịch vụ (`None`) thì thời lượng lấy
-        từ chính lịch đích (`target.duration_minutes`) — khách không nhắc lại
-        dịch vụ thì không đổi thời lượng; `service_ids` trên đề xuất khi đó để
-        rỗng, `_execute` đọc rỗng là "không mang dịch vụ mới" và truyền `None`
-        cho `reschedule` để nó tự giữ dịch vụ/thời lượng hiện có của lịch. Mọi
-        trường hợp khác (book, cancel, hoặc move có mang dịch vụ) tính bằng
-        `ServiceCatalogService.duration_for`.
-        """
-        if kind in ("move", "cancel") and target is None:
-            raise ValueError(f"proposal kind {kind!r} needs a target appointment")
-        if kind == "book" and target is not None:
-            raise ValueError("a book proposal has no target appointment")
+    async def create_from_intent(self, user: User, *, thread_id: str, intent: dict,
+                                 validated: dict) -> Proposal:
+        """Persist the validator's checked facts and recover only an identical assembly."""
+        if validated.get("status") != "valid":
+            raise ValueError("A proposal requires valid booking facts")
+        intent_id = intent["intent_id"]
+        if not isinstance(intent_id, str) or not intent_id.strip():
+            raise ValueError("A proposal requires an intent_id")
+        kind = validated["kind"]
+        target = validated["target_id"]
+        previous = validated["previous_at"]
+        if kind not in ("book", "move", "cancel") or (kind != "book") != bool(target):
+            raise ValueError("Invalid proposal kind or target")
+        if bool(target) != bool(previous):
+            raise ValueError("Target and previous time must agree")
+        start = _checked_instant(validated["start_at"])
+        previous_at = _checked_instant(previous) if previous else None
+        ids = validated["service_ids"]
         user_id = str(user.id)
-        await self.repo.supersede_pending(user_id)
+        identity = [user_id, thread_id, intent_id, kind,
+                    start.isoformat() if kind != "cancel" else None,
+                    sorted(set(ids or [])), target, previous_at.isoformat() if previous_at else None]
+        key = hashlib.sha256(json.dumps(identity, separators=(",", ":")).encode()).hexdigest()
         now = now_utc()
-        if kind == "move" and service_ids is None:
-            duration = target.duration_minutes
-            stored_service_ids: List[str] = []
-        else:
-            duration = await self.appointments.catalog.duration_for(service_ids or [])
-            stored_service_ids = list(service_ids) if service_ids else []
+        await self.repo.expire_pending(user_id, thread_id=thread_id, now=now)
         data = {
-            "user_id": user_id,
-            "kind": kind,
-            "start_at": start_at,
-            "note": note,
-            "duration_minutes": duration,
-            "service_ids": stored_service_ids,
-            "appointment_id": str(target.id) if target else None,
-            "target_snapshot": ({"status": target.status, "start_at": target.start_at}
-                                if target else None),
-            "status": "pending",
-            "unclear_count": 0,
+            "intent_id": intent_id, "assembly_key": key, "kind": kind, "start_at": start,
+            "duration_minutes": validated["duration_minutes"], "service_ids": ids,
+            "appointment_id": target, "note": None, "status": "pending", "unclear_count": 0,
+            "target_snapshot": {"status": "booked", "start_at": previous_at} if target else None,
             "expires_at": now + timedelta(minutes=PROPOSAL_MAX_AGE_MINUTES),
         }
-        return await self.repo.insert(data, now=now)
+        try:
+            return await self.repo.insert(data, user_id=user_id, thread_id=thread_id, now=now)
+        except DuplicateKeyError as exc:
+            existing = await self.repo.by_assembly_key(user_id, key, thread_id=thread_id)
+            if existing is not None:
+                return existing
+            raise PendingProposalConflict() from exc
 
-    async def get(self, user: User, proposal_id: str, *, session=None) -> Optional[Proposal]:
+    async def get(self, user: User, proposal_id: str, *, thread_id: str, session=None) -> Optional[Proposal]:
         """Đề xuất của CHÍNH khách, trạng thái đã chuẩn hoá lúc đọc: pending quá
         hạn → expired, approving treo quá 60 giây → failed (ghi lại vào DB)."""
-        proposal = await self.repo.get_owned(str(user.id), proposal_id, session=session)
+        proposal = await self.repo.get_owned(str(user.id), proposal_id, thread_id=thread_id, session=session)
         if proposal is None:
             return None
         now = now_utc()
         if proposal.status == "pending" and proposal.expires_at <= now:
-            await self.repo.transition(proposal.id, "pending", "expired", session=session)
-            return await self.repo.get_owned(str(user.id), proposal_id, session=session)
+            await self.repo.transition(proposal.id, "pending", "expired", user_id=str(user.id),
+                                       thread_id=thread_id, session=session)
+            return await self.repo.get_owned(str(user.id), proposal_id, thread_id=thread_id, session=session)
         if (proposal.status == "approving" and proposal.approving_at is not None
                 and now - proposal.approving_at > timedelta(seconds=APPROVING_STALE_SECONDS)):
             await self.repo.transition(proposal.id, "approving", "failed",
                                        {"error": "approving_stale"},
-                                       match={"approving_at": proposal.approving_at},
-                                       session=session)
+                                       user_id=str(user.id), thread_id=thread_id,
+                                       match={"approving_at": proposal.approving_at}, session=session)
             logger.warning("proposal_approving_stale", extra={"proposal_id": proposal_id})
-            return await self.repo.get_owned(str(user.id), proposal_id, session=session)
+            return await self.repo.get_owned(str(user.id), proposal_id, thread_id=thread_id, session=session)
         return proposal
 
-    async def approve(self, user: User, proposal_id: str, *, turn_at: datetime,
+    async def approve(self, user: User, proposal_id: str, *, thread_id: str, turn_at: datetime,
                       session=None) -> ApprovalResult:
         """Cổng ghi. `turn_at` = mốc câu khách của lượt đang duyệt (`asked_at`):
         đề xuất phải được tạo TRƯỚC mốc đó — đồng ý chỉ đến từ lượt sau.
@@ -177,19 +171,19 @@ class ProposalService:
         (bị rollback cùng), nên chạy lại không ghi đôi.
         """
         if session is not None:
-            return await self._approve(user, proposal_id, turn_at=turn_at, session=session)
-        task = asyncio.ensure_future(self._approve(user, proposal_id, turn_at=turn_at))
+            return await self._approve(user, proposal_id, thread_id=thread_id, turn_at=turn_at, session=session)
+        task = asyncio.ensure_future(self._approve(user, proposal_id, thread_id=thread_id, turn_at=turn_at))
         _INFLIGHT_APPROVALS.add(task)
         task.add_done_callback(_INFLIGHT_APPROVALS.discard)
         return await asyncio.shield(task)
 
-    async def _approve(self, user: User, proposal_id: str, *, turn_at: datetime,
+    async def _approve(self, user: User, proposal_id: str, *, thread_id: str, turn_at: datetime,
                        session=None) -> ApprovalResult:
         user_id = str(user.id)
-        claimed = await self.repo.claim(user_id, proposal_id, now=now_utc(), turn_at=turn_at,
+        claimed = await self.repo.claim(user_id, proposal_id, thread_id=thread_id, now=now_utc(), turn_at=turn_at,
                                         session=session)
         if claimed is None:
-            return await self._not_claimed(user, proposal_id, session=session)
+            return await self._not_claimed(user, proposal_id, thread_id=thread_id, session=session)
 
         try:
             appointment = await self._execute(user, claimed, session=session)
@@ -197,7 +191,8 @@ class ProposalService:
             failed = ApprovalResult("failed", kind=claimed.kind, proposal=claimed, error=exc.message)
             if session is not None:
                 raise ApprovalFailed(failed) from exc
-            await self.repo.transition(claimed.id, "approving", "failed", {"error": exc.message})
+            await self.repo.transition(claimed.id, "approving", "failed", {"error": exc.message},
+                                       user_id=user_id, thread_id=thread_id)
             logger.info("proposal_failed", extra={"proposal_id": proposal_id, "error": exc.message})
             return failed
         except Exception as exc:
@@ -206,12 +201,12 @@ class ProposalService:
             # `pending`, lỗi nổi lên caller (và lỗi tạm thời được chạy lại).
             if session is None:
                 await self.repo.transition(claimed.id, "approving", "failed",
-                                           {"error": str(exc)[:200]})
+                                           {"error": str(exc)[:200]}, user_id=user_id, thread_id=thread_id)
             raise
 
         flipped = await self.repo.transition(claimed.id, "approving", "approved", {
             "approved_at": now_utc(), "result_appointment_id": str(appointment.id)},
-            session=session)
+            user_id=user_id, thread_id=thread_id, session=session)
         if not flipped:
             # Ai đó đã đổi trạng thái giữa claim và đây (vd. đọc thấy `approving`
             # quá 60 giây rồi chuyển `failed`). Lịch ĐÃ ghi — báo approved theo
@@ -227,33 +222,32 @@ class ProposalService:
             current = await self.appointments.repo.get_by_id(p.appointment_id or "",
                                                              session=session)
             snap = p.target_snapshot
-            if current is None or snap is None or current.status != snap.status:
+            if current is None or current.user_id != str(user.id) or snap is None or current.status != snap.status:
                 raise NotFoundError("Không tìm thấy lịch này")
             if current.start_at != snap.start_at:
                 raise AppError(TARGET_CHANGED)
             if p.kind == "cancel":
                 await self.appointments.cancel(user, p.appointment_id, session=session)
                 return current
-            return await self.appointments.reschedule(user, p.appointment_id, p.start_at, p.note,
-                                                      service_ids=(p.service_ids or None),
-                                                      session=session)
-        return await self.appointments.create(user, p.start_at, p.note,
-                                              service_ids=(p.service_ids or None), session=session)
+            return await self.appointments.reschedule(
+                user, p.appointment_id, p.start_at, p.note, service_ids=p.service_ids or None,
+                checked_duration=p.duration_minutes, session=session)
+        return await self.appointments.create(
+            user, p.start_at, p.note, service_ids=p.service_ids,
+            checked_duration=p.duration_minutes, session=session)
 
-    async def mark_failed(self, user: User, proposal_id: str, error: str, *,
+    async def mark_failed(self, user: User, proposal_id: str, error: str, *, thread_id: str,
                           session=None) -> bool:
         """Đóng đề xuất `pending` thành `failed` + `error` — nửa sau của
         `ApprovalFailed`: transaction duyệt đã abort (đề xuất về `pending`), caller
         ghi lỗi này cùng outcome ledger trong một transaction riêng."""
-        if await self.repo.get_owned(str(user.id), proposal_id, session=session) is None:
-            return False
         flipped = await self.repo.transition(proposal_id, "pending", "failed", {"error": error},
-                                             session=session)
+                                             user_id=str(user.id), thread_id=thread_id, session=session)
         logger.info("proposal_failed", extra={"proposal_id": proposal_id, "error": error})
         return flipped
 
-    async def _not_claimed(self, user: User, proposal_id: str, *, session=None) -> ApprovalResult:
-        current = await self.get(user, proposal_id, session=session)
+    async def _not_claimed(self, user: User, proposal_id: str, *, thread_id: str, session=None) -> ApprovalResult:
+        current = await self.get(user, proposal_id, thread_id=thread_id, session=session)
         if current is None:
             return ApprovalResult("not_approvable", reason="not_found")
         if current.status == "approved":
@@ -266,36 +260,37 @@ class ProposalService:
         logger.info("proposal_not_approvable", extra={"proposal_id": proposal_id, "reason": reason})
         return ApprovalResult("not_approvable", kind=current.kind, proposal=current, reason=reason)
 
-    async def latest(self, user: User) -> Optional[Proposal]:
+    async def latest(self, user: User, *, thread_id: str) -> Optional[Proposal]:
         """Đề xuất mới nhất của khách — trạng thái thô trong DB (không chuẩn hoá
         hạn như `get`): khối bối cảnh chỉ cần biết nó đã bị từ chối hay chưa."""
-        return await self.repo.latest_for_user(str(user.id))
+        return await self.repo.latest_for_user(str(user.id), thread_id=thread_id)
 
-    async def closed_earlier_today(self, user: User, before: datetime) -> List[Proposal]:
+    async def closed_earlier_today(self, user: User, before: datetime, *, thread_id: str) -> List[Proposal]:
         """Task 15 review: đề xuất của khách, CÙNG NGÀY giờ VN, TẠO TRƯỚC
         `before`, đã đóng mà khách KHÔNG chốt (rejected/superseded/expired) —
         `confirm.py` suy `confirm_fact["context"]` từ danh sách này."""
-        return await self.repo.closed_earlier_today(str(user.id), before)
+        return await self.repo.closed_earlier_today(str(user.id), before, thread_id=thread_id)
 
-    async def reject(self, user: User, proposal_id: str, *, session=None) -> bool:
-        return await self._close(user, proposal_id, "rejected", session=session)
+    async def reject(self, user: User, proposal_id: str, *, thread_id: str, session=None) -> bool:
+        return await self._close(user, proposal_id, "rejected", thread_id=thread_id, session=session)
 
-    async def supersede(self, user: User, proposal_id: str, *, session=None) -> bool:
-        return await self._close(user, proposal_id, "superseded", session=session)
+    async def supersede(self, user: User, proposal_id: str, *, thread_id: str, session=None) -> bool:
+        return await self._close(user, proposal_id, "superseded", thread_id=thread_id, session=session)
 
-    async def _close(self, user: User, proposal_id: str, status: str, *, session=None) -> bool:
-        if await self.repo.get_owned(str(user.id), proposal_id, session=session) is None:
-            return False
-        return await self.repo.transition(proposal_id, "pending", status, session=session)
+    async def _close(self, user: User, proposal_id: str, status: str, *, thread_id: str, session=None) -> bool:
+        return await self.repo.transition(proposal_id, "pending", status, user_id=str(user.id),
+                                          thread_id=thread_id, match={"expires_at": {"$gt": now_utc()}},
+                                          session=session)
 
-    async def mark_unclear(self, user: User, proposal_id: str, *,
+    async def mark_unclear(self, user: User, proposal_id: str, *, thread_id: str,
                            session=None) -> Optional[Proposal]:
         """Một lần không rõ ý: vẫn pending (bot hỏi lại một câu). Lần thứ
         `UNCLEAR_LIMIT` liên tiếp: rejected."""
-        proposal = await self.repo.increment_unclear(str(user.id), proposal_id, session=session)
+        proposal = await self.repo.increment_unclear(str(user.id), proposal_id, thread_id=thread_id, session=session)
         if proposal is None:
             return None
         if proposal.unclear_count >= UNCLEAR_LIMIT:
-            await self.repo.transition(proposal.id, "pending", "rejected", session=session)
-            return proposal.model_copy(update={"status": "rejected"})
+            if await self.reject(user, proposal_id, thread_id=thread_id, session=session):
+                return proposal.model_copy(update={"status": "rejected"})
+            return None
         return proposal

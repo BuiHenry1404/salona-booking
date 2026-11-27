@@ -89,7 +89,16 @@ async def ensure_indexes(db: AsyncIOMotorDatabase) -> None:
     # Đề xuất chờ khách đồng ý (ProposalService). KHÔNG có TTL: đề xuất đã
     # duyệt/từ chối là dấu vết vì sao một lịch được ghi; hết hạn tính bằng
     # `expires_at` lúc đọc, không phải bằng việc xoá document.
-    await db["proposals"].create_index([("user_id", 1), ("status", 1), ("expires_at", 1)])
+    proposals = db["proposals"]
+    await proposals.create_index([("user_id", 1), ("thread_id", 1), ("status", 1), ("expires_at", 1)])
+    await proposals.create_index(
+        "assembly_key", unique=True, name="uniq_proposal_assembly",
+        partialFilterExpression={"assembly_key": {"$type": "string"}},
+    )
+    await proposals.create_index(
+        [("user_id", 1), ("thread_id", 1)], unique=True, name="uniq_pending_proposal_per_thread",
+        partialFilterExpression={"status": "pending", "thread_id": {"$type": "string"}},
+    )
 
     await db["rate_limits"].create_index("expires_at", expireAfterSeconds=0)
     await db["rate_limits"].create_index([("key", 1), ("created_at", 1)])

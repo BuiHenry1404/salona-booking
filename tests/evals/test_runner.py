@@ -26,8 +26,10 @@ def _scenario(turns, blocked=None):
 async def fake_turn(db, user, question):
     user_id = str(user.id)
     yield AgentEvent("turn_started")
+    payload = None
     if isinstance(question, ButtonReply):
-        proposal = await db["proposals"].find_one({"_id": ObjectId(question.proposal_id)})
+        proposal = await db["proposals"].find_one(
+            {"_id": ObjectId(question.proposal_id), "user_id": user_id, "thread_id": "eval"})
         if question.decision == "yes":
             await db["appointments"].insert_one({
                 "user_id": user_id, "start_at": proposal["start_at"], "duration_minutes": 45,
@@ -36,14 +38,15 @@ async def fake_turn(db, user, question):
     else:
         yield AgentEvent("tool_started", {"name": "appointment_task"})
         service = await db["services"].find_one({"name": "Sơn gel"})
-        await db["proposals"].insert_one({
-            "user_id": user_id, "kind": "book", "start_at": TOMORROW_4PM,
+        inserted = await db["proposals"].insert_one({
+            "user_id": user_id, "thread_id": "eval", "kind": "book", "start_at": TOMORROW_4PM,
             "service_ids": [service["id"]], "status": "pending",   # mã danh mục, như thật
             "created_at": now_utc(), "expires_at": now_utc() + timedelta(minutes=10)})
+        payload = {"id": str(inserted.inserted_id)}
         answer, source = "Dạ em đề xuất sơn gel 4 giờ chiều mai, anh chị đồng ý không ạ?", "llm"
     await db[LEDGER_COLLECTION].insert_one(
-        {"user_id": user_id, "asked_at": now_utc(), "answer_source": source})
-    yield AgentEvent("complete", {"answer": answer, "proposal": None})
+        {"user_id": user_id, "thread_id": "eval", "asked_at": now_utc(), "answer_source": source})
+    yield AgentEvent("complete", {"answer": answer, "proposal": payload})
 
 
 async def test_run_scenario_records_turns_and_passes(test_db):
@@ -126,3 +129,23 @@ async def test_unknown_own_service_is_a_scenario_error(test_db):
     import pytest
     with pytest.raises(ValueError, match="không có trong danh mục"):
         await run_scenario(test_db, scenario, turn_fn=fake_turn, today=TODAY)
+
+
+async def test_eval_uses_the_proposal_from_the_active_thread(test_db):
+    async def with_other_thread(db, user, question):
+        async for event in fake_turn(db, user, question):
+            if event.type == "complete" and isinstance(question, str):
+                doc = await db.proposals.find_one({"user_id": str(user.id)})
+                doc.pop("_id")
+                doc.update(thread_id="another-thread", created_at=now_utc(),
+                           start_at=TOMORROW_4PM + timedelta(hours=1))
+                await db.proposals.insert_one(doc)
+            yield event
+
+    run = await run_scenario(test_db, _scenario(turns=[
+        {"say": "đặt lịch", "expect": {}},
+        {"press": "yes", "expect": {"booked": {"day": {"offset": 1}, "time": "16:00"}}},
+    ]), turn_fn=with_other_thread, today=TODAY)
+    assert run.turns[0].record.pending == 1
+    assert len(run.turns[0].record.proposals_created) == 1
+    assert run.passed
