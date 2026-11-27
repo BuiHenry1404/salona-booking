@@ -421,6 +421,8 @@ async def test_quoted_move_uses_day_from_its_own_clause(test_db, monkeypatch, qu
     ("Ngày mai chị muốn dời lịch từ 9:00 sang 14:00, còn 16:00 có trống không?",
      "Ngày mai chị muốn dời lịch từ 9:00 sang 14:00"),
     ("Chuyển lịch ngày mai từ 9:00 sang 14:00", None),
+    ("Chuyển lịch ngày mai, từ 9:00 sang 14:00, còn 16:00 có trống không?",
+     "Chuyển lịch ngày mai, từ 9:00 sang 14:00"),
     ("Ngày mai chị muốn dời lịch, từ 9:00 sang 14:00, còn 16:00 có trống không?",
      "Ngày mai chị muốn dời lịch, từ 9:00 sang 14:00"),
     ("Tiệm rảnh ngày kia lúc 16:00 không, còn ngày mai chị muốn dời lịch từ 9:00 sang 14:00?",

@@ -263,6 +263,8 @@ def _move_source_days(source: str, today: date, *, complete_quote: bool = False)
     for i, token in enumerate(tokens):
         if token not in _SLOT_SEPARATORS | {"còn", "con"}:
             continue
+        if complete_quote and token == "," and bare[i + 1:i + 2] == ["tu"]:
+            continue  # the explicit source clock qualifies the preceding move
         if anchor is not None and i > anchor:
             # A named move may contain service conjunctions and qualifiers,
             # including a comma before its explicit “từ [clock]” source.
@@ -283,6 +285,8 @@ def _move_source_days(source: str, today: date, *, complete_quote: bool = False)
     if "khong" in words(strip_diacritics(clause)):
         return None
     days = _requested_days(clause, today)
+    if complete_quote and days != _requested_days(source, today):
+        return None  # a discarded date makes a persisted fallback unsafe
     if anchor is not None or complete_quote or not days:
         return days
     # A source clock immediately followed by the move separator identifies
