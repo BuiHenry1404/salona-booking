@@ -418,6 +418,28 @@ async def test_replayed_nonterminal_decision_clears_expired_queue(scope, label, 
     assert (await TurnLedger(scope["db"]).record("decision")).decision.outcome == outcome
 
 
+@pytest.mark.parametrize("label", ["none", "unclear"])
+async def test_replayed_nonterminal_decision_preserves_unrelated_projection(scope, label):
+    parked = (await prepare(active(request("A", 10), request("queued", 14)), scope))["booking_intent"]
+    first = await latest(scope)
+    await decision(scope, parked, str(first.id), label)
+    await scope["db"].proposals.update_one({"_id": first.id}, {"$set": {"expires_at": now_utc()}})
+
+    other = active(dict(request("B", 16), progress_turn_id="later"))
+    checkpoint = await prepare(other, scope)
+    other_id = checkpoint["booking_commit_result"]["proposal_id"]
+    checkpoint.update(booking_committed_turn_id="later", proposal_interrupt_payload={"proposal_id": other_id})
+    assert checkpoint["booking_intent"] is None
+
+    patch = await reconcile(checkpoint, recovery_turn_id="decision", **scope)
+    assert patch["booking_commit_result"]["code"] == "proposal_invariant_conflict"
+    restored = {**checkpoint, **patch}
+    assert restored["booking_intent"] is None
+    assert restored["proposal_interrupt_payload"]["proposal_id"] == other_id
+    assert "pending_outcome" not in patch
+    assert (await latest(scope)).status == "pending"
+
+
 @pytest.mark.parametrize("action", ["change", "failed", "approve", "reject"])
 @pytest.mark.parametrize("with_queue", [True, False])
 async def test_exact_decision_replays_after_gate_cleared_all_pointers(scope, action, with_queue):

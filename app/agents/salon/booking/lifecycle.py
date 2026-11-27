@@ -194,11 +194,11 @@ class _Lifecycle:
             if intent and (request_key(intent, self.user, self.thread_id) != proposal.assembly_key
                            or intent.get("blocked_by_proposal_id") not in (None, str(proposal.id))):
                 return invariant_conflict(original)
+            if proposal.status == "expired" and decision.outcome in {"kept", "clarify"}:
+                return await self.advance(intent, create=False, projection=str(proposal.id))
             # A consumed interrupt can leave no checkpoint pointer or parked request.
             # The ledger names the exact proposal and its insert carries the queue.
             source = intent or _stored_request(proposal)
-            if proposal.status == "expired" and decision.outcome in {"kept", "clarify"}:
-                return await self.outcome_patch(source, proposal)
             patch = BookingIntentController.after_decision(
                 source, proposal, decision, change=decision.change, turn_id=record.turn_id, asked_at=record.asked_at,
             )
