@@ -151,10 +151,7 @@ def _split_at(phrase: str, separators: set[str]) -> list[str]:
     """Split at whole words while retaining numeric clock and date separators."""
     parts = [[]]
     for word in _slot_tokens(phrase):
-        token = word.strip(".,;:!?").casefold()
-        # “của con” / “cho con” name a person, including in unaccented text.
-        pronoun = token == "con" and parts[-1] and strip_diacritics(parts[-1][-1]) in {"cua", "cho"}
-        if (word in separators or token in separators) and not pronoun:
+        if word in separators or word.strip(".,;:!?").casefold() in separators:
             parts.append([])
         else:
             parts[-1].append(word)
@@ -220,16 +217,18 @@ def _at_clause_edge(outside: str, *, before: bool) -> bool:
             and (len(tokens) == 1 or bool(scan_times(clause))))
 
 
+def _is_clause_quote(quote: str, phrase: str) -> bool:
+    if not quote or phrase.count(quote) != 1:
+        return False
+    before, _, after = phrase.partition(quote)
+    return _at_clause_edge(before, before=True) and _at_clause_edge(after, before=False)
+
+
 def _selected_parts(quote: str | None, destination: str, today: date) -> list[str]:
     if quote is not None:
         # Examine the two edges of the actual quote. Words inside it can be
         # service conjunctions or pronouns, even when spelled like separators.
-        if not quote or destination.count(quote) != 1 or len(scan_times(quote)) != 1:
-            return []
-        before, _, after = destination.partition(quote)
-        if _at_clause_edge(before, before=True) and _at_clause_edge(after, before=False):
-            return [quote]
-        return []
+        return [quote] if _is_clause_quote(quote, destination) and len(scan_times(quote)) == 1 else []
 
     if len(scan_times(destination)) <= 1:
         return [destination]
@@ -249,21 +248,66 @@ def _selected_parts(quote: str | None, destination: str, today: date) -> list[st
     return parts if all(_starts_with_slot_clock(p, today) for p in parts[1:]) else []
 
 
-def _quoted_move_context(source: str, destination: str, quote: str, today: date) -> tuple[str, str]:
-    """The immediate destination may inherit a day from the same move's source."""
-    if destination.count(quote) != 1:
-        return quote, ""
-    before = destination.partition(quote)[0]
-    # A quoted clock may have an explicit day immediately attached to it.
-    # Include that day in the selection so it takes precedence over the source.
+def _move_source_days(source: str, today: date, *, complete_quote: bool = False) -> set[date] | None:
+    """Only the same appointment's source can supply an implicit destination day."""
+    tokens = _slot_tokens(source)
+    bare = [strip_diacritics(token) for token in tokens]
+    anchors = [i for i in range(len(tokens) - 1) if bare[i:i + 2] == ["doi", "lich"]]
+    if not anchors and complete_quote:
+        return _requested_days(source, today)
+    if len(anchors) != 1:
+        # For other wording, require the complete quote to attribute a source date.
+        return set() if _requested_days(source, today) == set() else None
+    start = anchors[0]
+    if {",", ";"}.intersection(tokens[start:]):
+        return None  # the named operation ends before the destination marker
+    prefix = tokens[:start]
+    if prefix and prefix[-1] == ",":
+        prefix = prefix[:-1]
+    if prefix == _day_prefix(prefix, today):
+        start = 0  # e.g. “Ngày mai dời lịch …”
+    return _requested_days(" ".join(tokens[start:]), today)
+
+
+def _quoted_selection(phrase: str, quote: str, today: date) -> tuple[list[str], set[date] | None]:
+    sentences = [s for s in split_sentences(phrase) if quote and quote in s]
+    if len(sentences) != 1:
+        return [], None
+    sentence = sentences[0]
+    # When the parent quotes the complete move, both sides are already scoped
+    # by the customer text. Only the destination clock can authorize a HOLD.
+    source, destination = _move_sides(quote, today)
+    if destination != quote:
+        if not _is_clause_quote(quote, sentence) or "khong" in words(strip_diacritics(source)):
+            return [], None
+        return [destination], _move_source_days(source, today, complete_quote=True)
+
+    source, destination = _move_sides(sentence, today)
+    if destination == sentence:
+        prefix = _day_prefix(_slot_tokens(sentence), today)
+        return _selected_parts(quote, sentence, today), _requested_days(" ".join(prefix), today)
+
+    # A short quote identifies the immediate destination, optionally preceded
+    # by its own [day] [lúc]. Other words between the two break the association.
+    before, found, _ = destination.partition(quote)
     tokens = before.split()
-    qualifiers = tokens[len(_day_prefix(tokens, today)):]
-    if qualifiers and [strip_diacritics(word) for word in qualifiers] != ["luc"]:
-        return quote, ""  # the quoted clause is separate from the move destination
-    # A previously identified target may contribute no source clock at all.
-    # Only the clause immediately preceding the move can supply its date.
-    source_clause = _split_at(source, _SLOT_SEPARATORS | {"còn", "con"})[-1]
-    return before + quote, source_clause
+    qualifiers = [strip_diacritics(word) for word in tokens[len(_day_prefix(tokens, today)):]]
+    if not found or qualifiers not in ([], ["luc"]):
+        return [], None
+    part = before + quote
+    return _selected_parts(part, destination, today), _move_source_days(source, today)
+
+
+def _day_touches_move_clock(part: str, today: date) -> bool:
+    """An unquoted destination day must precede its clock or immediately follow it."""
+    tokens = _slot_tokens(part)
+    if _day_prefix(tokens, today) and _starts_with_slot_clock(part, today):
+        return True
+    for i in range(1, len(tokens)):
+        if _day_prefix(tokens[i:], today):
+            if scan_times(" ".join(tokens[:i])) != scan_times(" ".join(tokens[:i - 1])):
+                return True
+    return False
 
 
 def _requested_slot(at: datetime, ctx: RunContext) -> bool:
@@ -279,33 +323,23 @@ def _requested_slot(at: datetime, ctx: RunContext) -> bool:
         return False
     quote = quoted[1].casefold().strip() if len(quoted) == 3 else None
     if quote is not None:
-        # A sentence-initial date can set the topic for both clocks. A date
-        # inside a separate inquiry belongs only to that inquiry.
-        sentences = [s for s in split_sentences(phrase) if quote and quote in s]
-        if len(sentences) != 1:
-            return False
-        sentence = sentences[0]
-        prefix = _day_prefix(_slot_tokens(sentence), today)
-        fallback_days = _requested_days(" ".join(prefix), today)
-        source, destination = _move_sides(sentence, today)
-        if destination != sentence:
-            quote, source_clause = _quoted_move_context(source, destination, quote, today)
-            source_days = _requested_days(source_clause, today)
-            if source_days is None:
-                return False
-            fallback_days = source_days or fallback_days
+        parts, fallback_days = _quoted_selection(phrase, quote, today)
     else:
-        _, destination = _move_sides(phrase, today)
-        fallback_days = _requested_days(destination, today)
-        if fallback_days == set() and destination != phrase:
+        source, destination = _move_sides(phrase, today)
+        parts = _selected_parts(None, destination, today)
+        if destination == phrase:
             fallback_days = _requested_days(phrase, today)
-    if fallback_days is None:
-        return False
-    for part in _selected_parts(quote, destination, today):
+        else:
+            fallback_days = _move_source_days(source, today)
+            parts = [part for part in parts
+                     if not _requested_days(part, today) or _day_touches_move_clock(part, today)]
+    for part in parts:
         days = _requested_days(part, today)
         if days is None:
             continue
         days = days or fallback_days
+        if days is None:
+            continue
         if not days and ctx.known_day:
             days = {ctx.known_day}
         if days != {at.date()} or any(at.weekday() != w for w in scan_weekdays(part)):

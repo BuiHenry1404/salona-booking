@@ -386,6 +386,20 @@ async def test_pronoun_cannot_cut_negation_from_booking_quote(test_db, monkeypat
      "14:00", None),
     ("Tiệm mở cửa ngày mai và dời lịch của chị sang 14:00 nhé?", "14:00 nhé?", None),
     ("Doi lich ngay mai cua con tu 9:00 sang 14:00, con 16:00 co trong khong?", "14:00", 0),
+    ("Dời lịch ngày mai với thợ Lan từ 9 giờ sáng sang 14:00, còn 16:00 có trống không?",
+     "14:00", 0),
+    ("Ngày kia tiệm rảnh 16:00 không và dời lịch ngày mai với thợ Lan từ 9 giờ sáng sang 14:00?",
+     "14:00", 0),
+    ("Ngày mai tiệm rảnh 16:00 không và dời lịch với thợ Lan từ 9 giờ sáng sang 14:00?",
+     "14:00", None),
+    ("Ngày mai dời lịch với thợ Lan từ 9 giờ sáng sang 14:00, còn ngày kia tiệm rảnh 16:00 không?",
+     "14:00", 0),
+    ("Ngày kia tiệm rảnh 16:00 không, còn chuyển buổi gội ngày mai với thợ Lan từ 9:00 sang 14:00?",
+     "chuyển buổi gội ngày mai với thợ Lan từ 9:00 sang 14:00?", 0),
+    ("Chuyển buổi gội ngày mai với thợ Lan từ 9:00 sang 14:00, còn ngày kia tiệm rảnh 16:00 không?",
+     "Chuyển buổi gội ngày mai với thợ Lan từ 9:00 sang 14:00", 0),
+    ("Ngày mai tiệm rảnh 16:00 không, còn chuyển buổi gội với thợ Lan từ 9:00 sang 14:00?",
+     "chuyển buổi gội với thợ Lan từ 9:00 sang 14:00?", None),
 ])
 @pytest.mark.parametrize("known", [True, False])
 async def test_quoted_move_uses_day_from_its_own_clause(test_db, monkeypatch, question, quote, day, known):
@@ -399,3 +413,23 @@ async def test_quoted_move_uses_day_from_its_own_clause(test_db, monkeypatch, qu
                        model, monkeypatch, question, known_day=known_day)
     expected = [] if day is None and not known else [times[2 if day is None else day].isoformat()]
     assert [record["item"]["iso"] for record in msg.artifact["evidence"].values()] == expected
+
+
+@pytest.mark.parametrize("question,quote", [
+    ("Tiệm rảnh lúc 16:00 ngày mai và dời lịch với thợ Lan sang 14:00?", None),
+    ("Dời lịch với thợ Lan sang 14:00, còn ngày mai tiệm mở mấy giờ?", None),
+    ("Tiệm có cho dời lịch ngày mai không, còn chuyển buổi gội sang 14:00?", "14:00"),
+    ("Tiệm mở cửa ngày mai và dời lịch với thợ Lan sang 14:00?",
+     "Tiệm mở cửa ngày mai và dời lịch với thợ Lan sang 14:00?"),
+])
+async def test_move_cannot_inherit_day_from_a_broader_assignment(test_db, monkeypatch, question, quote):
+    await default_hours(test_db)
+    user = await a_user(test_db)
+    at = tomorrow_at(14)
+    request = "HOLD exact requested slot"
+    if quote:
+        request += f' "{quote}"'
+    model = scripted([tool_call("hold_slot", {"iso": at.isoformat()}), result(status="ok")])
+    msg = await invoke(test_db, user, APPOINTMENT, request, model, monkeypatch, question,
+                       known_day=at.date() + timedelta(days=1))
+    assert msg.artifact["evidence"] == {}
