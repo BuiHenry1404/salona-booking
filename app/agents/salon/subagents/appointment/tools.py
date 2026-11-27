@@ -250,23 +250,47 @@ def _selected_parts(quote: str | None, destination: str, today: date) -> list[st
 
 def _move_source_days(source: str, today: date, *, complete_quote: bool = False) -> set[date] | None:
     """Only the same appointment's source can supply an implicit destination day."""
-    tokens = _slot_tokens(source)
+    sentences = split_sentences(source)
+    if not sentences:
+        return set()
+    tokens = _slot_tokens(sentences[-1])
     bare = [strip_diacritics(token) for token in tokens]
     anchors = [i for i in range(len(tokens) - 1) if bare[i:i + 2] == ["doi", "lich"]]
-    if not anchors and complete_quote:
-        return _requested_days(source, today)
-    if len(anchors) != 1:
-        # For other wording, require the complete quote to attribute a source date.
-        return set() if _requested_days(source, today) == set() else None
-    start = anchors[0]
-    if {",", ";"}.intersection(tokens[start:]):
-        return None  # the named operation ends before the destination marker
-    prefix = tokens[:start]
-    if prefix and prefix[-1] == ",":
-        prefix = prefix[:-1]
-    if prefix == _day_prefix(prefix, today):
-        start = 0  # e.g. “Ngày mai dời lịch …”
-    return _requested_days(" ".join(tokens[start:]), today)
+    if len(anchors) > 1:
+        return None
+    anchor = anchors[0] if anchors else None
+    start = 0
+    for i, token in enumerate(tokens):
+        if token not in _SLOT_SEPARATORS | {"còn", "con"}:
+            continue
+        if anchor is not None and i > anchor:
+            # A named move may contain service conjunctions and qualifiers,
+            # including a comma before its explicit “từ [clock]” source.
+            if token in {",", ";"} and bare[i + 1:i + 2] != ["tu"]:
+                return None
+            continue
+        prefix = tokens[start:i]
+        if prefix == _day_prefix(prefix, today):
+            continue  # keep a day that introduces the clause
+        if token == "con" and i and bare[i - 1] in {"cua", "cho"}:
+            continue
+        before = " ".join(prefix)
+        if anchor is not None or token in {",", ";", "còn"} or scan_times(before):
+            start = i + 1
+        elif token != "với" and _requested_days(before, today):
+            return None  # either side of this conjunction could own the day
+    clause = " ".join(tokens[start:])
+    if "khong" in words(strip_diacritics(clause)):
+        return None
+    days = _requested_days(clause, today)
+    if anchor is not None or complete_quote or not days:
+        return days
+    # A source clock immediately followed by the move separator identifies
+    # a single source/destination pair regardless of the customer's verb.
+    clocks = scan_times(clause)
+    if len(clocks) == 1 and clocks != scan_times(clause.rpartition(" ")[0]):
+        return days
+    return None
 
 
 def _quoted_selection(phrase: str, quote: str, today: date) -> tuple[list[str], set[date] | None]:

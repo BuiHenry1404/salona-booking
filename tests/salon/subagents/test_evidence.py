@@ -223,6 +223,7 @@ async def test_explicit_24_hour_clock(test_db, monkeypatch):
     ("Dời lịch ngày mai 9 giờ sang 14:00", 0, 9, False),
     ("Dời lịch ngày mai 9 giờ sang ngày kia lúc 14:00", 1, 14, True),
     ("Đừng đặt ngày mai lúc 10 giờ sáng", 0, 10, False),
+    ("Chị không chuyển lịch ngày mai từ 9:00 sang 14:00", 0, 14, False),
 ])
 async def test_explicit_customer_destination(test_db, monkeypatch, question, days, hour, expected):
     await default_hours(test_db)
@@ -416,9 +417,39 @@ async def test_quoted_move_uses_day_from_its_own_clause(test_db, monkeypatch, qu
 
 
 @pytest.mark.parametrize("question,quote", [
+    ("Ngày mai chị muốn dời lịch từ 9:00 sang 14:00, còn 16:00 có trống không?", "14:00"),
+    ("Ngày mai chị muốn dời lịch từ 9:00 sang 14:00, còn 16:00 có trống không?",
+     "Ngày mai chị muốn dời lịch từ 9:00 sang 14:00"),
+    ("Chuyển lịch ngày mai từ 9:00 sang 14:00", None),
+    ("Ngày mai chị muốn dời lịch, từ 9:00 sang 14:00, còn 16:00 có trống không?",
+     "Ngày mai chị muốn dời lịch, từ 9:00 sang 14:00"),
+    ("Tiệm rảnh ngày kia lúc 16:00 không, còn ngày mai chị muốn dời lịch từ 9:00 sang 14:00?",
+     "14:00"),
+])
+@pytest.mark.parametrize("known", [True, False])
+async def test_move_holds_only_the_explicit_booking_day(test_db, monkeypatch, question, quote, known):
+    await default_hours(test_db)
+    user = await a_user(test_db)
+    intended = tomorrow_at(14)
+    other = intended + timedelta(days=1)
+    attempts = [intended, other, tomorrow_at(9), tomorrow_at(16), other.replace(hour=16)]
+    model = scripted([tool_calls(*[("hold_slot", {"iso": at.isoformat()}) for at in attempts]),
+                      result(status="ok")])
+    request = "HOLD exact requested slot"
+    if quote is not None:
+        request += f' "{quote}"'
+    msg = await invoke(test_db, user, APPOINTMENT, request, model, monkeypatch, question,
+                       known_day=other.date() if known else None)
+    assert [record["item"]["iso"] for record in msg.artifact["evidence"].values()] == [intended.isoformat()]
+
+
+@pytest.mark.parametrize("question,quote", [
     ("Tiệm rảnh lúc 16:00 ngày mai và dời lịch với thợ Lan sang 14:00?", None),
     ("Dời lịch với thợ Lan sang 14:00, còn ngày mai tiệm mở mấy giờ?", None),
     ("Tiệm có cho dời lịch ngày mai không, còn chuyển buổi gội sang 14:00?", "14:00"),
+    ("Tiệm mở cửa ngày mai và chuyển lịch từ 9:00 sang 14:00?", None),
+    ("Tiệm mở cửa ngày mai và chuyển lịch từ 9:00 sang 14:00?",
+     "Tiệm mở cửa ngày mai và chuyển lịch từ 9:00 sang 14:00?"),
     ("Tiệm mở cửa ngày mai và dời lịch với thợ Lan sang 14:00?",
      "Tiệm mở cửa ngày mai và dời lịch với thợ Lan sang 14:00?"),
 ])
