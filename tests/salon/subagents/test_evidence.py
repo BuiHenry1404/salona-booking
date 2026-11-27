@@ -243,6 +243,10 @@ async def test_explicit_customer_destination(test_db, monkeypatch, question, day
     ("Doi lich ngay mai tu 9 gio sang sang 10 gio sang", 9, False),
     ("Dat ngay mai 9 gio sang va 2 gio chieu", 9, True),
     ("Dat ngay mai 9 gio sang. Lich 14:00 con trong chu?", 14, False),
+    ("Dat ngay mai 9 gio sang neu tiem ranh 14:00 thi bao chi", 14, False),
+    ("Dat ngay mai 09:00 sang neu tiem ranh 14:00 thi bao chi", 14, False),
+    ("Ngay mai 9 gio sang con muon doi sang 14:00 duoc khong?", 9, False),
+    ("Dat ngay mai 9 gio sang con 14:00 hay 15:00 cung duoc?", 9, False),
 ])
 async def test_unaccented_selected_clock(test_db, monkeypatch, question, hour, expected):
     await default_hours(test_db)
@@ -252,6 +256,21 @@ async def test_unaccented_selected_clock(test_db, monkeypatch, question, hour, e
     msg = await invoke(test_db, user, APPOINTMENT, "HOLD exact requested slot", model, monkeypatch,
                        question=question)
     assert bool(msg.artifact["evidence"]) == expected
+
+
+@pytest.mark.parametrize("question", [
+    "Dat ngay mai 9 gio sang con 14:00 co trong chu?",
+    "Đặt ngày mai 9 giờ sáng, còn 14:00 có trống chứ?",
+])
+async def test_hold_preserves_selected_clock_before_side_question(test_db, monkeypatch, question):
+    await default_hours(test_db)
+    user = await a_user(test_db)
+    morning, afternoon = (tomorrow_at(hour).isoformat() for hour in (9, 14))
+    model = scripted([tool_calls(("hold_slot", {"iso": morning}), ("hold_slot", {"iso": afternoon})),
+                      result(status="ok")])
+    msg = await invoke(test_db, user, APPOINTMENT, "HOLD exact requested slot", model, monkeypatch,
+                       question=question)
+    assert [row["item"]["iso"] for row in msg.artifact["evidence"].values()] == [morning]
 
 
 async def test_move_resolves_original_clock_with_its_morning_period(test_db, monkeypatch):

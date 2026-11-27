@@ -158,25 +158,56 @@ def _split_at(phrase: str, separators: set[str]) -> list[str]:
     return [" ".join(part) for part in parts]
 
 
-def _move_sides(phrase: str) -> tuple[str, str]:
-    """Keep a clock's unaccented morning marker when separating source and destination."""
+def _starts_with_slot_clock(phrase: str, today: date) -> bool:
+    """Match an attached [day] [lúc] clock at the start of one sentence."""
+    sentences = split_sentences(phrase)
+    if not sentences:
+        return False
+    tokens = sentences[0].casefold().split()
+    first = strip_diacritics(tokens[0])
+    day_length = 2 if first in {"ngay", "hom", "thu", "chu"} else 1
+    if _requested_days(" ".join(tokens[:day_length]), today):
+        tokens = tokens[day_length:]
+        if strip_diacritics(" ".join(tokens[:2])) in {"tuan nay", "tuan sau"}:
+            tokens = tokens[2:]
+    if tokens and strip_diacritics(tokens[0]) == "luc":
+        tokens = tokens[1:]
+    # A clock must begin at this token, even when its unit is a separate word.
+    return scan_times(" ".join(tokens[:2])) != scan_times(" ".join(tokens[1:2]))
+
+
+def _move_sides(phrase: str, today: date) -> tuple[str, str]:
+    """Keep an ambiguous morning marker unless a destination is attached."""
     tokens = _slot_tokens(phrase)
     for index, token in enumerate(tokens):
-        marker = token.casefold().strip(".,;:!?")
+        marker = token.casefold()
         if marker not in _MOVE_SEPARATORS:
             continue
         source = " ".join(tokens[:index])
         destination = " ".join(tokens[index + 1:])
-        if marker == "sang" and scan_times(source) != scan_times(source + " sang"):
-            # Between clocks, "sang" introduces the destination. A clock after
-            # another separator belongs to that later phrase ("9 gio sang va 2h").
-            sentence = split_sentences(" ".join(tokens[index:]))[0]
-            after_marker = sentence.partition(" ")[2]
-            following = _split_at(after_marker, _MOVE_SEPARATORS | _SLOT_SEPARATORS)[0]
-            if not scan_times(following):
+        if marker == "sang" and not _starts_with_slot_clock(destination, today):
+            # Do not cross intervening prose to reach another clock, or remove
+            # the period of a standalone morning clock.
+            if scan_times(destination) or scan_times(source) != scan_times(source + " sang"):
                 continue
         return source, destination
     return phrase, phrase
+
+
+def _before_side_question(phrase: str, today: date) -> str:
+    """A contrastive question about another clock has its own subject and date."""
+    if not phrase.rstrip().endswith("?"):
+        return phrase
+    tokens = _slot_tokens(phrase)
+    for index, token in enumerate(tokens):
+        if token not in {"còn", "con"}:
+            continue
+        before = " ".join(tokens[:index]).rstrip(" ,;")
+        # Only a topic change immediately following a clock separates a selection.
+        if (scan_times(before) != scan_times(before.rpartition(" ")[0])
+                and _starts_with_slot_clock(" ".join(tokens[index + 1:]), today)):
+            return before
+    return phrase
 
 
 def _requested_slot(at: datetime, ctx: RunContext) -> bool:
@@ -187,10 +218,11 @@ def _requested_slot(at: datetime, ctx: RunContext) -> bool:
     if {"hay", "hoặc", "hoac", "đừng", "dung"}.intersection(words(phrase)):
         return False
     today = ctx.today or to_local(now_utc()).date()
+    phrase = _before_side_question(phrase, today)
     shared_days = _requested_days(phrase, today)
     if shared_days is None:
         return False
-    _, destination = _move_sides(phrase)
+    _, destination = _move_sides(phrase, today)
     destination_days = _requested_days(destination, today)
     if destination_days is None:
         return False
@@ -295,11 +327,12 @@ def make_appointment_tools(ctx: RunContext) -> list[BaseTool]:
         if selection_quote and selection_quote.casefold() not in ctx.question.casefold():
             return _dumps({"error": "unknown_selection"})
         phrase = ctx.question
+        today = ctx.today or to_local(now_utc()).date()
         if instruction.isdisjoint({"cancel", "cancellation"}):
             # A move can name both the original booking and its destination.
             # Only the source portion identifies which appointment should move.
-            phrase, _ = _move_sides(phrase)
-        upcoming = _matching_appointments(upcoming, phrase, ctx.today or to_local(now_utc()).date())
+            phrase, _ = _move_sides(phrase, today)
+        upcoming = _matching_appointments(upcoming, phrase, today)
         if selected_iso:
             try:
                 selected = datetime.fromisoformat(selected_iso)
