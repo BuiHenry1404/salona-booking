@@ -149,17 +149,37 @@ def _split_at(phrase: str, separators: set[str]) -> list[str]:
     return [" ".join(part) for part in parts]
 
 
+def _move_sides(phrase: str) -> tuple[str, str]:
+    """Keep a clock's unaccented morning marker when separating source and destination."""
+    tokens = phrase.split()
+    for index, token in enumerate(tokens):
+        marker = token.casefold().strip(".,;:!?")
+        if marker not in {"sang", "thành", "tới"}:
+            continue
+        source = " ".join(tokens[:index])
+        destination = " ".join(tokens[index + 1:])
+        if marker == "sang" and scan_times(source) != scan_times(source + " sang"):
+            # The clock scanner consumed this token as a period. A following
+            # bare clock in an explicit "from ... to ..." can also start a move.
+            next_word = tokens[index + 1] if destination else ""
+            if not (next_word[:1].isdigit() and {"tu", "từ"}.intersection(words(source))):
+                continue
+        return source, destination
+    return phrase, phrase
+
+
 def _requested_slot(at: datetime, ctx: RunContext) -> bool:
     # Operation intent comes from the parent's explicit HOLD instruction.
     # Ground the selected clock in the destination, preserving a shared date.
     phrase = ctx.question.casefold()
-    if {"hay", "hoặc", "hoac"}.intersection(words(phrase)):
+    # Compare the original spelling: "đúng" and "dùng" are affirmative words.
+    if {"hay", "hoặc", "hoac", "đừng", "dung"}.intersection(words(phrase)):
         return False
     today = ctx.today or to_local(now_utc()).date()
     shared_days = _requested_days(phrase, today)
     if shared_days is None:
         return False
-    destination = _split_at(phrase, {"sang", "thành", "tới"})[-1]
+    _, destination = _move_sides(phrase)
     destination_days = _requested_days(destination, today)
     if destination_days is None:
         return False
@@ -176,7 +196,7 @@ def _requested_slot(at: datetime, ctx: RunContext) -> bool:
             continue
         # A trailing polite question leaves the preceding selection intact.
         tokens = strip_diacritics(" ".join(words(part))).removesuffix(" duoc khong").split()
-        if "khong" in tokens or "đừng" in words(part):
+        if "khong" in tokens:
             continue
         hour, period, minute = clocks[0]
         resolved = _to_24h(hour, strip_diacritics(period) if period else None)
@@ -268,7 +288,7 @@ def make_appointment_tools(ctx: RunContext) -> list[BaseTool]:
         if instruction.isdisjoint({"cancel", "cancellation"}):
             # A move can name both the original booking and its destination.
             # Only the source portion identifies which appointment should move.
-            phrase = _split_at(phrase, {"sang", "thành", "tới"})[0]
+            phrase, _ = _move_sides(phrase)
         upcoming = _matching_appointments(upcoming, phrase, ctx.today or to_local(now_utc()).date())
         if selected_iso:
             try:

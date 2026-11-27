@@ -12,6 +12,7 @@ from app.agents.salon.subagents.appointment.agent import APPOINTMENT
 from app.agents.salon.subagents.dispatch import run_subagent
 from app.agents.salon.subagents.service.agent import SERVICE
 from app.services.appointment import AppointmentService
+from app.services.shop import ShopService
 from tests.fakes import scripted, tool_call, tool_calls
 from tests.salon.subagents import (
     a_runtime,
@@ -227,3 +228,35 @@ async def test_explicit_customer_destination(test_db, monkeypatch, question, day
     msg = await invoke(test_db, user, APPOINTMENT, "HOLD exact requested slot", model,
                        monkeypatch, question=question)
     assert bool(msg.artifact["evidence"]) == expected
+
+
+@pytest.mark.parametrize("question,hour,expected", [
+    ("Dat ngay mai 10 gio sang", 10, True),
+    ("dung dat ngay mai luc 14:00", 14, False),
+    ("đừng đặt ngày mai lúc 14:00", 14, False),
+    ("Đặt đúng ngày mai lúc 14:00", 14, True),
+    ("Dùng giờ hẹn ngày mai lúc 14:00", 14, True),
+    ("Doi lich ngay mai tu 9 gio sang sang 10 gio sang", 10, True),
+    ("Doi lich ngay mai tu 9 gio sang sang 10 gio sang", 9, False),
+    ("Dat ngay mai 9 gio sang va 2 gio chieu", 9, True),
+])
+async def test_unaccented_selected_clock(test_db, monkeypatch, question, hour, expected):
+    await default_hours(test_db)
+    user = await a_user(test_db)
+    at = tomorrow_at(hour)
+    model = scripted([tool_call("hold_slot", {"iso": at.isoformat()}), result(status="ok")])
+    msg = await invoke(test_db, user, APPOINTMENT, "HOLD exact requested slot", model, monkeypatch,
+                       question=question)
+    assert bool(msg.artifact["evidence"]) == expected
+
+
+async def test_move_resolves_original_clock_with_its_morning_period(test_db, monkeypatch):
+    await ShopService(test_db).set_hours("08:00", "23:00", [])
+    user = await a_user(test_db)
+    original = await AppointmentService(test_db).create(user, tomorrow_at(9), None)
+    await AppointmentService(test_db).create(user, tomorrow_at(21), None)
+    model = scripted([tool_call("resolve_target", {}), result(status="ok")])
+    msg = await invoke(test_db, user, APPOINTMENT, "Resolve move target", model, monkeypatch,
+                       question="Doi lich ngay mai tu 9 gio sang sang 2 gio chieu")
+    [record] = msg.artifact["evidence"].values()
+    assert record["item"]["appointment_id"] == str(original.id)
