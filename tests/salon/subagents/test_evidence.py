@@ -366,3 +366,30 @@ async def test_pronoun_cannot_cut_negation_from_booking_quote(test_db, monkeypat
     msg = await invoke(test_db, user, APPOINTMENT, 'HOLD exact requested slot "dat luc 14:00"',
                        model, monkeypatch, "Ngay mai tiem ranh 9 gio sang, khong cho con dat luc 14:00")
     assert msg.artifact["evidence"] == {}
+
+
+@pytest.mark.parametrize("question,quote,day", [
+    ("Dời lịch ngày mai từ 9 giờ sáng sang 14:00, còn 16:00 có trống không?", "14:00", 0),
+    ("Dời lịch ngày mai từ 9 giờ sáng sang ngày kia 14:00, còn 16:00 có trống không?",
+     "ngày kia 14:00", 1),
+    ("Dời lịch ngày mai từ 9 giờ sáng sang ngày kia 14:00, còn 16:00 có trống không?",
+     "14:00", 1),
+    ("Tiệm rảnh lúc 16:00 ngày kia, còn dời lịch ngày mai từ 9 giờ sáng sang 14:00?",
+     "14:00", 0),
+    ("Tiệm rảnh lúc 16:00 ngày mai, còn dời lịch từ 9 giờ sáng sang 14:00?",
+     "14:00", None),
+    ("Dời lịch từ 9 giờ sáng sang 14:00, còn ngày mai tiệm có rảnh lúc 16:00?",
+     "14:00", None),
+])
+@pytest.mark.parametrize("known", [True, False])
+async def test_quoted_move_uses_day_from_its_own_clause(test_db, monkeypatch, question, quote, day, known):
+    await default_hours(test_db)
+    user = await a_user(test_db)
+    times = [tomorrow_at(14) + timedelta(days=i) for i in range(3)]
+    known_day = times[2].date() if known else None
+    model = scripted([tool_calls(*[("hold_slot", {"iso": at.isoformat()}) for at in times]),
+                      result(status="ok")])
+    msg = await invoke(test_db, user, APPOINTMENT, f'HOLD exact requested slot "{quote}"',
+                       model, monkeypatch, question, known_day=known_day)
+    expected = [] if day is None and not known else [times[2 if day is None else day].isoformat()]
+    assert [record["item"]["iso"] for record in msg.artifact["evidence"].values()] == expected

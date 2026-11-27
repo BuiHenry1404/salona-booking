@@ -246,6 +246,24 @@ def _selected_parts(quote: str | None, destination: str, today: date) -> list[st
     return parts if all(_starts_with_slot_clock(p, today) for p in parts[1:]) else []
 
 
+def _quoted_move_context(source: str, destination: str, quote: str, today: date) -> tuple[str, str]:
+    """The immediate destination may inherit a day from the same move's source."""
+    if destination.count(quote) != 1:
+        return quote, ""
+    before = destination.partition(quote)[0]
+    # A quoted clock may have an explicit day immediately attached to it.
+    # Include that day in the selection so it takes precedence over the source.
+    tokens = before.split()
+    qualifiers = tokens[len(_day_prefix(tokens, today)):]
+    if qualifiers and [strip_diacritics(word) for word in qualifiers] != ["luc"]:
+        return quote, ""  # the quoted clause is separate from the move destination
+    source_clause = _split_at(source, {",", ";", "còn"})[-1]
+    if len(scan_times(source_clause)) > 1:
+        # Unpunctuated clock-bearing clauses can also use unaccented connectors.
+        source_clause = _split_at(source_clause, _SLOT_SEPARATORS | {"con"})[-1]
+    return before + quote, source_clause
+
+
 def _requested_slot(at: datetime, ctx: RunContext) -> bool:
     # Operation intent comes from the parent's explicit HOLD instruction.
     # Ground the selected clock in the destination, preserving a shared date.
@@ -258,16 +276,24 @@ def _requested_slot(at: datetime, ctx: RunContext) -> bool:
     if len(quoted) not in {1, 3}:
         return False
     quote = quoted[1].casefold().strip() if len(quoted) == 3 else None
-    _, destination = _move_sides(phrase, today)
     if quote is not None:
         # A sentence-initial date can set the topic for both clocks. A date
         # inside a separate inquiry belongs only to that inquiry.
-        sentence = next((s for s in split_sentences(phrase) if quote in s), None)
-        if sentence is None:
+        sentences = [s for s in split_sentences(phrase) if quote and quote in s]
+        if len(sentences) != 1:
             return False
+        sentence = sentences[0]
         prefix = _day_prefix(_slot_tokens(sentence), today)
         fallback_days = _requested_days(" ".join(prefix), today)
+        source, destination = _move_sides(sentence, today)
+        if destination != sentence:
+            quote, source_clause = _quoted_move_context(source, destination, quote, today)
+            source_days = _requested_days(source_clause, today)
+            if source_days is None:
+                return False
+            fallback_days = source_days or fallback_days
     else:
+        _, destination = _move_sides(phrase, today)
         fallback_days = _requested_days(destination, today)
         if fallback_days == set() and destination != phrase:
             fallback_days = _requested_days(phrase, today)
