@@ -361,6 +361,63 @@ async def test_insert_replays_against_checkpoint_before_controller_commit(scope,
     assert await scope["db"].proposals.count_documents({}) == 1
 
 
+@pytest.mark.parametrize(
+    "was_collecting,successor_inserted",
+    [(False, False), (False, True), (True, False), (True, True)],
+)
+@pytest.mark.parametrize("label,outcome", [("approve", "approved"), ("reject", "rejected")])
+async def test_terminal_creation_receipt_recovers_queue(scope, was_collecting, successor_inserted, label, outcome):
+    before = active(request("A", None)) if was_collecting else None
+    checkpoint = {"booking_intent": before} if was_collecting else {}
+    first = {**(before or request("A", 10)), "held": moment(tomorrow_at(10)), "progress_turn_id": "creation"}
+    queued = [request("B", 14), request("C", 16)]
+    parked = (await prepare_proposal(active(first, *queued), previous_intent=before, **scope))["booking_intent"]
+    pending = (await scope["holder"].current()).pending
+    ledger = TurnLedger(scope["db"])
+    await ledger.start(turn_id="decision", thread_id="main", user_id=str(scope["user"].id),
+                       asked_at=scope["asked_at"], kind="typed")
+    durable = await apply_decision(scope["db"], scope["user"], pending=pending, label=label,
+                                   ledger=ledger, turn_id="decision", thread_id="main", asked_at=scope["asked_at"])
+    assert durable.outcome == outcome
+    next_id = None
+    if successor_inserted:
+        inserted = await reconcile({"booking_intent": parked}, **scope)
+        next_id = inserted["booking_commit_result"]["proposal_id"]
+
+    for _ in range(2):
+        patch = await reconcile(checkpoint, recovery_turn_id="creation", **scope)
+        next_id = next_id or patch["booking_commit_result"]["proposal_id"]
+        assert patch["booking_committed_turn_id"] == "creation"
+        assert patch["pending_outcome"] == durable.model_dump(mode="json")
+        assert patch["booking_control_result"]["next_proposal_id"] == next_id
+        intent = patch["booking_intent"]
+        assert (intent["intent_id"], intent["status"], intent["blocked_by_proposal_id"]) == (
+            "B", "proposal_pending", next_id,
+        )
+        assert intent["next_requests"] == [queued[1]]
+    assert await scope["db"].appointments.count_documents({}) == (1 if label == "approve" else 0)
+    assert await scope["db"].proposals.count_documents({}) == 2
+    assert await scope["db"].salon_turns.count_documents({"decision.outcome": outcome}) == 1
+
+
+@pytest.mark.parametrize("label,outcome", [("none", "kept"), ("unclear", "clarify")])
+async def test_replayed_nonterminal_decision_clears_expired_queue(scope, label, outcome):
+    parked = (await prepare(active(request("A", 10), request("B", 14)), scope))["booking_intent"]
+    proposal = await latest(scope)
+    recorded = await decision(scope, parked, str(proposal.id), label)
+    assert recorded["pending_outcome"]["outcome"] == outcome
+    await scope["db"].proposals.update_one({"_id": proposal.id}, {"$set": {"expires_at": now_utc()}})
+
+    for _ in range(2):
+        patch = await reconcile({}, recovery_turn_id="decision", **scope)
+        assert patch["booking_intent"] is None
+        assert patch["pending_outcome"]["outcome"] == "not_approvable"
+        assert patch["pending_outcome"]["reason"] == "expired"
+    assert (await latest(scope)).status == "expired"
+    assert await scope["db"].proposals.count_documents({}) == 1
+    assert (await TurnLedger(scope["db"]).record("decision")).decision.outcome == outcome
+
+
 @pytest.mark.parametrize("action", ["change", "failed", "approve", "reject"])
 @pytest.mark.parametrize("with_queue", [True, False])
 async def test_exact_decision_replays_after_gate_cleared_all_pointers(scope, action, with_queue):
