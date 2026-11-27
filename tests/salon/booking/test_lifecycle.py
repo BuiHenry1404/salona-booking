@@ -105,7 +105,7 @@ async def check_decided_replay(scope, cut_after_next, blocked_checkpoint):
                                    ledger=ledger, turn_id="approved", thread_id="main", asked_at=scope["asked_at"])
     assert outcome.outcome == "approved"
     if cut_after_next:
-        await prepare(active(*intent["next_requests"]), scope)
+        await recover({"booking_intent": parked}, scope)
     state = {"booking_intent": parked if blocked_checkpoint else intent}
     for _ in range(2):
         recovered = await recover(state, scope)
@@ -330,3 +330,77 @@ async def test_replay_after_inactivity_does_not_offer_an_expired_queue(scope):
     assert patch["booking_intent"] is None
     assert patch["booking_control_result"]["decision"]["outcome"] == "rejected"
     assert await scope["db"].proposals.count_documents({}) == 1
+
+
+@pytest.mark.parametrize("was_collecting", [False, True])
+async def test_insert_replays_against_checkpoint_before_controller_commit(scope, was_collecting):
+    from tests.salon.booking.test_controller import apply, evidence_item, mutation
+    before = active(request("A", None)) if was_collecting else None
+    checkpoint = {"booking_intent": before} if was_collecting else {}
+    evidence = {"svc_abcd_1": evidence_item("service", "get_service", {"service_id": "blk-45"})}
+    for index, hour in enumerate((10, 14), start=1):
+        evidence[f"hold_abcd_{index}"] = evidence_item("appointment", "hold_slot", moment(tomorrow_at(hour)))
+    resolved = apply(
+        mutation("continue" if was_collecting else "open", action="set",
+                 services=["svc_abcd_1"], appointments=["hold_abcd_1"]),
+        mutation("open", action="set", services=["svc_abcd_1"], appointments=["hold_abcd_2"]),
+        intent=before, evidence=evidence, user_id=str(scope["user"].id), thread_id="main",
+        asked_at=scope["asked_at"], turn_id="turn-2",
+    )["booking_intent"]
+    await prepare_proposal(resolved, previous_intent=before, **scope)
+    pid = str((await latest(scope)).id)
+    for _ in range(2):
+        patch = await reconcile(checkpoint, recovery_turn_id="turn-2", **scope)
+        assert patch["booking_intent"] == dict(resolved, status="proposal_pending", blocked_by_proposal_id=pid)
+    # The correlated turn cannot replace an unrelated checkpoint or a different thread's intent.
+    other = active(request("foreign", None))
+    assert (await reconcile({"booking_intent": other}, recovery_turn_id="turn-2", **scope)
+            )["booking_commit_result"]["code"] == "proposal_invariant_conflict"
+    assert not (await reconcile({}, recovery_turn_id="different", **scope)).get("booking_intent")
+    assert not (await reconcile({}, recovery_turn_id="turn-2", **dict(scope, thread_id="other"))).get("booking_intent")
+    assert await scope["db"].proposals.count_documents({}) == 1
+
+
+@pytest.mark.parametrize("action", ["change", "failed", "approve", "reject"])
+@pytest.mark.parametrize("with_queue", [True, False])
+async def test_exact_decision_replays_after_gate_cleared_all_pointers(scope, action, with_queue):
+    resolved = active(request("A", 10), request("B", 15)) if with_queue else active(request("A", 10))
+    parked = (await prepare(resolved, scope))["booking_intent"]
+    pid = str((await latest(scope)).id)
+    if action == "failed":
+        other = await a_user(scope["db"], phone="0987654321")
+        await AppointmentService(scope["db"]).create(other, tomorrow_at(10), None)
+    expected = await decision(scope, parked, pid, "approve" if action == "failed" else action, "service")
+    for _ in range(2):
+        patch = await reconcile({}, recovery_turn_id="decision", **scope)
+        assert patch["booking_intent"] == expected["booking_intent"]
+        assert patch["booking_control_result"] == expected["booking_control_result"]
+        assert patch["pending_outcome"] == expected["pending_outcome"]
+    assert not (await reconcile({}, recovery_turn_id="new-customer-action", **scope)).get("pending_outcome")
+    assert not (await reconcile({}, recovery_turn_id="decision", **dict(scope, thread_id="other"))).get("pending_outcome")
+    assert await scope["db"].salon_turns.count_documents({"decision.outcome": {"$exists": True}}) == 1
+
+
+async def test_replay_of_decision_cannot_attach_to_unrelated_new_pending(scope):
+    await prepare(active(request("A", 10)), scope)
+    await decision(scope, None, str((await latest(scope)).id), "change", "service")
+    other = active(dict(request("another", 16), progress_turn_id="later"))
+    await prepare(other, scope)
+    patch = await reconcile({}, recovery_turn_id="decision", **scope)
+    assert patch["booking_commit_result"]["code"] == "proposal_invariant_conflict"
+    assert not patch.get("pending_outcome") and not patch.get("booking_intent")
+    assert (await latest(scope)).intent_id == "another"
+
+
+async def test_decision_then_same_turn_replacement_replays_both_writes(scope):
+    await prepare(active(request("A", 10)), scope)
+    pid = str((await latest(scope)).id)
+    changed = await decision(scope, None, pid, "change", "service")
+    revision = changed["booking_intent"]
+    await prepare_proposal(dict(revision, service_ids=["toc-nhuom"], asks=[]), previous_intent=revision, **scope)
+    replacement = await latest(scope)
+    patch = await reconcile({}, recovery_turn_id="decision", **scope)
+    assert patch["pending_outcome"]["proposal_id"] == pid
+    assert patch["booking_commit_result"]["proposal_id"] == str(replacement.id)
+    assert patch["booking_intent"] is None
+    assert await scope["db"].proposals.count_documents({}) == 2

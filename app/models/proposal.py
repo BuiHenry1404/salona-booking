@@ -27,6 +27,14 @@ class TargetSnapshot(BaseModel):
         return v
 
 
+class AssemblyRecovery(BaseModel):
+    """Resolved request and queue captured in the original proposal insert."""
+
+    request: dict
+    commit_turn_id: str | None = None
+    previous_digest: str | None = None
+
+
 class Proposal(BaseDocument):
     """Một đề xuất đặt/dời/hủy đang chờ khách đồng ý.
 
@@ -40,6 +48,7 @@ class Proposal(BaseDocument):
     thread_id: Optional[str] = None
     intent_id: Optional[str] = None
     assembly_key: Optional[str] = None
+    recovery: Optional[AssemblyRecovery] = None
     kind: ProposalKind
     start_at: datetime
     note: Optional[str] = None

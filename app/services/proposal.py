@@ -100,7 +100,7 @@ class ProposalService:
         self.appointments = AppointmentService(db)
 
     async def create_from_intent(self, user: User, *, thread_id: str, intent: dict,
-                                 validated: dict) -> Proposal:
+                                 validated: dict, recovery: dict | None = None) -> Proposal:
         """Persist the validator's checked facts and recover only an identical assembly."""
         if validated.get("status") != "valid":
             raise ValueError("A proposal requires valid booking facts")
@@ -128,6 +128,8 @@ class ProposalService:
             "target_snapshot": {"status": "booked", "start_at": previous_at} if target else None,
             "expires_at": now + timedelta(minutes=PROPOSAL_MAX_AGE_MINUTES),
         }
+        if recovery is not None:
+            data["recovery"] = recovery
         try:
             return await self.repo.insert(data, user_id=user_id, thread_id=thread_id, now=now)
         except DuplicateKeyError as exc:

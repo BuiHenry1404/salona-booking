@@ -1,6 +1,11 @@
 """Reconcile checkpoint requests with scoped Mongo proposals without repeating decisions."""
+import hashlib
+import json
 from datetime import datetime
 
+from pydantic import TypeAdapter
+
+from app.agents.salon.booking.contracts import QueuedBookingRequest
 from app.agents.salon.booking.controller import BookingIntentController
 from app.agents.salon.orchestrator.state import SalonState
 from app.agents.salon.shared.context import pending_view
@@ -10,6 +15,24 @@ from app.models.proposal import Proposal
 from app.models.user import User
 from app.services.proposal import PendingProposalConflict, ProposalService, assembly_key
 from app.services.proposal_validator import ProposalValidator
+
+
+class _ResolvedRequest(QueuedBookingRequest):
+    next_requests: list[QueuedBookingRequest]
+
+
+_REQUEST = TypeAdapter(_ResolvedRequest)
+
+
+def _digest(intent: dict | None) -> str:
+    encoded = json.dumps(intent, ensure_ascii=False, separators=(",", ":"), sort_keys=True)
+    return hashlib.sha256(encoded.encode()).hexdigest()
+
+
+def _stored_request(proposal: Proposal) -> dict | None:
+    if proposal.recovery is None:
+        return None
+    return {**proposal.recovery.request, "status": "collecting", "blocked_by_proposal_id": None}
 
 
 def request_key(intent: dict, user: User, thread_id: str) -> str | None:
@@ -64,7 +87,8 @@ class _Lifecycle:
             turn_id=record.turn_id if record else None, asked_at=record.asked_at if record else None,
         )
 
-    async def advance(self, intent: dict | None, *, create: bool, projection: str | None = None) -> dict:
+    async def advance(self, intent: dict | None, *, create: bool, projection: str | None = None,
+                      commit_turn_id: str | None = None, previous_digest: str | None = None) -> dict:
         original = intent
         patch = {}
         repo = self.proposals.repo
@@ -77,11 +101,15 @@ class _Lifecycle:
             if not projection:
                 return {}
             projected = await self.normalized(projection)
-            if projected is None or (live and live.id != projected.id):
+            if projected is None:
                 return invariant_conflict(None)
-            if projected.status in {"pending", "approving"}:
-                return {}
-            return await self.outcome_patch(None, projected)
+            intent = _stored_request(projected)
+            if intent is None:
+                if live and live.id != projected.id:
+                    return invariant_conflict(None)
+                if projected.status in {"pending", "approving"}:
+                    return {}
+                return await self.outcome_patch(None, projected)
 
         while intent is not None:
             key = request_key(intent, self.user, self.thread_id)
@@ -109,9 +137,11 @@ class _Lifecycle:
                 if checked["status"] == "invalid":
                     return {**patch, "booking_intent": BookingIntentController.apply_invalidations(intent, checked),
                             "booking_commit_result": {"status": "committed", "validation": checked}}
+                snapshot = _REQUEST.validate_python(intent, strict=True)
+                recovery = {"request": snapshot, "commit_turn_id": commit_turn_id, "previous_digest": previous_digest}
                 try:
                     current = await self.proposals.create_from_intent(
-                        self.user, thread_id=self.thread_id, intent=intent, validated=checked)
+                        self.user, thread_id=self.thread_id, intent=intent, validated=checked, recovery=recovery)
                 except PendingProposalConflict:
                     self.holder.mark_stale()
                     return invariant_conflict(original)
@@ -122,6 +152,8 @@ class _Lifecycle:
             if current.status == "pending":
                 if live and live.id != current.id:
                     return invariant_conflict(original)
+                if current.recovery:
+                    intent = {**intent, "next_requests": current.recovery.request["next_requests"]}
                 patch.update(BookingIntentController.acknowledge(intent, current))
                 if "booking_control_result" in patch:
                     patch["booking_control_result"]["next_proposal_id"] = str(current.id)
@@ -138,18 +170,92 @@ class _Lifecycle:
                 return patch
             intent = patch["booking_intent"]
             create = True
+            commit_turn_id = previous_digest = None
         return patch
 
 
-async def prepare_proposal(intent: dict, *, user: User, thread_id: str, db, holder, asked_at: datetime) -> dict:
+    async def replay_turn(self, state: SalonState, turn_id: str) -> dict | None:
+        """Repair a precise server operation when its graph node did not checkpoint."""
+        if state.get("booking_committed_turn_id") == turn_id:
+            return None
+        original = state.get("booking_intent")
+        intent = original
+        user_id = str(self.user.id)
+        record = await self.ledger.decision_for_turn(user_id=user_id, thread_id=self.thread_id, turn_id=turn_id)
+        receipt = await self.proposals.repo.by_commit_turn(user_id, thread_id=self.thread_id, turn_id=turn_id)
+        patch = {}
+        promoted = False
+        recorded = (state.get("booking_control_result") or {}).get("decision")
+        if record and recorded != record.decision.model_dump(mode="json"):
+            decision = record.decision
+            proposal = await self.normalized(decision.proposal_id)
+            if proposal is None:
+                return invariant_conflict(original)
+            if intent and (request_key(intent, self.user, self.thread_id) != proposal.assembly_key
+                           or intent.get("blocked_by_proposal_id") not in (None, str(proposal.id))):
+                return invariant_conflict(original)
+            # A consumed interrupt can leave no checkpoint pointer or parked request.
+            # The ledger names the exact proposal and its insert carries the queue.
+            source = intent or _stored_request(proposal)
+            patch = BookingIntentController.after_decision(
+                source, proposal, decision, change=decision.change, turn_id=record.turn_id, asked_at=record.asked_at,
+            )
+            if "pending_outcome" not in patch:
+                return patch
+            intent = patch["booking_intent"]
+            promoted = bool(intent) and decision.outcome in {"approved", "rejected"}
+            if decision.outcome in {"kept", "clarify"}:
+                if source:
+                    intent = BookingIntentController.acknowledge(source, proposal)["booking_intent"]
+                    patch["booking_intent"] = intent
+
+        if receipt:
+            receipt = await self.normalized(str(receipt.id))
+            if receipt and receipt.status in {"pending", "expired"}:
+                if receipt.recovery.previous_digest == _digest(intent):
+                    intent = _stored_request(receipt)
+                elif not intent or request_key(intent, self.user, self.thread_id) != receipt.assembly_key:
+                    return invariant_conflict(original)
+                result = await self.advance(intent, create=False)
+                if result.get("booking_commit_result", {}).get("status") == "rejected":
+                    return invariant_conflict(original)
+                return {**patch, **result, "booking_committed_turn_id": turn_id}
+
+        if not patch:
+            return None
+        if not promoted:
+            live = await self.proposals.repo.outstanding(user_id, thread_id=self.thread_id)
+            if live and str(live.id) != record.decision.proposal_id:
+                live = await self.normalized(str(live.id))
+                if live and live.status in {"pending", "approving"}:
+                    return invariant_conflict(original)
+        else:
+            result = await self.advance(intent, create=True)
+            if result.get("booking_commit_result", {}).get("status") == "rejected":
+                return invariant_conflict(original)
+            patch.update(result)
+            next_id = result.get("booking_commit_result", {}).get("proposal_id")
+            if next_id:
+                patch["booking_control_result"]["next_proposal_id"] = next_id
+        return patch
+
+
+async def prepare_proposal(intent: dict, *, user: User, thread_id: str, db, holder, asked_at: datetime,
+                           previous_intent: dict | None = None) -> dict:
     """Validate and persist a complete committed request, or acknowledge its exact prior assembly."""
     lifecycle = _Lifecycle(db=db, user=user, thread_id=thread_id, holder=holder, asked_at=asked_at)
-    return await lifecycle.advance(intent, create=True)
+    return await lifecycle.advance(intent, create=True, commit_turn_id=intent["progress_turn_id"],
+                                   previous_digest=_digest(previous_intent))
 
 
-async def reconcile(state: SalonState, *, db, user: User, thread_id: str, holder, asked_at: datetime) -> dict:
+async def reconcile(state: SalonState, *, db, user: User, thread_id: str, holder, asked_at: datetime,
+                    recovery_turn_id: str | None = None) -> dict:
     """Replay durable work and finish any successor whose predecessor was decided."""
     lifecycle = _Lifecycle(db=db, user=user, thread_id=thread_id, holder=holder, asked_at=asked_at)
+    if recovery_turn_id:
+        replayed = await lifecycle.replay_turn(state, recovery_turn_id)
+        if replayed is not None:
+            return replayed
     projection = (state.get("proposal_interrupt_payload") or {}).get("proposal_id")
     if not projection:
         created = (state.get("booking_commit_result") or {}).get("proposal_id")

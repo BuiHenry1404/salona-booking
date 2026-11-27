@@ -143,7 +143,8 @@ def make_orchestrator_tools(
         )
         if "pending_outcome" not in patch:
             detail = patch.get("booking_control_result") or patch["booking_commit_result"]
-            return _error(runtime, detail.get("code", detail["status"]), "Recheck the pending proposal.")
+            message = _error(runtime, detail.get("code", detail["status"]), "Recheck the pending proposal.")
+            return Command(update={**patch, "messages": [message]})
         outcome = PendingOutcome.model_validate(patch["pending_outcome"])
         logger.info("pending_decided", extra={
             "user_id": str(user.id), "turn_id": context.turn_id, "thread_id": context.thread_id,

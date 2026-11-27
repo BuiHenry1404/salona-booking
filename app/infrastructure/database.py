@@ -92,6 +92,10 @@ async def ensure_indexes(db: AsyncIOMotorDatabase) -> None:
     proposals = db["proposals"]
     await proposals.create_index([("user_id", 1), ("thread_id", 1), ("status", 1), ("expires_at", 1)])
     await proposals.create_index(
+        [("user_id", 1), ("thread_id", 1), ("recovery.commit_turn_id", 1)],
+        unique=True, name="uniq_proposal_commit_turn", partialFilterExpression={"recovery.commit_turn_id": {"$type": "string"}},
+    )
+    await proposals.create_index(
         "assembly_key", unique=True, name="uniq_proposal_assembly",
         partialFilterExpression={"assembly_key": {"$type": "string"}},
     )

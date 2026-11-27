@@ -42,6 +42,10 @@ class ProposalRepository:
             {"$set": {"status": "expired", "updated_at": now}},
         )
 
+    async def by_commit_turn(self, user_id: str, *, thread_id: str, turn_id: str) -> Proposal | None:
+        doc = await self.collection.find_one({**_scope(user_id, thread_id), "recovery.commit_turn_id": turn_id})
+        return Proposal(**doc) if doc else None
+
     async def outstanding(self, user_id: str, *, thread_id: str) -> Proposal | None:
         doc = await self.collection.find_one(
             {**_scope(user_id, thread_id), "status": {"$in": ["pending", "approving"]}},

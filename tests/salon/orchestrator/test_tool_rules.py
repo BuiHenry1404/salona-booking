@@ -281,15 +281,14 @@ async def test_unknown_tool_name_is_left_to_the_tool_node(test_db):
 # ---------------------------------------------------------------------------
 
 
-async def _orchestrator_turn(db, user, model, *, question, known=None):
+async def _orchestrator_turn(db, user, model, *, question, known=None, initial_state=None, holder=None):
     """Một lượt Orchestrator tối giản: tool thật + ToolRulesMiddleware."""
     asked_at = now_utc() + timedelta(seconds=5)
     turn_id = uuid.uuid4().hex
     ledger = TurnLedger(db)
     await ledger.start(turn_id=turn_id, user_id=str(user.id), thread_id=THREAD_ID,
                        asked_at=asked_at, kind="typed")
-    holder = SnapshotHolder(db, user, asked_at=asked_at, thread_id=THREAD_ID,
-                            services=Ledger(known))
+    holder = holder or SnapshotHolder(db, user, asked_at=asked_at, thread_id=THREAD_ID, services=Ledger(known))
     before = await holder.current()
     agent = create_agent(
         model=model, tools=make_orchestrator_tools(db, user, holder),
@@ -297,7 +296,7 @@ async def _orchestrator_turn(db, user, model, *, question, known=None):
         context_schema=SalonContext,
     )
     state = await agent.ainvoke(
-        {"messages": [HumanMessage(question)]},
+        {**(initial_state or {}), "messages": [HumanMessage(question)]},
         context=_context(user, asked_at=asked_at, turn_id=turn_id, question=question),
     )
     return state, holder, before, ledger, turn_id
@@ -434,3 +433,46 @@ async def test_typed_change_service_at_same_time_updates_collecting_intent(test_
     assert state["booking_intent"]["held"]["iso"] == tomorrow_at(15).isoformat()
     assert state["booking_control_result"]["decision"]["proposal_id"] == str(proposal.id)
     assert (await ledger.record(turn_id)).decision.change == "service"
+
+
+async def test_typed_cancel_change_checkpoints_rejection(test_db):
+    await default_hours(test_db)
+    user = await a_user(test_db)
+    target = await AppointmentService(test_db).create(user, tomorrow_at(15), None)
+    proposal = await prepare_proposal(test_db, user, "cancel", tomorrow_at(15), thread_id=THREAD_ID, target=target)
+    model = scripted([tool_call("decide_pending", {**_DECIDE, "label": "change", "change": "time"}),
+                      AIMessage(content="Dạ")])
+    state, _, _, ledger, turn_id = await _orchestrator_turn(test_db, user, model, question="Đổi giờ nhé")
+    assert _error_code(_tool_messages(state)[0]) == "invalid_action_for_proposal"
+    assert state["booking_control_result"] == {"status": "rejected", "code": "invalid_action_for_proposal"}
+    assert not state.get("pending_decided") and not state.get("pending_outcome")
+    assert (await ledger.record(turn_id)).decision is None
+    assert (await ProposalService(test_db).get(user, str(proposal.id), thread_id=THREAD_ID)).status == "pending"
+
+
+@pytest.mark.parametrize("stale", [True, False], ids=["stale", "invariant_conflict"])
+async def test_typed_stale_and_conflict_persist_error_state(test_db, stale):
+    await default_hours(test_db)
+    user = await a_user(test_db)
+    proposal = await _pending(test_db, user)
+    holder = SnapshotHolder(test_db, user, asked_at=now_utc() + timedelta(seconds=5),
+                            thread_id=THREAD_ID, services=Ledger())
+    assert (await holder.current()).pending.id == str(proposal.id)
+    initial = {}
+    if stale:
+        await ProposalService(test_db).reject(user, str(proposal.id), thread_id=THREAD_ID)
+    else:
+        initial["booking_intent"] = {"kind": "book", "held": None, "day": None, "service_wanted": False,
+                                     "service_ids": [], "next_requests": []}
+    model = scripted([tool_call("decide_pending", _DECIDE), AIMessage(content="Dạ")])
+    state, _, _, ledger, turn_id = await _orchestrator_turn(
+        test_db, user, model, question="Đồng ý", initial_state=initial, holder=holder)
+    if stale:
+        assert state["booking_control_result"] == {"status": "stale"}
+        assert _error_code(_tool_messages(state)[0]) == "stale"
+    else:
+        assert state["booking_commit_result"] == {"status": "rejected", "code": "proposal_invariant_conflict"}
+        assert _error_code(_tool_messages(state)[0]) == "proposal_invariant_conflict"
+        assert state["booking_intent"] == initial["booking_intent"]
+    assert (await ledger.record(turn_id)).decision is None
+    assert not state.get("pending_decided") and not state.get("pending_outcome")
