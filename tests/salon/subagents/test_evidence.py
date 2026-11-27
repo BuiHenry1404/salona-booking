@@ -209,3 +209,21 @@ async def test_explicit_24_hour_clock(test_db, monkeypatch):
     msg = await invoke(test_db, user, APPOINTMENT, "HOLD exact requested slot", model,
                        monkeypatch, question=f"Đặt lịch {at.date().isoformat()} lúc 10:00")
     assert [record["item"]["iso"] for record in msg.artifact["evidence"].values()] == [at.isoformat()]
+
+
+@pytest.mark.parametrize("question,days,hour,expected", [
+    ("Đặt cho chị ngày mai 10 giờ sáng được không?", 0, 10, True),
+    ("Dời lịch ngày mai từ 9 giờ sáng sang 10 giờ sáng", 0, 10, True),
+    ("Dời lịch ngày mai từ 9 giờ sáng sang 10 giờ sáng", 0, 9, False),
+    ("Dời lịch ngày mai từ 9 giờ sáng sang ngày kia 10 giờ sáng", 1, 10, True),
+    ("Dời lịch ngày mai từ 9 giờ sáng sang ngày kia 10 giờ sáng", 0, 10, False),
+    ("Đừng đặt ngày mai lúc 10 giờ sáng", 0, 10, False),
+])
+async def test_explicit_customer_destination(test_db, monkeypatch, question, days, hour, expected):
+    await default_hours(test_db)
+    user = await a_user(test_db)
+    at = tomorrow_at(hour) + timedelta(days=days)
+    model = scripted([tool_call("hold_slot", {"iso": at.isoformat()}), result(status="ok")])
+    msg = await invoke(test_db, user, APPOINTMENT, "HOLD exact requested slot", model,
+                       monkeypatch, question=question)
+    assert bool(msg.artifact["evidence"]) == expected

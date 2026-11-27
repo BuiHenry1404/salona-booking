@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import json
-import re
 from datetime import date, datetime, timedelta
 
 from langchain.tools import tool
@@ -12,6 +11,7 @@ from app.agents.salon.shared.text_scan import (
     scan_day_offsets,
     scan_times,
     scan_weekdays,
+    words,
 )
 from app.agents.salon.shared.timeparse import _to_24h
 from app.agents.salon.subagents.dispatch import RunContext
@@ -117,44 +117,71 @@ def _requested_days(phrase: str, today: date) -> set[date] | None:
         iso, _ = resolve_day(today, day=None, weekday=weekday, day_offset=None, next_week=next_week)
         if iso:
             days.add(date.fromisoformat(iso))
-    for iso in re.findall(r"\b\d{4}-\d{2}-\d{2}\b", phrase):
-        try:
-            days.add(date.fromisoformat(iso))
-        except ValueError:
-            return None
-    for d, m, y in re.findall(r"(?<!\d)(\d{1,2})/(\d{1,2})(?:/(\d{4}))?(?!\d)", phrase):
-        try:
-            days.add(date(int(y or today.year), int(m), int(d)))
-        except ValueError:
-            return None
+    # Keep date separators while discarding the surrounding text and punctuation.
+    numeric = "".join(c if c in "0123456789-/" else " " for c in phrase)
+    for token in numeric.split():
+        if "/" in token:
+            pieces = token.split("/")
+            if len(pieces) not in {2, 3} or not all(piece.isdigit() for piece in pieces):
+                continue
+            d, m = pieces[:2]
+            year = int(pieces[2]) if len(pieces) == 3 else today.year
+            try:
+                days.add(date(year, int(m), int(d)))
+            except ValueError:
+                return None
+        elif len(token) == 10 and token.count("-") == 2:
+            try:
+                days.add(date.fromisoformat(token))
+            except ValueError:
+                return None
     return days
 
 
+def _split_at(phrase: str, separators: set[str]) -> list[str]:
+    """Split at whole words while retaining numeric clock and date separators."""
+    parts = [[]]
+    for word in phrase.split():
+        if word in separators or word.strip(".,;:!?").casefold() in separators:
+            parts.append([])
+        else:
+            parts[-1].append(word)
+    return [" ".join(part) for part in parts]
+
+
 def _requested_slot(at: datetime, ctx: RunContext) -> bool:
-    # Distinct requests may share a day. Do not combine one request's clock
-    # with another request's day, or silently choose between alternatives.
+    # Operation intent comes from the parent's explicit HOLD instruction.
+    # Ground the selected clock in the destination, preserving a shared date.
     phrase = ctx.question.casefold()
-    if re.search(r"\b(hay|hoặc|hoac)\b", phrase):
+    if {"hay", "hoặc", "hoac"}.intersection(words(phrase)):
         return False
-    if re.search(r"\b(dời|đổi|chuyển)\b", phrase):
-        phrase = re.split(r"\b(?:sang|thành|tới)\b", phrase)[-1]
     today = ctx.today or to_local(now_utc()).date()
     shared_days = _requested_days(phrase, today)
     if shared_days is None:
         return False
-    parts = re.split(r"\s+(?:và|va|rồi|với)\s+|[;,]", phrase)
+    destination = _split_at(phrase, {"sang", "thành", "tới"})[-1]
+    destination_days = _requested_days(destination, today)
+    if destination_days is None:
+        return False
+    parts = _split_at(destination.replace(";", " ; ").replace(",", " , "),
+                      {"và", "va", "rồi", "với", ",", ";"})
     for part in parts:
-        days = _requested_days(part, today) or shared_days
+        days = _requested_days(part, today) or destination_days or shared_days
         if not days and ctx.known_day and not scan_weekdays(phrase):
             days = {ctx.known_day}
         if days != {at.date()} or any(at.weekday() != w for w in scan_weekdays(part)):
             continue
         clocks = scan_times(part)
-        if len(clocks) != 1 or re.search(r"\b(?:không|khong|đừng|dung)\b", part):
+        if len(clocks) != 1:
+            continue
+        # A trailing polite question leaves the preceding selection intact.
+        tokens = strip_diacritics(" ".join(words(part))).removesuffix(" duoc khong").split()
+        if "khong" in tokens or "đừng" in words(part):
             continue
         hour, period, minute = clocks[0]
         resolved = _to_24h(hour, strip_diacritics(period) if period else None)
-        if resolved is None and re.search(r"(?<!\d)\d{1,2}:\d{2}(?!\d)", part):
+        clock_text = f"{hour}:{minute or 0:02d}"
+        if resolved is None and clock_text in (word.strip(".,;!?").lstrip("0") for word in part.split()):
             resolved = hour
         if (at.hour, at.minute) == (resolved, minute or 0):
             return True
@@ -231,16 +258,17 @@ def make_appointment_tools(ctx: RunContext) -> list[BaseTool]:
     async def resolve_target(selected_iso: str | None = None,
                              selection_quote: str | None = None) -> str:
         """Resolve a cancellation or move. For a specific target quote the customer's time words."""
-        if not re.search(r"\b(cancel(?:lation)?|move|reschedule)\b", ctx.request, re.I):
+        instruction = set(words(ctx.request))
+        if instruction.isdisjoint({"cancel", "cancellation", "move", "reschedule"}):
             return _dumps({"error": "target_not_requested"})
         upcoming = await appointments.upcoming_for(user)
         if selection_quote and selection_quote.casefold() not in ctx.question.casefold():
             return _dumps({"error": "unknown_selection"})
         phrase = ctx.question
-        if "cancel" not in ctx.request.lower():
+        if instruction.isdisjoint({"cancel", "cancellation"}):
             # A move can name both the original booking and its destination.
             # Only the source portion identifies which appointment should move.
-            phrase = re.split(r"\b(?:sang|thành|tới)\b", phrase, maxsplit=1, flags=re.I)[0]
+            phrase = _split_at(phrase, {"sang", "thành", "tới"})[0]
         upcoming = _matching_appointments(upcoming, phrase, ctx.today or to_local(now_utc()).date())
         if selected_iso:
             try:
@@ -259,8 +287,8 @@ def make_appointment_tools(ctx: RunContext) -> list[BaseTool]:
     @tool
     async def hold_slot(iso: str, replaces_appointment_id: str | None = None) -> str:
         """Validate the exact requested moment for booking or moving."""
-        instruction = ctx.request.strip()
-        if not re.match(r"^hold\b", instruction, re.I) or re.search(r"\bor\b", instruction, re.I):
+        instruction = words(ctx.request)
+        if instruction[:1] != ["hold"] or "or" in instruction:
             return _dumps({"error": "explicit_hold_required"})
         try:
             at = datetime.fromisoformat(iso)
