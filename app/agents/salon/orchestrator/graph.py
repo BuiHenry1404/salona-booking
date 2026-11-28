@@ -116,6 +116,15 @@ def build_salon_graph(db: AsyncIOMotorDatabase, user: User, holder: SnapshotHold
         conflict = (state.get("booking_commit_result") or {}).get("code") == "proposal_invariant_conflict"
         if conflict or (record and record.decision.proposal_id != target):
             patch = {"booking_control_result": {"status": "rejected", "code": "proposal_invariant_conflict"}}
+            if record is None:
+                # A different live proposal fences replay. A fresh press still
+                # targets the consumed gate and ends stale if that target closed.
+                original = await proposals.get(user, target, thread_id=ctx.thread_id)
+                if original is None or original.status != "pending":
+                    patch = {"booking_control_result": {"status": "stale"}, "booking_commit_result": None}
+                    intent = state.get("booking_intent") or {}
+                    if original and original.status == "expired" and intent.get("blocked_by_proposal_id") == target:
+                        patch["booking_intent"] = None
         elif record:
             # The Mongo transaction won before this node checkpointed. Reconcile
             # restored its outcome and any promoted queue head at turn entry.

@@ -284,6 +284,8 @@ def button_reply(outcome: PendingOutcome, *, address: str, shop_phone: Optional[
     if outcome.outcome == "failed" and outcome.nearest and outcome.kind != "cancel":
         nearest = _spoken_list([short_label(moment, today) for moment in outcome.nearest], "hoặc")
         return _capitalized(FAILED_NEAREST_REPLY.format(at=at, nearest=nearest, address=address))
+    if outcome.outcome == "failed" and outcome.reason == "slot_taken" and outcome.kind != "cancel":
+        return _capitalized(FAILED_NEAREST_LEAD.format(at=at) + f" {address} nhắn em giờ khác nhé.")
     if outcome.outcome in ("failed", "not_approvable"):
         return _capitalized(_failed(at, address=address, shop_phone=shop_phone))
     return _capitalized(GENERIC_FALLBACK.format(address=address))

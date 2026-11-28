@@ -479,3 +479,62 @@ async def test_reentered_server_turn_keeps_its_successful_commit_fence(harness):
     assert state["booking_intent"] == first["booking_intent"] and state["booking_intent"]
     assert state["booking_commit_result"] == first["booking_commit_result"]
     assert [m.text for m in state["messages"] if isinstance(m, HumanMessage)] == [ctx.question]
+
+
+async def test_direct_slot_conflict_without_alternatives_keeps_collecting(test_db, harness, monkeypatch):
+    from app.core.config import settings
+    from app.services.appointment import AppointmentService
+    from app.services.shop import ShopService
+    from tests.salon.subagents import tomorrow_at
+
+    user, model, build = harness
+    await ShopService(test_db).set_hours("15:00", "16:00", [])
+    await _pending(test_db, user)
+    gate = await prepare(build)
+    other = await a_user(test_db, phone="0987654321")
+    await AppointmentService(test_db).create(other, tomorrow_at(15), None)
+    monkeypatch.setattr(settings, "shop_phone", "0901111222")
+
+    graph, ctx = await build("full-day", kind="button")
+    state = await graph.ainvoke(resume(gate, "approve"), CONFIG, context=ctx)
+    assert state["pending_outcome"]["reason"] == "slot_taken"
+    assert state["pending_outcome"]["nearest"] == []
+    assert state["booking_intent"]["status"] == "collecting" and state["booking_intent"]["asks"] == ["time"]
+    assert state["booking_intent"]["held"] is None and (await graph.aget_state(CONFIG)).next == ()
+    reply = state["messages"][-1].text
+    assert "vừa có người đặt mất rồi" in reply and "giờ khác" in reply
+    assert "Còn trống" not in reply and settings.shop_phone not in reply
+    assert model.calls == [] and await test_db.appointments.count_documents({}) == 1
+
+
+@pytest.mark.parametrize("closed", ["expired", "rejected"])
+async def test_fresh_button_on_closed_proposal_ends_without_adopting_replacement(test_db, harness, closed):
+    from bson import ObjectId
+
+    from app.agents.salon.booking.lifecycle import prepare_proposal
+    from tests.salon.booking.test_lifecycle import active, request
+    from tests.salon.subagents import seed_services
+
+    user, model, build = harness
+    await seed_services(test_db)
+    graph, ctx = await build("park-queue")
+    holder = SnapshotHolder(test_db, user, asked_at=ctx.asked_at, thread_id=THREAD_ID, services=TurnLedger(test_db))
+    first = await prepare_proposal(active(request("first", 10), request("queued", 14)), db=test_db, user=user,
+                                   thread_id=THREAD_ID, holder=holder, asked_at=ctx.asked_at)
+    await graph.aupdate_state(CONFIG, first, as_node="orchestrator")
+    gate = await prepare(build)
+    original = ObjectId(gate.value["proposal_id"])
+    changes = {"expires_at": now_utc()} if closed == "expired" else {"status": "rejected"}
+    await test_db.proposals.update_one({"_id": original}, {"$set": changes})
+    replacement = await _pending(test_db, user, hour=17)
+    before = await test_db.proposals.find_one({"_id": replacement.id})
+
+    graph, ctx = await build("fresh-stale-button", kind="button")
+    state = await graph.ainvoke(resume(gate, "approve"), CONFIG, context=ctx)
+    assert state["booking_control_result"] == {"status": "stale"}
+    assert state["proposal_interrupt_payload"] is None
+    assert (await graph.aget_state(CONFIG)).next == ()
+    if closed == "expired":
+        assert state["booking_intent"] is None
+    assert await test_db.proposals.find_one({"_id": replacement.id}) == before
+    assert await test_db.appointments.count_documents({}) == 0 and model.calls == []
