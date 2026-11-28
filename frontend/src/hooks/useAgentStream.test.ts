@@ -9,6 +9,7 @@ import { useAgentStream } from "./useAgentStream";
 class FakeSocket {
   handlers = new Map<string, Set<(data?: unknown) => void>>();
   emitted: Array<{ event: string; data: unknown }> = [];
+  opens: Array<{ data: unknown; ack: (scope: unknown) => void }> = [];
   connected = true;
 
   on(event: string, handler: (data?: unknown) => void) {
@@ -24,7 +25,11 @@ class FakeSocket {
     }
     this.handlers.get(event)?.delete(handler);
   }
-  emit(event: string, data: unknown) {
+  emit(event: string, data: unknown, ack?: (scope: unknown) => void) {
+    if (event === "open_thread" && ack) {
+      this.opens.push({ data, ack });
+      return;
+    }
     this.emitted.push({ event, data });
   }
   fire(event: string, data?: unknown) {
@@ -106,6 +111,29 @@ function reconnect() {
 }
 
 describe("useAgentStream", () => {
+  it("opens an owned proposal card without sending a customer message", () => {
+    const { result } = renderHook(() => useAgentStream());
+    const gate = { id: "opened-gate", value: booking };
+    expect(socket.opens[0].data).toEqual({});
+    act(() => socket.opens[0].ack({ thread_id: "owned", thread_day: "2026-11-28", interrupt: gate }));
+    expect(result.current.interrupt).toEqual(gate);
+    expect(result.current.messages).toEqual([]);
+    expect(socket.emitted).toEqual([]);
+    act(() => result.current.confirm("reject", gate.id));
+    expect(socket.emitted[0]).toMatchObject({event: "confirm_proposal", data: {
+      thread_id: "owned", interrupt_id: "opened-gate", action: "reject",
+    }});
+  });
+
+  it("ignores a delayed open reply when a newer input has already completed", () => {
+    const { result } = renderHook(() => useAgentStream());
+    const open = socket.opens[0];
+    act(() => result.current.send("chào"));
+    complete("Chào chị", { interrupt: { id: "new", value: booking } });
+    act(() => open.ack({ thread_id: "owned", interrupt: { id: "old", value: booking } }));
+    expect(result.current.interrupt?.id).toBe("new");
+  });
+
   it("A. send online: thêm bong bóng khách, emit đúng payload, phase thinking", () => {
     const { result } = renderHook(() => useAgentStream());
     act(() => result.current.send("mai 3h được không con"));

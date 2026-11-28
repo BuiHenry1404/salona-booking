@@ -13,19 +13,34 @@ from app.core.config import settings
 from app.infrastructure.database import PROPOSAL_INDEXES, ensure_proposal_indexes
 
 
+async def _owned(db, user_id, thread, *, session=None):
+    if not isinstance(thread, str) or not ObjectId.is_valid(thread):
+        return False
+    return await db.conversation_threads.find_one(
+        {"_id": ObjectId(thread), "user_id": user_id}, {"_id": 1}, session=session)
+
+
 async def _origin(db, doc, *, session=None):
     rows = await db.salon_turns.find({
         "user_id": doc["user_id"],
         "facts": {"$elemMatch": {"kind": "proposal", "proposal_id": str(doc["_id"])}},
     }, {"thread_id": 1}, session=session).limit(2).to_list(2)
-    if len(rows) == 1:
-        thread = rows[0].get("thread_id")
-        if isinstance(thread, str) and ObjectId.is_valid(thread):
-            owned = await db.conversation_threads.find_one(
-                {"_id": ObjectId(thread), "user_id": doc["user_id"]}, {"_id": 1}, session=session)
-            if owned:
-                return thread
+    if len(rows) == 1 and await _owned(db, doc["user_id"], rows[0].get("thread_id"), session=session):
+        return rows[0]["thread_id"]
     return None
+
+
+async def _validate_scope(db, doc, *, session=None):
+    thread = doc["thread_id"]
+    if not await _owned(db, doc["user_id"], thread, session=session):
+        raise ValueError(f"Legacy proposal {doc['_id']} has an unowned or invalid thread {thread}")
+    origin = await _origin(db, doc, session=session)
+    if origin is not None and origin != thread:
+        raise ValueError(f"Legacy proposal {doc['_id']} thread {thread} contradicts owned origin {origin}")
+
+
+def _server_options(index):
+    return {k: v for k, v in index.items() if k not in {"v", "ns", "background"}}
 
 
 async def _check_indexes(db, *, required=False):
@@ -36,20 +51,56 @@ async def _check_indexes(db, *, required=False):
         definition["key"] = list(definition["key"].items())
         found = actual.get(name)
         if found is None:
+            alias = next((other for other, index in actual.items() if _server_options(index) == definition), None)
+            if alias:
+                raise ValueError(f"{db.name}.proposals index {name} already exists under name {alias}")
             state = "missing"
         else:
             # Mongo supplies its own index version. Compare all behavioral options,
             # including ordered keys, uniqueness, partial filters and any unexpected TTL.
-            options = {k: v for k, v in found.items() if k not in {"v", "ns", "background"}}
+            options = _server_options(found)
             state = "verified" if options == definition else "mismatch"
         print(f"{db.name}.proposals {name}={state} expected={json.dumps(definition)}")
         if state == "mismatch" or (required and state == "missing"):
             raise ValueError(f"{db.name}.proposals index {name}: {state}; actual={found}")
 
 
+async def _check_unique_keys(db, updates):
+    conflict = False
+    for model in PROPOSAL_INDEXES:
+        index = model.document
+        if not index.get("unique") or index["name"] == "uniq_pending_proposal_per_thread":
+            continue
+        # Mongo treats absent compound components as null. Name group fields
+        # by position because indexed paths can include dots.
+        key = {f"k{i}": {"$ifNull": [f"${path}", None]} for i, path in enumerate(index["key"])}
+        pipeline = [{"$match": index["partialFilterExpression"]},
+                    {"$group": {"_id": key, "ids": {"$push": "$_id"}, "count": {"$sum": 1}}},
+                    {"$match": {"count": {"$gt": 1}}}]
+        async for group in db.proposals.aggregate(pipeline, allowDiskUse=True):
+            print(f"{db.name}.proposals {index['name']} conflict={group}")
+            conflict = True
+    # A backfill changes the compound recovery key even when all current keys are unique.
+    for group in updates:
+        for doc, patch in group:
+            receipt = (doc.get("recovery") or {}).get("commit_turn_id")
+            if "thread_id" not in patch or not isinstance(receipt, str):
+                continue
+            others = await db.proposals.distinct("_id", {
+                "user_id": doc["user_id"], "thread_id": patch["thread_id"], "recovery.commit_turn_id": receipt})
+            if others:
+                print(f"{db.name}.proposals uniq_proposal_commit_turn projected conflict "
+                      f"user={doc['user_id']} thread={patch['thread_id']} commit={receipt} ids={[doc['_id'], *others]}")
+                conflict = True
+    if conflict:
+        raise ValueError("Proposal unique index conflicts require manual resolution before migration")
+
+
 async def _write_group(db, group, origins, now):
     async def write(session):
         for doc, patch in group:
+            if doc.get("thread_id") and not isinstance(doc.get("assembly_key"), str):
+                await _validate_scope(db, doc, session=session)
             if doc["_id"] in origins and await _origin(db, doc, session=session) != origins[doc["_id"]]:
                 raise RuntimeError("Proposal origin changed during migration; rerun after draining writers")
             if "thread_id" in patch and doc["expires_at"] <= now_utc():
@@ -75,6 +126,8 @@ async def migrate(db, *, apply=False):
     counts["skip"] = await db.proposals.count_documents({"status": {"$ne": "pending"}})
     async for doc in db.proposals.find({"status": "pending"}):
         legacy = not isinstance(doc.get("assembly_key"), str)
+        if legacy and doc.get("thread_id"):
+            await _validate_scope(db, doc)
         expiry = doc.get("expires_at")
         if legacy and (not isinstance(expiry, datetime) or expiry <= now):
             updates.append([(doc, {"status": "expired"})])
@@ -104,6 +157,7 @@ async def migrate(db, *, apply=False):
         else:
             counts["skip"] += 1
 
+    await _check_unique_keys(db, updates)
     for group in updates:
         if apply:
             # Expire all conflicting legacy rows atomically, including on a retry after a crash.

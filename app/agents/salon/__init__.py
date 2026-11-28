@@ -5,7 +5,8 @@ from app.agents.salon.turn.run import (
     TURN_ERROR_MESSAGE,
     ButtonReply,
     ResumeAction,
+    open_booking_thread,
     run_turn,
 )
 
-__all__ = ["AgentEvent", "ButtonReply", "ResumeAction", "TURN_ERROR_MESSAGE", "run_turn"]
+__all__ = ["AgentEvent", "ButtonReply", "ResumeAction", "TURN_ERROR_MESSAGE", "open_booking_thread", "run_turn"]

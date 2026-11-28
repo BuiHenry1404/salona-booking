@@ -75,7 +75,7 @@ class Settings(BaseSettings):
     orch_llm_calls_per_user_per_hour: int = 150
     orch_ledger_ttl_days: int = 7
 
-    # Gói agent mới (app/agents/salon/) — trần theo lượt, hết hạn phiên, tóm tắt
+    # Gói agent mới (app/agents/salon/) — trần theo lượt, tóm tắt
     # hội thoại dài, và bộ nhớ dài hạn (spec §12, giá trị do plan chọn).
     salon_model_calls_per_turn: int = 10
     salon_tool_calls_per_turn: int = 12
@@ -111,6 +111,14 @@ class Settings(BaseSettings):
             origins = [origin.strip() for origin in v.split(",") if origin.strip()]
             return origins
         return v if isinstance(v, list) else [str(v)]
+
+    @model_validator(mode="before")
+    @classmethod
+    def _ignore_retired_session_ttl(cls, values):
+        # Existing deployments may still carry this key in their strict dotenv file.
+        if isinstance(values, dict):
+            return {key: value for key, value in values.items() if key.lower() != "salon_session_ttl_minutes"}
+        return values
 
     @model_validator(mode="after")
     def _summary_keep_covers_a_turn(self):

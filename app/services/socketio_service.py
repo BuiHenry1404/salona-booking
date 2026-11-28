@@ -5,7 +5,13 @@ from uuid import uuid4
 import socketio
 from motor.motor_asyncio import AsyncIOMotorDatabase
 
-from app.agents.salon import TURN_ERROR_MESSAGE, ButtonReply, ResumeAction, run_turn
+from app.agents.salon import (
+    TURN_ERROR_MESSAGE,
+    ButtonReply,
+    ResumeAction,
+    open_booking_thread,
+    run_turn,
+)
 from app.core.config import settings
 from app.core.logging import get_logger
 from app.core.security import verify_token
@@ -51,6 +57,16 @@ class SocketIOService:
         @self.sio.event
         async def disconnect(sid):
             self.sid_to_user.pop(sid, None)
+
+        @self.sio.event
+        async def open_thread(sid, data):
+            user_id = self.sid_to_user.get(sid)
+            user = await self.auth_service.get_user_by_id(user_id) if user_id else None
+            if not user or not user.is_active:
+                return {"error": "unauthorized"}
+            if not isinstance(data, dict):
+                return {"error": "invalid_request"}
+            return await open_booking_thread(self.db, user, thread_id=data.get("thread_id"))
 
         @self.sio.event
         async def send_message(sid, data):

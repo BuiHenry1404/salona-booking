@@ -18,7 +18,7 @@ turn's facts rebuilt by hand in minimal form, run through `build_plan` +
              — `DecisionFact` + `pending_outcome` (marks the pending decided)
   `pending`  {"at", "kind"?, "services"?} — the snapshot's pending proposal
   `upcoming` [{"at", "services"?}]       — the customer's upcoming appointments
-  `session`  {"fields", "options"?, "opened_this_turn"?} — appointment session
+  `session`  {"fields", "options"?, "opened_this_turn"?} — recorded historical context
   `address`  the context block's address (default "chị Lan")
   `customer_times` ["HH:MM"] — times the customer just said (only the times
              are kept, spoken by `format_vi_hhmm`; never the customer's text)
@@ -97,8 +97,6 @@ def results_of(case: dict) -> TurnResults:
                                   nearest=[m(n) for n in d.get("nearest", [])],
                                   service_ids=d.get("services", []))
     pending = turn.get("pending")
-    # Historical benchmark options represent actual free-slot results from this turn.
-    facts += [time_fact("free", m(option)) for option in turn.get("session", {}).get("options", [])]
     now = datetime(today.year, today.month, today.day, 10, 0, tzinfo=TZ)
     snapshot = TurnSnapshot(
         now_local=now, today=today, calendar_14d=[],

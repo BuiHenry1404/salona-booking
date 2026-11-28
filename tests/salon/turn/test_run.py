@@ -1753,3 +1753,120 @@ async def test_collecting_intent_survives_a_mongo_saver_restart(test_db, monkeyp
         done = completed(await turn(test_db, user, "4 giờ chiều đi em"))
         assert done["proposal"]["when_spoken"] == S16
         assert done["interrupt"]["value"]["proposal_id"] == done["proposal"]["id"]
+
+
+@pytest.mark.parametrize("first_input", ["text", "legacy-button"])
+async def test_authenticated_open_races_first_input_on_same_gate(test_db, monkeypatch, first_input):
+    from langgraph.graph.state import CompiledStateGraph
+
+    from app.services.socketio_service import SocketIOService
+
+    await default_hours(test_db)
+    owner = await a_user(test_db)
+    other = await a_user(test_db, phone="0987654321")
+    p = await a_proposal(test_db, owner)
+    await test_db.proposals.update_one({"_id": p.id}, {"$unset": {"assembly_key": "", "recovery": "", "intent_id": ""}})
+    svc = SocketIOService(test_db)
+    svc.sid_to_user = {"owner-sid": str(owner.id), "other-sid": str(other.id)}
+    open_thread = svc.sio.handlers["/"]["open_thread"]
+    assert (await open_thread("unconnected", {}))["error"] == "unauthorized"
+    assert (await open_thread("other-sid", {"thread_id": p.thread_id}))["error"] == "invalid_thread"
+    assert (await open_thread("other-sid", {}))["thread_id"] is None
+    assert await test_db.conversation_threads.count_documents({}) == 1
+    before = await test_db.conversation_threads.find_one({})
+    model = orchestrator(monkeypatch, [outcome("Dạ em chào chị.")] if first_input == "text" else [])
+    original = CompiledStateGraph.ainvoke
+    started, release = asyncio.Event(), asyncio.Event()
+
+    async def pause_prepare(self, input, *args, **kwargs):
+        if input == {"prepare_only": True}:
+            started.set()
+            await release.wait()
+        return await original(self, input, *args, **kwargs)
+
+    monkeypatch.setattr(CompiledStateGraph, "ainvoke", pause_prepare)
+    opening = asyncio.create_task(open_thread("owner-sid", {}))
+    await asyncio.wait_for(started.wait(), 5)
+    assert not model.calls
+    assert before == await test_db.conversation_threads.find_one({})
+    for name in ("salon_turns", "conversations", "rate_limits", "appointments"):
+        assert not await test_db[name].count_documents({})
+    repeat = asyncio.create_task(open_thread("owner-sid", {"thread_id": p.thread_id}))
+    request = "Chào em" if first_input == "text" else ButtonReply(str(p.id), "no")
+    write = asyncio.create_task(keyed(test_db, owner, request, "simultaneous-first"))
+    try:
+        await wait_until(lambda: bool(run_module._RUNNING))
+    finally:
+        release.set()
+    opened, reopened, events = await asyncio.gather(opening, repeat, write)
+    assert opened == reopened
+    assert opened["thread_id"] == p.thread_id and opened["proposal"]["id"] == str(p.id)
+    gate = opened["interrupt"]
+    assert gate["value"]["proposal_id"] == str(p.id)
+    record, = await ledger_rows(test_db, owner)
+    assert record["bound_interrupt_id"] == gate["id"] and record["dispatch_mode"] == "resume"
+    done = completed(events)
+    assert [m.content for m in await thread_messages(test_db, owner) if isinstance(m, HumanMessage)] == [
+        "Chào em" if first_input == "text" else "Từ chối"]
+    assert done["interrupt"] == (await open_thread("owner-sid", {}))["interrupt"]
+    assert len(model.calls) == int(first_input == "text")
+    assert not await test_db.appointments.count_documents({})
+
+
+async def test_authenticated_open_only_prepares_migrated_interrupt(test_db, monkeypatch):
+    from app.services.socketio_service import SocketIOService
+
+    await default_hours(test_db)
+    user = await a_user(test_db)
+    p = await a_proposal(test_db, user)
+    await test_db.proposals.update_one({"_id": p.id}, {"$unset": {"assembly_key": "", "recovery": "", "intent_id": ""}})
+    model = orchestrator(monkeypatch, [])
+    svc = SocketIOService(test_db)
+    svc.sid_to_user = {"s": str(user.id)}
+    op = svc.sio.handlers["/"]["open_thread"]
+    before = await test_db.conversation_threads.find_one({})
+    gate = await op("s", {})
+    config = {"configurable": {"thread_id": p.thread_id}}
+    snapshot = await checkpoint.get_checkpointer().aget_tuple(config)
+    assert snapshot and gate["interrupt"]["value"]["proposal_id"] == str(p.id)
+    assert not snapshot.checkpoint["channel_values"].get("messages")
+    assert not snapshot.checkpoint["channel_values"].get("last_customer_at")
+    assert await op("s", {}) == gate
+    assert (await checkpoint.get_checkpointer().aget_tuple(config)).config == snapshot.config
+    assert before == await test_db.conversation_threads.find_one({})
+    for name in ("salon_turns", "conversations", "rate_limits", "appointments"):
+        assert not await test_db[name].count_documents({})
+    assert (await test_db.proposals.find_one({"_id": p.id}))["status"] == "pending"
+    assert not model.calls
+
+
+async def test_open_waits_for_first_writer_before_reading_its_successor_gate(test_db, monkeypatch):
+    await default_hours(test_db)
+    user = await a_user(test_db)
+    p = await a_proposal(test_db, user)
+    await test_db.proposals.update_one({"_id": p.id}, {"$unset": {"assembly_key": "", "recovery": "", "intent_id": ""}})
+    model = orchestrator(monkeypatch, [outcome("Dạ em chào chị.")])
+    started, release = asyncio.Event(), asyncio.Event()
+    respond = type(model)._anext
+
+    async def held_reply(self, messages):
+        started.set()
+        await release.wait()
+        return await respond(self, messages)
+
+    monkeypatch.setattr(type(model), "_anext", held_reply)
+    writer = asyncio.create_task(keyed(test_db, user, "Chào em", "first-text"))
+    await asyncio.wait_for(started.wait(), 5)
+    opening = asyncio.create_task(run_module.open_booking_thread(test_db, user, thread_id=p.thread_id))
+    try:
+        await wait_until(lambda: run_module._THREAD_LOCKS[p.thread_id].locked()
+                         if p.thread_id in run_module._THREAD_LOCKS else False)
+        assert not opening.done()
+    finally:
+        release.set()
+    events, opened = await asyncio.gather(writer, opening)
+    done = completed(events)
+    assert opened["interrupt"] == done["interrupt"]
+    row, = await ledger_rows(test_db, user)
+    assert opened["interrupt"]["id"] != row["bound_interrupt_id"]
+    assert len(model.calls) == 1

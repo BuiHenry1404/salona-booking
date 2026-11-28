@@ -530,8 +530,9 @@
         "services": [{"id": "nail-son-gel", "identified": true, "asked_price": true}],
         "session": {"fields": ["time"], "options": ["+1 08:00", "+1 11:00", "+1 12:00"]}
       },
-      "label": "ok",
-      "note": "Constructed (residual R4): the live5b-t3 turn answered with the price and the waiting time question asked again."
+      "label": "bad",
+      "codes": ["unknown_time"],
+      "note": "Constructed from live5b-t3. Only the price was checked this turn. The times repeated from the earlier waiting question have no current availability evidence."
     },
     {
       "id": "task2-machine-price-raw-digits",

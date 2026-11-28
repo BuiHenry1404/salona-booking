@@ -232,9 +232,10 @@ ghi nhận phiên bản backend/frontend đang chạy và tên DB từ cấu hì
    ghi session. Operator ghi giờ UTC từ lần ghi cuối.
 2. Dùng shell trong môi trường triển khai và gán `BOOKING_DB` đúng tên DB nghiệp
    vụ vừa xác minh. Script yêu cầu tên DB rõ ràng và mặc định chỉ đọc. Từ host
-   nối Mongo replica set một node của Compose, dùng
-   `MONGO_URI='mongodb://localhost:27017/?directConnection=true'`; ở môi trường
-   có xác thực dùng URI đã cấp của môi trường đó.
+   nối Mongo replica set một node của Compose, đặt
+   `MONGO_URI=mongodb://localhost:27017/?directConnection=true` trong file `.env`
+   của thư mục đang chạy script. Container đọc thêm `/run/config/env.docker`.
+   Shell export không thay đổi URI. Môi trường có xác thực dùng URI được cấp.
 
    ```bash
    PYTHONPATH=. .venv/bin/python scripts/migrate_booking_proposals.py --db "${BOOKING_DB:?}"
@@ -245,11 +246,17 @@ ghi nhận phiên bản backend/frontend đang chạy và tên DB từ cấu hì
    `salon_turns` cùng user và cùng phần tử `facts` mang `kind=proposal` và
    `proposal_id` khớp. Đối chiếu `thread_id` với ObjectId trong
    `conversation_threads` cùng user. Không có origin, nhiều origin, sai chủ,
-   thread không tồn tại, hoặc đã quá hạn thì expire.
+   thread không tồn tại, hoặc đã quá hạn thì expire. Với Proposal legacy đã có
+   thread, scope phải thuộc user và nhất quán với origin xác minh được.
+   Nếu sai, dừng để operator đối chiếu và sửa dữ liệu trước khi chạy lại.
    Nếu nhiều legacy pending cùng đích, tất cả legacy trong nhóm expire cùng
    transaction. Khách có thể tạo yêu cầu mới. Khi nhóm có một Proposal native,
    giữ nguyên nó; nhiều native cạnh tranh thì dừng rollout để kiểm tra. Script
-   không ghi Appointment hay quyết định của khách.
+   không ghi Appointment hay quyết định của khách. Preflight kiểm mọi trạng thái
+   (kể cả terminal) để tìm assembly key chuỗi bị trùng và commit receipt chuỗi
+   bị trùng theo user/thread, kể cả trùng do backfill. Nếu trùng, dùng ID trong
+   báo cáo để xác minh và xử lý thủ công trước rollout. Index cùng định nghĩa
+   đang có tên vật lý khác cũng cần được xử lý trước khi chạy lại.
 3. Khi dry-run đúng target, operator chạy lại với `--apply`. Script kiểm
    `_id`, chủ sở hữu, trạng thái, scope, hạn và assembly key còn khớp lúc ghi;
    nếu có thay đổi, dừng, xác nhận worker đã drain rồi chạy lại. Sau normalize,
@@ -259,8 +266,12 @@ ghi nhận phiên bản backend/frontend đang chạy và tên DB từ cấu hì
 4. Bật backend mới với **cả** `complete.interrupt`, `complete.proposal` và
    adapter nút cũ. Trên client phiên bản cũ, tạo đề xuất, kiểm có nút và bấm
    Đồng ý. Đối chiếu đúng một Appointment và replay đúng kết quả. Với
-   Proposal backfill chưa có interrupt, lần mở qua lượt chat đầu chuẩn bị gate
-   trong cùng thread; nút hoặc tin nhắn sau đó đi qua resume.
+   Proposal backfill chưa có interrupt, mở màn chat bằng client mới khi chưa gửi
+   tin nhắn. Socket đã xác thực gửi `open_thread`, nhận `thread_id`, `thread_day`,
+   `interrupt` và `proposal` qua ack. Kiểm thẻ hiện ngay và mở lại vẫn cùng
+   interrupt. Mở chat không tiêu quota, tạo lượt, sửa giờ hoạt động hay ghi lựa chọn.
+   Khi có tin nhắn hoặc nút cũ tới đồng thời, hai đường dùng chung khóa thread.
+   Chỉ lượt thật của khách mới resume và ghi kết quả.
 5. Phát frontend mới sau phép thử client cũ. Nếu rollback frontend, giữ
    backend phát cả hai projection. Giữ adapter và projection đến hết cửa sổ
    rollback **và** khi không còn client cũ được hỗ trợ. Nếu cần rollback

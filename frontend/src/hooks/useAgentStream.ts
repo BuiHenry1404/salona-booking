@@ -86,6 +86,7 @@ export function useAgentStream() {
   const socketRef = useRef<Socket | null>(null);
   const scope = useRef<ThreadScope | null>(null);
   const active = useRef<{ request: Request; ordered: boolean } | null>(null);
+  const openGeneration = useRef(0);
   const processedTurns = useRef(new Set<string>());
   const queue = useRef<QueuedText[]>([]);
 
@@ -97,6 +98,7 @@ export function useAgentStream() {
 
   const startRequest = useCallback((socket: Socket, request: Request, ordered: boolean) => {
     // Ghi vào ref trước khi emit để lần bấm thứ hai không chờ React render.
+    openGeneration.current++;
     active.current = { request, ordered };
     beginTurn();
     socket.emit(request.event, request.payload);
@@ -138,6 +140,24 @@ export function useAgentStream() {
     socketRef.current = socket;
     setConnected(socket.connected);
 
+    let mounted = true;
+    const openThread = () => {
+      const generation = ++openGeneration.current;
+      const current = scope.current;
+      const keepThread = current && (current.day === vnDay(new Date())
+        || current.interrupt || current.needsReconciliation);
+      socket.emit("open_thread", keepThread ? { thread_id: current.threadId } : {}, (data: {
+        error?: string; thread_id: string | null; thread_day?: string; interrupt: BookingInterrupt | null;
+      }) => {
+        if (!mounted || generation !== openGeneration.current || !data || data.error) return;
+        scope.current = data.thread_id ? {
+          threadId: data.thread_id, day: data.thread_day, interrupt: data.interrupt, needsReconciliation: false,
+        } : null;
+        setInterrupt(data.interrupt);
+        setInterruptStale(false);
+      });
+    };
+
     const onConnect = () => {
       setConnected(true);
       setOffline(false);
@@ -146,12 +166,15 @@ export function useAgentStream() {
       if (request) {
         beginTurn();
         socket.emit(request.event, request.payload);
-      } else {
+      } else if (queue.current.length) {
         sendNext();
+      } else {
+        openThread();
       }
     };
 
     const onDisconnect = () => {
+      openGeneration.current++;
       setConnected(false);
       setOffline(true);
     };
@@ -251,7 +274,10 @@ export function useAgentStream() {
     ];
     handlers.forEach(([event, handler]) => socket.on(event, handler));
 
+    if (socket.connected) onConnect();
+
     return () => {
+      mounted = false;
       // Socket dùng chung với useShopStatus, nên chỉ gỡ đúng handler của mình.
       handlers.forEach(([event, handler]) => socket.off(event, handler));
       socketRef.current = null;

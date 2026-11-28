@@ -123,3 +123,75 @@ async def test_collision_preserves_new_writer_records(test_db):
     assert counts["conflict"] == counts["expire"] == counts["skip"] == 1
     assert await db.proposals.find_one({"_id": native}) == before
     assert (await db.proposals.find_one({"_id": legacy}))["status"] == "expired"
+
+
+async def test_unique_preflight_reports_all_conflicts_before_writes(test_db, capsys):
+    import pytest
+
+    from app.infrastructure.database import ensure_proposal_indexes
+
+    db = test_db
+    for name in ("uniq_proposal_assembly", "uniq_proposal_commit_turn"):
+        await db.proposals.drop_index(name)
+    try:
+        thread = str(ObjectId())
+        await db.conversation_threads.insert_one({"_id": ObjectId(thread), "user_id": "owner"})
+        await seed(db, "orphan")
+        for status in ("approved", "rejected"):
+            await seed(db, "owner", assembly_key="duplicate-assembly", thread_id=thread,
+                       recovery={"commit_turn_id": "duplicate-receipt"}, status=status)
+        await seed(db, "owner", ("owner", thread), recovery={"commit_turn_id": "future-collision"})
+        await seed(db, "owner", thread_id=thread, status="approved",
+                   recovery={"commit_turn_id": "future-collision"})
+        before = await db.proposals.find().to_list(None)
+        for apply in (False, True):
+            with pytest.raises(ValueError, match="unique"):
+                await migrate(db, apply=apply)
+            out = capsys.readouterr().out
+            assert all(key in out for key in ("duplicate-assembly", "duplicate-receipt", "future-collision"))
+            assert before == await db.proposals.find().to_list(None)
+    finally:
+        await db.proposals.delete_many({})
+        await ensure_proposal_indexes(db)
+
+
+async def test_equivalent_named_index_blocks_before_writes(test_db):
+    import pytest
+
+    from app.infrastructure.database import ensure_proposal_indexes
+
+    db = test_db
+    await db.proposals.drop_index("uniq_proposal_assembly")
+    await db.proposals.create_index("assembly_key", name="previous_name", unique=True,
+                                    partialFilterExpression={"assembly_key": {"$type": "string"}})
+    try:
+        target = await seed(db, "owner")
+        for apply in (False, True):
+            with pytest.raises(ValueError, match="previous_name"):
+                await migrate(db, apply=apply)
+            assert (await db.proposals.find_one({"_id": target}))["status"] == "pending"
+    finally:
+        await db.proposals.drop_index("previous_name")
+        await ensure_proposal_indexes(db)
+
+
+async def test_scoped_legacy_integrity_checked_before_mutations(test_db):
+    import pytest
+
+    db = test_db
+    def oid():
+        return str(ObjectId())
+
+    owned, other_owned, foreign = oid(), oid(), oid()
+    for thread, owner in ((owned, "u"), (other_owned, "u"), (foreign, "x")):
+        await db.conversation_threads.insert_one({"_id": ObjectId(thread), "user_id": owner})
+    await seed(db, "unrelated-orphan")
+    for current, origin in ((owned, other_owned), (foreign, None), (oid(), None), ("broken", None)):
+        origins = [("u", origin)] if origin else []
+        bad = await seed(db, "u", *origins, thread_id=current)
+        before = await db.proposals.find().to_list(None)
+        for apply in (False, True):
+            with pytest.raises(ValueError, match=str(bad)):
+                await migrate(db, apply=apply)
+            assert before == await db.proposals.find().to_list(None)
+        await db.proposals.delete_one({"_id": bad})
