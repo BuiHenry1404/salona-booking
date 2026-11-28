@@ -2,13 +2,12 @@
 from __future__ import annotations
 
 import json
-from datetime import date, datetime, timedelta
+from datetime import date, datetime
 
 from langchain.tools import tool
 from langchain_core.tools import BaseTool
 
 from app.agents.salon.shared.text_scan import (
-    scan_day_offsets,
     scan_times,
     scan_weekdays,
     split_sentences,
@@ -16,7 +15,12 @@ from app.agents.salon.shared.text_scan import (
 )
 from app.agents.salon.shared.timeparse import _to_24h
 from app.agents.salon.subagents.dispatch import RunContext
-from app.agents.salon.subagents.time_tool import parse_time, resolve_day
+from app.agents.salon.subagents.time_tool import (
+    bare_booking_hour,
+    hold_requested,
+    parse_time,
+    requested_days,
+)
 from app.core.clock import TZ, now_utc, to_local
 from app.core.config import settings
 from app.core.text import strip_diacritics
@@ -87,7 +91,7 @@ def _dumps(payload: dict) -> str:
 
 def _matching_appointments(upcoming: list[Appointment], phrase: str, today: date) -> list[Appointment]:
     clocks = scan_times(phrase)
-    days = _requested_days(phrase, today)
+    days = requested_days(phrase, today)
     weekdays = scan_weekdays(phrase)
     if days is None:
         return []
@@ -107,36 +111,6 @@ def _matching_appointments(upcoming: list[Appointment], phrase: str, today: date
                 and all(at.weekday() == weekday for weekday in weekdays))
 
     return [appt for appt in upcoming if matches(appt)]
-
-
-def _requested_days(phrase: str, today: date) -> set[date] | None:
-    """Dates explicitly identified in one customer phrase, in the salon timezone."""
-    days = {today + timedelta(days=n) for n in scan_day_offsets(phrase)}
-    bare = strip_diacritics(phrase.casefold())
-    next_week = True if "tuan sau" in bare else False if "tuan nay" in bare else None
-    for weekday in scan_weekdays(phrase):
-        iso, _ = resolve_day(today, day=None, weekday=weekday, day_offset=None, next_week=next_week)
-        if iso:
-            days.add(date.fromisoformat(iso))
-    # Keep date separators while discarding the surrounding text and punctuation.
-    numeric = "".join(c if c in "0123456789-/" else " " for c in phrase)
-    for token in numeric.split():
-        if "/" in token:
-            pieces = token.split("/")
-            if len(pieces) not in {2, 3} or not all(piece.isdigit() for piece in pieces):
-                continue
-            d, m = pieces[:2]
-            year = int(pieces[2]) if len(pieces) == 3 else today.year
-            try:
-                days.add(date(year, int(m), int(d)))
-            except ValueError:
-                return None
-        elif len(token) == 10 and token.count("-") == 2:
-            try:
-                days.add(date.fromisoformat(token))
-            except ValueError:
-                return None
-    return days
 
 
 _MOVE_SEPARATORS = {"sang", "thành", "tới"}
@@ -163,7 +137,7 @@ def _day_prefix(tokens: list[str], today: date) -> list[str]:
         return []
     first = strip_diacritics(tokens[0])
     length = 2 if first in {"ngay", "hom", "thu", "chu"} else 1
-    if not _requested_days(" ".join(tokens[:length]), today):
+    if not requested_days(" ".join(tokens[:length]), today):
         return []
     if strip_diacritics(" ".join(tokens[length:length + 2])) in {"tuan nay", "tuan sau"}:
         length += 2
@@ -307,13 +281,13 @@ def _move_source_days(source: str, today: date, *, complete_quote: bool = False)
         before = " ".join(prefix)
         if anchor is not None or token in {",", ";", "còn"} or scan_times(before):
             start = i + 1
-        elif token != "với" and _requested_days(before, today):
+        elif token != "với" and requested_days(before, today):
             return None  # either side of this conjunction could own the day
     clause = " ".join(tokens[start:])
     if "khong" in words(strip_diacritics(clause)):
         return None
-    days = _requested_days(clause, today)
-    if complete_quote and days != _requested_days(source, today):
+    days = requested_days(clause, today)
+    if complete_quote and days != requested_days(source, today):
         return None  # a discarded date makes a persisted fallback unsafe
     if anchor is not None or complete_quote or not days:
         return days
@@ -341,7 +315,7 @@ def _quoted_selection(phrase: str, quote: str, today: date) -> tuple[list[str], 
     source, destination = _move_sides(sentence, today)
     if destination == sentence:
         prefix = _day_prefix(_slot_tokens(sentence), today)
-        return _selected_parts(quote, sentence, today), _requested_days(" ".join(prefix), today)
+        return _selected_parts(quote, sentence, today), requested_days(" ".join(prefix), today)
 
     # A short quote identifies the immediate destination, optionally preceded
     # by its own [day] [lúc]. Other words between the two break the association.
@@ -366,7 +340,7 @@ def _day_touches_move_clock(part: str, today: date) -> bool:
     return False
 
 
-def _requested_slot(at: datetime, ctx: RunContext) -> bool:
+async def _requested_slot(at: datetime, ctx: RunContext) -> bool:
     # Operation intent comes from the parent's explicit HOLD instruction.
     # Ground the selected clock in the destination, preserving a shared date.
     phrase = ctx.question.casefold()
@@ -384,13 +358,13 @@ def _requested_slot(at: datetime, ctx: RunContext) -> bool:
         source, destination = _move_sides(phrase, today)
         parts = _selected_parts(None, destination, today)
         if destination == phrase:
-            fallback_days = _requested_days(phrase, today)
+            fallback_days = requested_days(phrase, today)
         else:
             fallback_days = _move_source_days(source, today)
             parts = [part for part in parts
-                     if not _requested_days(part, today) or _day_touches_move_clock(part, today)]
+                     if not requested_days(part, today) or _day_touches_move_clock(part, today)]
     for part in parts:
-        days = _requested_days(part, today)
+        days = requested_days(part, today)
         if days is None:
             continue
         days = days or fallback_days
@@ -409,9 +383,8 @@ def _requested_slot(at: datetime, ctx: RunContext) -> bool:
             continue
         hour, period, minute = clocks[0]
         resolved = _to_24h(hour, strip_diacritics(period) if period else None)
-        clock_text = f"{hour}:{minute or 0:02d}"
-        if resolved is None and clock_text in (word.strip(".,;!?").lstrip("0") for word in part.split()):
-            resolved = hour
+        if resolved is None and period is None:
+            resolved = await bare_booking_hour(ctx.db, part, at.date(), hour, minute or 0)
         if (at.hour, at.minute) == (resolved, minute or 0):
             return True
     return False
@@ -516,8 +489,7 @@ def make_appointment_tools(ctx: RunContext) -> list[BaseTool]:
     @tool
     async def hold_slot(iso: str, replaces_appointment_id: str | None = None) -> str:
         """Validate the exact requested moment for booking or moving."""
-        instruction = words(ctx.request)
-        if instruction[:1] != ["hold"] or "or" in instruction:
+        if not hold_requested(ctx.request):
             return _dumps({"error": "explicit_hold_required"})
         try:
             at = datetime.fromisoformat(iso)
@@ -526,7 +498,7 @@ def make_appointment_tools(ctx: RunContext) -> list[BaseTool]:
         if at.tzinfo is None or at <= now_utc():
             return _dumps({"error": "invalid_time"})
         local = to_local(at)
-        if not _requested_slot(local, ctx):
+        if not await _requested_slot(local, ctx):
             return _dumps({"error": "time_not_selected"})
         checked = json.loads(await find_free_slots(
             local.date().isoformat(), local.isoformat(), replaces_appointment_id))

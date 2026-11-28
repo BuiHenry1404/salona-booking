@@ -10,17 +10,25 @@ Quy ước thứ trong tuần: 0 = Thứ Hai .. 6 = Chủ Nhật — cùng quy �
 from __future__ import annotations
 
 import json
-from datetime import date, timedelta
+from datetime import date, datetime, time, timedelta
 from typing import Any, Literal, Optional
 
 from langchain.tools import ToolRuntime
 from langchain_core.tools import tool
 
-from app.agents.salon.shared.text_scan import scan_times
+from app.agents.salon.shared.text_scan import (
+    scan_day_offsets,
+    scan_numeric_clocks,
+    scan_times,
+    scan_weekdays,
+    words,
+)
 from app.agents.salon.shared.timeparse import parse_vi_time
-from app.core.clock import now_utc, to_local
+from app.core.clock import TZ, now_utc, to_local
+from app.core.config import settings
 from app.core.text import strip_diacritics
 from app.core.vi_format import format_vi_datetime
+from app.services.shop import ShopService, fits_before_closing
 
 _ALLOWED_PERIODS = frozenset({"sang", "trua", "chieu", "toi"})
 
@@ -78,6 +86,54 @@ def resolve_day(
     return None, True
 
 
+def requested_days(phrase: str, today: date) -> set[date] | None:
+    """Dates explicitly identified in one customer phrase, in the salon timezone."""
+    days = {today + timedelta(days=n) for n in scan_day_offsets(phrase)}
+    bare = strip_diacritics(phrase.casefold())
+    next_week = True if "tuan sau" in bare else False if "tuan nay" in bare else None
+    for weekday in scan_weekdays(phrase):
+        iso, _ = resolve_day(today, day=None, weekday=weekday, day_offset=None, next_week=next_week)
+        if iso:
+            days.add(date.fromisoformat(iso))
+    # Keep date separators while discarding the surrounding text and punctuation.
+    numeric = "".join(c if c in "0123456789-/" else " " for c in phrase)
+    for token in numeric.split():
+        if "/" in token:
+            pieces = token.split("/")
+            if len(pieces) not in {2, 3} or not all(piece.isdigit() for piece in pieces):
+                continue
+            d, m = pieces[:2]
+            year = int(pieces[2]) if len(pieces) == 3 else today.year
+            try:
+                days.add(date(year, int(m), int(d)))
+            except ValueError:
+                return None
+        elif len(token) == 10 and token.count("-") == 2:
+            try:
+                days.add(date.fromisoformat(token))
+            except ValueError:
+                return None
+    return days
+
+
+def hold_requested(request: str) -> bool:
+    instruction = words(request)
+    return instruction[:1] == ["hold"] and "or" not in instruction
+
+
+async def bare_booking_hour(db, phrase: str, day: date, hour: int, minute: int) -> int | None:
+    """An explicit 24-hour clock wins. A spoken bare hour needs one viable business window."""
+    if (hour, minute) in scan_numeric_clocks(phrase):
+        return hour
+    if not 1 <= hour <= 12 or not 0 <= minute <= 59:
+        return None
+    hours = await ShopService(db).read_current_hours()
+    options = [h for h in (hour % 12, hour % 12 + 12)
+               if fits_before_closing(hours, datetime.combine(day, time(h, minute), TZ),
+                                      settings.booking_slot_minutes)]
+    return options[0] if len(options) == 1 else None
+
+
 @tool
 async def parse_time(
     day: Optional[str] = None,
@@ -111,10 +167,24 @@ async def parse_time(
         to_local(now).date(), day=day, weekday=weekday, day_offset=day_offset,
         next_week=next_week,
     )
+    ctx = runtime.context if runtime is not None else None
+    booking = ctx is not None and hold_requested(getattr(ctx, "request", ""))
+    clocks = scan_times(ctx.question) if booking else []
+    customer_clock = clocks[0] if len(clocks) == 1 else None
+    session_day = None
+    if (customer_clock and resolved_day is None and not ambiguous_week and ctx.known_day
+            and requested_days(ctx.question, to_local(now).date()) == set() and not scan_weekdays(ctx.question)):
+        session_day = ctx.known_day
     parsed = await parse_vi_time(
         now, day=resolved_day, hour=hour, minute=minute or 0, part_of_day=part_of_day,
-        ambiguous_week=ambiguous_week,
+        ambiguous_week=ambiguous_week, session_day=session_day,
     )
+    if (customer_clock and parsed.partial_date and parsed.missing == ["sáng hay chiều"]
+            and customer_clock[0] == hour and customer_clock[1] is None
+            and (customer_clock[2] or 0) == (minute or 0) and part_of_day is None):
+        chosen = await bare_booking_hour(ctx.db, ctx.question, parsed.partial_date, hour, minute or 0)
+        if chosen is not None:
+            parsed = parsed.with_resolved_hour(chosen, now)
     if parsed.start_at is not None:
         local = to_local(parsed.start_at)
         return json.dumps({"iso": local.isoformat(), "spoken": format_vi_datetime(local)},

@@ -69,24 +69,72 @@ def specialist_violations(source):
     aliases = {alias.asname for node in ast.walk(tree) if isinstance(node, ast.ImportFrom)
                for alias in node.names if alias.name in forbidden and alias.asname}
 
-    def parent_state(node):
-        if isinstance(node, ast.Subscript):
-            return parent_state(node.value)
-        if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "get":
-            return parent_state(node.func.value)
-        return (isinstance(node, ast.Name) and node.id == "state"
-                or isinstance(node, ast.Attribute) and node.attr == "state")
-
+    mutators = {
+        "add", "append", "clear", "difference_update", "discard", "extend", "insert",
+        "intersection_update", "pop", "popitem", "remove", "reverse", "setdefault",
+        "sort", "symmetric_difference_update", "update",
+    }
     found = []
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Call):
+
+    class Scanner(ast.NodeVisitor):
+        def __init__(self):
+            self.state_names = {"state"}
+
+        def parent_state(self, node):
+            if isinstance(node, ast.Subscript):
+                return self.parent_state(node.value)
+            if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "get":
+                return self.parent_state(node.func.value)
+            return (isinstance(node, ast.Name) and node.id in self.state_names
+                    or isinstance(node, ast.Attribute) and node.attr == "state")
+
+        def visit_FunctionDef(self, node):
+            enclosing = self.state_names
+            self.state_names = enclosing.copy()
+            self.generic_visit(node)
+            self.state_names = enclosing
+
+        visit_AsyncFunctionDef = visit_FunctionDef
+
+        def visit_Assign(self, node):
+            self.generic_visit(node)
+            self.bind(node.targets, node.value)
+
+        def visit_AnnAssign(self, node):
+            self.generic_visit(node)
+            if node.value is not None:
+                self.bind([node.target], node.value)
+
+        def bind(self, targets, value):
+            shared = self.parent_state(value)
+            for target in targets:
+                if isinstance(target, ast.Name):
+                    if shared:
+                        self.state_names.add(target.id)
+                    else:
+                        self.state_names.discard(target.id)
+
+        def visit_AugAssign(self, node):
+            if self.parent_state(node.target):
+                found.append(ast.unparse(node))
+            self.generic_visit(node)
+
+        def visit_Attribute(self, node):
+            if isinstance(node.ctx, (ast.Store, ast.Del)) and self.parent_state(node):
+                found.append(ast.unparse(node))
+            self.generic_visit(node)
+
+        visit_Subscript = visit_Attribute
+
+        def visit_Call(self, node):
             target = node.func
             name = target.attr if isinstance(target, ast.Attribute) else getattr(target, "id", None)
-            if name in forbidden | aliases or (isinstance(target, ast.Attribute)
-                    and parent_state(target.value) and name in {"update", "setdefault", "pop", "clear", "append", "extend", "remove"}):
+            if (name in forbidden | aliases or isinstance(target, ast.Attribute)
+                    and name in mutators and self.parent_state(target.value)):
                 found.append(ast.unparse(node))
-        if isinstance(node, (ast.Subscript, ast.Attribute)) and parent_state(node) and isinstance(node.ctx, (ast.Store, ast.Del)):
-            found.append(ast.unparse(node))
+            self.generic_visit(node)
+
+    Scanner().visit(tree)
     return found
 
 
@@ -104,9 +152,21 @@ def test_native_specialist_fence_rejects_proposal_creation_and_parent_state_writ
         "runtime.state['booking_intent']['held'] = slot",
         "runtime.state = patch",
         "runtime.state['messages'].append(message)",
+        "runtime.state['messages'].insert(0, msg)",
+        "booking = runtime.state['booking_intent']; booking['held'] = slot",
+        "messages = runtime.state.get('messages'); alias = messages; alias.sort()",
+        "refs = runtime.state['refs']; refs.difference_update(other)",
+        "refs = runtime.state['refs']; refs |= other",
         "runtime.state.get('booking_intent').update(patch)",
         "return Command(update=patch)",
     ]
     for snippet in snippets:
         assert specialist_violations(snippet), snippet
-    assert not specialist_violations("facts = runtime.state.get('messages', [])")
+    for source in (
+        "facts = runtime.state.get('messages', []); first = facts[0]",
+        "messages = list(runtime.state['messages']); messages.insert(0, msg)",
+        "booking = runtime.state['booking_intent']; booking = {}; booking['held'] = slot",
+        "local = runtime.state['messages'].copy(); local.clear()",
+        "name = runtime.state.get('name'); name = name.strip()",
+    ):
+        assert not specialist_violations(source), source

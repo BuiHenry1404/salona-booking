@@ -63,6 +63,14 @@ class ParsedTime(BaseModel):
     )
     source: Literal["code", "regex", "llm"] = "code"
 
+    def with_resolved_hour(self, hour: int, now: datetime) -> "ParsedTime":
+        """Finish a partial clock with its verified period, applying the usual time bounds."""
+        day = self.partial_date
+        if day is None:
+            raise ValueError("Resolving the clock requires a known booking day")
+        start = datetime(day.year, day.month, day.day, hour, self.partial_minute, tzinfo=TZ)
+        return _guard(self.model_copy(update={"start_at": start, "partial_hour": hour, "missing": []}), now)
+
     @model_validator(mode="after")
     def _a_known_day_is_never_asked_again(self):
         """Biết ngày rồi mà vẫn hỏi lại ngày là tự mâu thuẫn.

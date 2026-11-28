@@ -500,3 +500,35 @@ async def test_quoted_move_comma_introduces_one_source_clock(
                        model, monkeypatch, clause + ", còn 16:00 có trống không?", known_day=known_day)
     expected = [(tomorrow + timedelta(days=offset)).isoformat()] if offset is not None else []
     assert [record["item"]["iso"] for record in msg.artifact["evidence"].values()] == expected
+
+
+@pytest.mark.parametrize("opening,closing,words,expected", [
+    ("08:00", "19:00", "3 giờ", 15),
+    ("01:00", "12:00", "3 giờ", 3),
+    ("02:00", "16:00", "3 giờ", None),
+    ("02:00", "15:30", "3 giờ", 3),
+    ("04:00", "15:30", "3 giờ", None),
+    ("08:00", "19:00", "03:00", None),
+    ("02:00", "16:00", "3 giờ chiều", 15),
+])
+async def test_bare_hour_depends_on_full_booking_windows(test_db, monkeypatch, opening, closing, words, expected):
+    await ShopService(test_db).set_hours(opening, closing, [])
+    user = await a_user(test_db)
+    # With two possible periods, an unrelated customer's booking must not pick one.
+    if (opening, closing, words) == ("02:00", "16:00", "3 giờ"):
+        other = await a_user(test_db, phone="0987654321")
+        await AppointmentService(test_db).create(other, tomorrow_at(3), None)
+    model = scripted([tool_call("parse_time", {"hour": 3}),
+                      tool_calls(*[("hold_slot", {"iso": tomorrow_at(h).isoformat()}) for h in (3, 15)]),
+                      result(status="ok")])
+    msg = await invoke(test_db, user, APPOINTMENT, "HOLD exact requested slot", model, monkeypatch,
+                       question=words, known_day=tomorrow_at(3).date())
+    parsed = msg.artifact["results"][0]["result"]
+    if words == "03:00":
+        assert parsed["iso"] == tomorrow_at(3).isoformat()
+    elif expected is None:
+        assert parsed["missing"] == ["part_of_day"] and parsed["day"] == tomorrow_at(3).date().isoformat()
+    else:
+        assert parsed["iso"] == tomorrow_at(expected).isoformat()
+    holds = [r["item"]["iso"] for k, r in msg.artifact["evidence"].items() if k.startswith("hold_")]
+    assert holds == ([tomorrow_at(expected).isoformat()] if expected else [])

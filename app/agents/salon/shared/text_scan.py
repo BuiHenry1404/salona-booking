@@ -254,7 +254,13 @@ def scan_times(text: str) -> List[Tuple[int, Optional[str], Optional[int]]]:
                 continue
         i += 1
 
-    # Dạng HH:MM viết bằng dấu hai chấm (vd "15:30", "15:00")
+    out.extend((hour, None, minute) for hour, minute in scan_numeric_clocks(text))
+    return out
+
+
+def scan_numeric_clocks(text: str) -> List[Tuple[int, int]]:
+    """Explicit HH:MM clocks, including tokens surrounded by punctuation."""
+    out = []
     for raw in (text or "").split():
         cleaned = raw.strip(".,!?;:()[]\"'«»")
         if ":" in cleaned:
@@ -262,7 +268,7 @@ def scan_times(text: str) -> List[Tuple[int, Optional[str], Optional[int]]]:
             if (sep and left.isascii() and right.isascii()
                     and left.isdigit() and right.isdigit()
                     and 1 <= len(left) <= 2 and len(right) == 2):
-                out.append((int(left), None, int(right)))
+                out.append((int(left), int(right)))
     return out
 
 

@@ -73,14 +73,15 @@ async def test_historical_day_and_gel_survive_different_service_inquiry(salon, m
         task("service_task", "Identify gel polish"), task("appointment_task", "Parse the requested day"),
         turns.commit_reply("Chị muốn sơn gel lúc mấy giờ ạ?", service_action="set", use_services=True),
         tool_call("service_task", turns.DYE_PRICE), turns.DYE_PRICE_REPLY,
-        task("appointment_task", "HOLD exact requested slot at 3pm"),
+        task("appointment_task", "HOLD exact requested slot using current booking day"),
         turns.commit_reply("Dạ chị đồng ý sơn gel lúc 3 giờ chiều mai không ạ?",
                            transition="continue", service_action="keep")])
     turns.subagents(monkeypatch, [
         tool_call("search_services", {"query": "sơn gel"}), result(status="ok"),
         tool_call("parse_time", {"day_offset": 1}), result(status="need_info", question_fields=["time"],
                                                           question_text="Which time?"),
-        *turns.dye_found(), tool_call("hold_slot", {"iso": turns.ISO15}), result(status="ok")])
+        *turns.dye_found(), tool_call("parse_time", {"hour": 3}),
+        tool_call("hold_slot", {"iso": turns.ISO15}), result(status="ok")])
     first, _ = await native(db, user, "Mai sơn gel cho chị", "day")
     assert first["interrupt"] is None
     before = await turns.current_intent(db, user)
@@ -91,7 +92,8 @@ async def test_historical_day_and_gel_survive_different_service_inquiry(salon, m
     after = await turns.current_intent(db, user)
     assert {k: v for k, v in before.items() if k != "expires_at"} == {
         k: v for k, v in after.items() if k != "expires_at"}
-    last, _ = await native(db, user, "3 giờ chiều", "time")
+    last, names = await native(db, user, "3 giờ", "time")
+    assert {"parse_time", "hold_slot"} <= names
     p = await db.proposals.find_one({"_id": ObjectId(last["interrupt"]["value"]["proposal_id"])})
     assert p["service_ids"] == ["nail-son-gel"] and to_local(p["start_at"]) == tomorrow_at(15)
 

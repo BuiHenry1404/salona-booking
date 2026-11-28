@@ -79,8 +79,9 @@ async def flow(db):
             and second["interrupt"]["id"] != first["interrupt"]["id"]
             and second["interrupt"]["value"]["proposal_id"] == second["proposal"]["id"] == proposal_id,
             "Side inquiry did not renew the same proposal's gate")
+    catalog_tools = {"get_service", "search_services", "list_services"}
     require({"service_task", "appointment_task", "hold_slot"} <= set(booked_tools)
-            and {"get_service", "search_services", "list_services"}.intersection(booked_tools)
+            and catalog_tools.intersection(booked_tools) and catalog_tools.intersection(inquiry_tools)
             and {"shop_info_task", "service_task", "get_shop_hours"} <= set(inquiry_tools),
             "Expected specialist tools did not finish")
     require(120000 in scan_money(second["answer"]), "Side inquiry omitted the catalog price")
@@ -102,6 +103,12 @@ async def flow(db):
             "Ledger is missing a completed turn")
     require([rows[item["turn_id"]]["answer_source"] for item in (first, second, third)] == ["llm", "llm", "code"],
             "Expected two guarded structured model replies and a direct code confirmation")
+    inquiry_facts = rows[second["turn_id"]]["facts"]
+    require(any(fact["kind"] == "service" and fact["service_id"] == "nail-son-gel"
+                and fact["price_min"] == fact["price_max"] == 120000 for fact in inquiry_facts),
+            "Inquiry is missing fresh catalog price evidence")
+    require(any(fact["kind"] == "time" and fact["role"] == "shop_close"
+                for fact in inquiry_facts), "Inquiry is missing fresh closing-time evidence")
     decisions = [row for row in rows.values() if row.get("decision")]
     require(len(decisions) == 1 and decisions[0]["turn_id"] == third["turn_id"]
             and decisions[0]["decision"]["outcome"] == "approved"
