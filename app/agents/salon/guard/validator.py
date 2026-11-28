@@ -295,9 +295,8 @@ _ACTIONS = {"dat": "book", "doi": "move", "huy": "cancel", "tao": "proposal",
             "gui": "proposal", "giu": "hold", "chot": "hold"}
 _CLAUSE_SUBJECTS = {"em", "chi", "anh", "tiem"}
 _COMPLEMENT_MARKERS = {"cho", "cua", "cung", "den", "giup", "o", "tai", "tu", "vao", "voi"}
-_LOCATION_MARKERS = {"o", "tai"}
+_SPATIAL_PREPOSITIONS = {"ben", "canh", "duoi", "gan", "giua", "ngoai", "o", "sat", "tai", "tren", "trong"}
 _TRAILING_PARTICLES = {"a", "chu", "chua", "khong", "nha", "nhe", "nhi", "oi"}
-_QUESTION_TAG_WORDS = _TRAILING_PARTICLES | {"co", "dung", "phai", "ha"}
 
 
 def _claim_kinds(clause: str):
@@ -328,17 +327,17 @@ def _claim_kinds(clause: str):
 
 
 def _has_subject_predicate(tokens: list[str]) -> bool:
-    in_location = False
+    # A complement owns its head ("cho chị", "tại tiệm") and an optional
+    # possessor before a spatial qualifier ("tại tiệm em gần …"). Resume the
+    # subject search at the end of that phrase, including a following callback.
+    complement_end = 0
     for i, token in enumerate(tokens[:-1]):
-        if token in _LOCATION_MARKERS:
-            in_location = True
-        elif token == "thi":
-            in_location = False
-        elif token in _CLAUSE_SUBJECTS and (i == 0 or tokens[i - 1] not in _COMPLEMENT_MARKERS):
-            # In "tại tiệm em ở Quận 1", "em" qualifies the place. Keep scanning
-            # for an independent predicate after the location, e.g. "thì chị muốn…".
-            if in_location and tokens[i + 1] in _LOCATION_MARKERS:
-                continue
+        if token in _COMPLEMENT_MARKERS or token in _SPATIAL_PREPOSITIONS:
+            complement_end = i + 2
+            if (i + 3 < len(tokens) and tokens[i + 2] in _CLAUSE_SUBJECTS
+                    and tokens[i + 3] in _SPATIAL_PREPOSITIONS):
+                complement_end += 1
+        elif i >= complement_end and token in _CLAUSE_SUBJECTS:
             if any(word not in _TRAILING_PARTICLES for word in tokens[i + 1:]):
                 return True
     return False
@@ -402,32 +401,30 @@ def _claim_clauses(text: str):
         line = normalize_for_match(line)
         clause = ""
         question_scope = False
-        fragments = line.split(",")
-        # A final confirmation tag asks about the preceding coordinated statements.
-        tagged = line.endswith("?") and set(words(strip_diacritics(fragments[-1]))) <= _QUESTION_TAG_WORDS
-        for fragment in fragments:
+        for fragment in line.split(","):
             fragment = fragment.strip()
             tokens = words(fragment)
             if not tokens:
                 continue
             bare = [strip_diacritics(token) for token in tokens]
-            independent = _has_subject_predicate(bare)
-            coordinated = bare[0] in {"va", "nhung", "roi"}
-            if question_scope and (tagged or coordinated or not independent):
-                clause += ", " + fragment
-            elif clause and not independent and _starts_event_detail(fragment, tokens):
+            lead = bare[1:] if bare[0] == "da" else bare
+            if line.endswith("?") and lead[:2] in (["co", "phai"], ["phai", "chang"]):
+                if clause:
+                    yield from _coordinated_clauses(clause)
+                    clause = ""
+                question_scope = True
+            if question_scope:
+                # A leading interrogative spans repeated subjects and shared
+                # predicates up to its local closing particle or sentence end.
+                question_scope = tokens[-1] not in {"đâu", "dau", "chưa", "chua", "không", "khong", "hả", "ha"}
+                continue
+            if clause and _starts_event_detail(fragment, tokens) and not _has_subject_predicate(bare):
                 clause += ", " + fragment
             else:
-                if clause and not question_scope:
+                if clause:
                     yield from _coordinated_clauses(clause)
                 clause = fragment
-                lead = bare[1:] if bare[0] == "da" else bare
-                question_scope = line.endswith("?") and lead[:2] in (["co", "phai"], ["phai", "chang"])
-            # A locally closed question cannot carry scope across the next comma.
-            if question_scope and tokens[-1] in {"đâu", "dau", "chưa", "chua", "không", "khong", "hả", "ha"}:
-                clause = ""
-                question_scope = False
-        if clause and not question_scope:
+        if clause:
             yield from _coordinated_clauses(clause)
 
 

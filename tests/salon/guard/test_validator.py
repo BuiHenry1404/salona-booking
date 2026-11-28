@@ -419,15 +419,17 @@ def test_comma_separated_service_must_match_the_approved_booking():
     assert "ungrounded_booking_claim" in _codes("Em đã đặt lịch cho chị rồi, dịch vụ Cắt tóc nữ.", results)
 
 
-@pytest.mark.parametrize("correct,incorrect", [
-    ("vào 3 giờ chiều mai", "vào 5 giờ chiều mai"),
-    ("dịch vụ Sơn gel", "dịch vụ Cắt tóc nữ"),
+@pytest.mark.parametrize("correct,incorrect,location", [
+    ("vào 3 giờ chiều mai", "vào 5 giờ chiều mai", "tại tiệm em ở Quận 1"),
+    ("dịch vụ Sơn gel", "dịch vụ Cắt tóc nữ", "tại tiệm em ở Quận 1"),
+    ("vào 3 giờ chiều mai", "vào 5 giờ chiều mai", "tại tiệm em gần chợ Bến Thành"),
+    ("dịch vụ Sơn gel", "dịch vụ Cắt tóc nữ", "tại tiệm em trên đường Nguyễn Trãi"),
 ])
-def test_event_modifier_before_a_shop_location_still_describes_the_booking(correct, incorrect):
+def test_event_modifier_before_a_shop_location_still_describes_the_booking(correct, incorrect, location):
     results = turn_results(pending_outcome=outcome(at(15), service_ids=[GEL.id]), question="3 giờ hay 5 giờ chiều?",
                            turn_facts=[service_fact(CAT), service_fact(GEL)])
-    assert _codes(f"Em đã đặt lịch cho chị rồi, {correct} tại tiệm em ở Quận 1.", results) == []
-    assert _codes(f"Em đã đặt lịch cho chị rồi, {incorrect} tại tiệm em ở Quận 1.", results) == [
+    assert _codes(f"Em đã đặt lịch cho chị rồi, {correct} {location}.", results) == []
+    assert _codes(f"Em đã đặt lịch cho chị rồi, {incorrect} {location}.", results) == [
         "ungrounded_booking_claim",
     ]
 
@@ -463,6 +465,7 @@ def test_booking_modifier_can_contain_a_recipient():
     "Chị muốn biết em đã gửi đề xuất và đã đặt lịch chưa?",
     "Có phải em đã đặt lịch nhưng chị chưa nhận được tin nhắn không?",
     "Có phải hôm qua, em đã đặt lịch cho chị, đúng không?",
+    "Có phải hôm qua, em đã hủy lịch cũ, em đã đặt lịch mới và gửi tin cho chị không?",
     "Có phải em đã gửi đề xuất gội đầu, và em đã đặt lịch, đúng không?",
     "Có phải em đã hủy lịch, đã đặt lịch mới, rồi đã gửi tin cho chị không?",
     "Dạ, có phải em đã đặt lịch, mai chị rảnh không?",
