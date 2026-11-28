@@ -180,17 +180,20 @@ async def _state(turn: _Turn) -> dict:
     return dict((await turn.agent.aget_state(turn.config)).values or {})
 
 
-async def _final_answer(turn: _Turn, opener: HumanMessage) -> _Answer:
+def _final_answer(turn: _Turn, state: dict, opener: HumanMessage) -> _Answer | None:
     """Câu trả lời = AIMessage cuối (không tool call) của lượt này trong state."""
-    state = await _state(turn)
     segment = _segment(list(state.get("messages", [])), opener.id)
     reply = segment[-1] if segment else None
     if not isinstance(reply, AIMessage) or has_calls(reply) or not reply.text.strip():
-        raise RuntimeError("turn_ended_without_reply")
+        return None
     code = reply.additional_kwargs.get("salon_source") == "code"
     same = _same_turn(state, turn.turn_id)
     facts = read_facts(state) + artifact_facts(current_artifacts(segment, turn.turn_id)) if same else []
-    return _Answer(reply.text, "code" if code else "llm", "fallback" if code else "answer", facts)
+    ended_by: EndedBy = "fallback" if code else "answer"
+    if turn.kind == "button":
+        status = (state.get("booking_control_result") or {}).get("status")
+        ended_by = "stale_button" if status == "stale" else "button"
+    return _Answer(reply.text, "code" if code else "llm", ended_by, facts)
 
 
 def _log_failure(turn: _Turn, exc: Exception) -> None:
@@ -240,7 +243,24 @@ async def _current_input(turn: _Turn, record: dict, context: SalonContext):
     request = record["request"]
     legacy = request.get("proposal_id")
     text = request["action"] == "message"
-    prepared = text and snapshot.values.get("prepared_turn_id") == turn.turn_id
+    state = snapshot.values
+    mode = record.get("dispatch_mode")
+    if mode == "ordinary":
+        checkpoint_id = snapshot.config["configurable"].get("checkpoint_id")
+        if current or (state.get("turn_id") != turn.turn_id and checkpoint_id != record.get("dispatch_checkpoint_id")):
+            raise _Rejected("stale")
+        return {"prepare_only": False}
+    if not text and not current and mode == "resume" and record["execution_interrupt_id"] == expected:
+        target = record["execution_proposal_id"]
+        entry = {"action": request["action"], "client_message_id": record["client_message_id"]}
+        if ((snapshot.next == ("decision",) and state.get("turn_id") == turn.turn_id
+             and state.get("decision_target") == target and state.get("decision_action") == request["action"])
+            or (snapshot.next == ("turn_entry",) and state.get("resume_turn_id") == turn.turn_id
+                and state.get("resume_request") == entry
+                and (state.get("proposal_interrupt_payload") or {}).get("proposal_id") == target)):
+            # Only restart this authenticated button's already-persisted deterministic node.
+            return None
+    prepared = text and state.get("prepared_turn_id") == turn.turn_id
     if not current or prepared:
         # The cancelled turn identifies the exact proposal. prepared_turn_id
         # bridges a process cut between the prepare checkpoint and ledger binding.
@@ -250,7 +270,8 @@ async def _current_input(turn: _Turn, record: dict, context: SalonContext):
             raise _Rejected("stale")
         lost_gate = (prior or {}).get("execution_interrupt_id")
         target = (prior or {}).get("execution_proposal_id")
-        recover = text and lost_gate and (expected is None or expected == lost_gate)
+        own_execution = prior_id == turn.turn_id and lost_gate == record.get("execution_interrupt_id")
+        recover = text and lost_gate and (expected is None or expected == lost_gate or own_execution)
         bootstrap = legacy and not expected and not snapshot.next and not snapshot.values
         if bootstrap:
             named = await ProposalService(turn.db).get(turn.user, legacy, thread_id=turn.thread_id)
@@ -260,7 +281,8 @@ async def _current_input(turn: _Turn, record: dict, context: SalonContext):
                 expected = lost_gate
             if not prepared:
                 await turn.agent.ainvoke({"prepare_only": True}, turn.config, context=context)
-                current = current_interrupt(await turn.agent.aget_state(turn.config))
+                snapshot = await turn.agent.aget_state(turn.config)
+                current = current_interrupt(snapshot)
             if recover and current and current["value"]["proposal_id"] != target:
                 raise _Rejected("stale")
         elif expected and not (current and current["id"] == record.get("execution_interrupt_id")
@@ -271,6 +293,7 @@ async def _current_input(turn: _Turn, record: dict, context: SalonContext):
     if not current:
         if not text:
             raise _Rejected("stale")
+        await turn.ledger.ordinary(turn.turn_id, snapshot.config["configurable"].get("checkpoint_id"))
         return {"prepare_only": False}
     if legacy and current["value"]["proposal_id"] != legacy:
         raise _Rejected("stale")
@@ -288,11 +311,9 @@ async def _checkpoint_answer(turn: _Turn, record: dict, context: SalonContext, o
     snapshot = await turn.agent.aget_state(turn.config)
     if snapshot.values.get("turn_id") == turn.turn_id and (
             not snapshot.next or current_interrupt(snapshot)):
-        answer = await _final_answer(turn, opener)
-        if turn.kind == "button":
-            status = (snapshot.values.get("booking_control_result") or {}).get("status")
-            answer.ended_by = "stale_button" if status == "stale" else "button"
-        return answer
+        answer = _final_answer(turn, snapshot.values, opener)
+        if answer is not None:
+            return answer
     if not record.get("decision"):
         return None
     # A committed decision is the durable authority, even when another request
@@ -335,15 +356,12 @@ async def _graph_turn(turn: _Turn, record: dict, events: asyncio.Queue) -> _Answ
     if recovered:
         return recovered
     graph_input = await _current_input(turn, record, context)
-    await ConversationThreadService(turn.db).repository.touch(turn.thread_id, last_turn_at=turn.asked_at)
     try:
         async for event in _orchestrate(turn, graph_input, context):
             events.put_nowait(event)
-        answer = await _final_answer(turn, opener)
-        if turn.kind == "button":
-            state = await _state(turn)
-            status = (state.get("booking_control_result") or {}).get("status")
-            answer.ended_by = "stale_button" if status == "stale" else "button"
+        answer = _final_answer(turn, await _state(turn), opener)
+        if answer is None:
+            raise RuntimeError("turn_ended_without_reply")
         return answer
     except Exception as exc:
         _log_failure(turn, exc)
@@ -356,7 +374,10 @@ async def _graph_turn(turn: _Turn, record: dict, events: asyncio.Queue) -> _Answ
 
 
 async def _projections(turn: _Turn):
-    current = current_interrupt(await turn.agent.aget_state(turn.config))
+    snapshot = await turn.agent.aget_state(turn.config)
+    if snapshot.values.get("turn_id") != turn.turn_id:
+        return None, None
+    current = current_interrupt(snapshot)
     if current:
         proposal = await ProposalService(turn.db).get(
             turn.user, current["value"]["proposal_id"], thread_id=turn.thread_id)
@@ -394,6 +415,7 @@ class _Running:
     protected: bool
     task: asyncio.Task | None = None
     subscribers: int = 0
+    admitted: asyncio.Event = field(default_factory=asyncio.Event)
 
 
 # The application runs one worker. Reservations and published results survive
@@ -416,7 +438,7 @@ def _canonical(question, interrupt_id):
     raise _Rejected("invalid_request")
 
 
-async def _resolve(db, user, question, client_message_id, thread_id, interrupt_id):
+async def _resolve(db, user, question, client_message_id, thread_id, interrupt_id, selection):
     if not isinstance(client_message_id, str) or not client_message_id.strip():
         raise _Rejected("invalid_request")
     if any(v is not None and (not isinstance(v, str) or not v.strip()) for v in (thread_id, interrupt_id)):
@@ -430,23 +452,30 @@ async def _resolve(db, user, question, client_message_id, thread_id, interrupt_i
         if not owned:
             raise _Rejected("invalid_thread")
         thread_id = str(owned.id)
-    record = await ledger.binding(user_id, client_message_id)
-    previous = None
+    record = None
+    if thread_id and interrupt_id:
+        record = await ledger.reservation(ledger.identity(user_id, thread_id, interrupt_id, client_message_id))
+    if record is None:
+        bound = await ledger.binding(user_id, client_message_id)
+        if not (thread_id and interrupt_id) or (bound and bound["thread_id"] == thread_id and
+                (bound["interrupt_id"] or bound.get("bound_interrupt_id")) == interrupt_id):
+            record = bound
+    if not record and thread_id is None:
+        await selection.enter_async_context(threads.lock(user_id))
+        record = await ledger.binding(user_id, client_message_id)
     if not record:
         asked_at = now_ms()
         implicit = thread_id is None or interrupt_id is None
-        resolved = thread_id
+        resolved, previous, create = thread_id, None, False
         if resolved is None:
-            thread, opened = await threads.current(user_id, asked_at)
-            resolved = str(thread.id)
-            previous = thread.previous_id if opened else None
+            resolved, previous, create = await threads.select(user_id, asked_at)
         record = await ledger.reserve(user_id=user_id, thread_id=resolved, interrupt_id=interrupt_id,
                                       client_message_id=client_message_id, request=request,
-                                      implicit=implicit, asked_at=asked_at)
+                                      implicit=implicit, asked_at=asked_at, open_thread=create, previous_thread_id=previous)
     if (record["request"] != request or (thread_id and record["thread_id"] != thread_id)
             or (interrupt_id and interrupt_id != (record["interrupt_id"] or record.get("bound_interrupt_id")))):
         raise _Rejected("conflict")
-    return ledger, record, previous
+    return ledger, record
 
 
 async def _supersede(thread_id: str, running: _Running):
@@ -464,16 +493,63 @@ def _build_turn(db, user, ledger, record):
     turn_id, thread_id, asked_at = record["turn_id"], record["thread_id"], record["asked_at"]
     holder = SnapshotHolder(db, user, asked_at=asked_at, thread_id=thread_id, services=ledger, turn_id=turn_id)
     agent = build_salon_graph(db, user, holder)
+    metadata = get_trace_metadata(user_id=str(user.id), conversation_id=thread_id)
     return _Turn(db, user, turn_id, thread_id, asked_at, record["kind"], ledger, holder, agent, {
         "configurable": {"thread_id": thread_id}, "recursion_limit": recursion_limit(agent),
-        "callbacks": get_callbacks(), "metadata": get_trace_metadata(user_id=str(user.id), conversation_id=thread_id)})
+        "callbacks": get_callbacks(), "metadata": {**metadata, "salon_turn_id": turn_id},
+    })
 
 
-async def _execute(db, user, ledger, record, previous, running, events) -> AgentEvent:
+async def _publish(turn: _Turn, record: dict, answer: _Answer, current, proposal, answered_at: datetime) -> AgentEvent:
+    payload = {"answer": answer.text, "proposal": proposal, "interrupt": current, "thread_id": turn.thread_id,
+               "turn_id": turn.turn_id, "client_message_id": record["client_message_id"]}
+    request = record["request"]
+    customer_text = request.get("message") or BUTTON_LABELS[request["action"]]
+    saved = await turn.ledger.complete(turn.turn_id, payload, facts=answer.facts, ended_by=answer.ended_by,
+                                       source=answer.source, customer_text=customer_text,
+                                       answered_at=max(answered_at, turn.asked_at))
+    return AgentEvent("complete", saved)
+
+
+async def _unpublished(turn: _Turn, record: dict) -> AgentEvent | None:
+    """Find this exact invocation's last guarded answer, even after later turns consumed its gate."""
+    async for snap in turn.agent.aget_state_history(turn.config, filter={"salon_turn_id": turn.turn_id}):
+        if snap.values.get("turn_id") != turn.turn_id:
+            continue
+        current = current_interrupt(snap)
+        if snap.next and not current:
+            continue
+        opener = HumanMessage(record["request"].get("message", ""), id=turn.opener_id)
+        answer = _final_answer(turn, snap.values, opener)
+        if answer is None:
+            continue
+        proposal = None
+        if current:
+            value = current["value"]
+            original = await ProposalService(turn.db).repo.get_owned(
+                str(turn.user.id), value["proposal_id"], thread_id=turn.thread_id)
+            if original is None or original.kind != value["kind"]:
+                raise _Rejected("stale")
+            proposal = {"id": value["proposal_id"], "kind": value["kind"], "expires_at": value["expires_at"],
+                        "when_spoken": format_vi_datetime(original.start_at)}
+        return await _publish(turn, record, answer, current, proposal, datetime.fromisoformat(snap.created_at))
+    return None
+
+
+async def _execute(db, user, ledger, record, running, events) -> AgentEvent:
     turn_id, thread_id = record["turn_id"], record["thread_id"]
     record = await ledger.reservation(turn_id)
     if record.get("complete"):
         return AgentEvent("complete", record["complete"])
+    turn = None
+    if record.get("dispatch_mode"):
+        turn = _build_turn(db, user, ledger, record)
+        recovered = await _unpublished(turn, record)
+        if recovered:
+            return recovered
+        if thread_id in _ACTIVE_TURNS:
+            # A late retry cannot take ownership away from a newer active writer.
+            raise _Rejected("stale")
     if record["kind"] == "typed":
         quota = RateLimitService(db)
         key = f"chat:user:{user.id}"
@@ -483,10 +559,23 @@ async def _execute(db, user, ledger, record, previous, running, events) -> Agent
             seconds = await quota.retry_after_seconds(key, settings.chat_max_per_hour, 3600)
             return AgentEvent("error", {"code": "rate_limited", "message": too_fast_message(seconds),
                                         "retry_after_seconds": seconds})
+    previous = None
+    threads = ConversationThreadService(db)
+    if record.get("open_thread"):
+        thread, opened = await threads.repository.open_automatic(
+            user_id=str(user.id), day=to_local(record["asked_at"]).date(), started_at=record["asked_at"],
+            previous_id=record["previous_thread_id"], thread_id=thread_id)
+        if str(thread.id) != thread_id:
+            raise _Rejected("invalid_thread")
+        if opened:
+            previous = thread.previous_id
+    if not record.get("dispatch_mode"):
+        await threads.repository.touch(thread_id, last_turn_at=record["asked_at"])
+    running.admitted.set()
     await _supersede(thread_id, running)
     try:
         events.put_nowait(AgentEvent("turn_started"))
-        turn = _build_turn(db, user, ledger, record)
+        turn = turn or _build_turn(db, user, ledger, record)
         if previous:
             await _consolidate(db, user, previous, turn.asked_at, turn.ids)
         try:
@@ -501,14 +590,7 @@ async def _execute(db, user, ledger, record, previous, running, events) -> Agent
             return AgentEvent("error", {"message": TURN_ERROR_MESSAGE})
         running.protected = True
         current, proposal = (None, None) if answer.ended_by == "stale_button" else await _projections(turn)
-        payload = {"answer": answer.text, "proposal": proposal, "interrupt": current, "thread_id": thread_id,
-                   "turn_id": turn_id, "client_message_id": record["client_message_id"]}
-        request = record["request"]
-        customer_text = request.get("message") or BUTTON_LABELS[request["action"]]
-        saved = await ledger.complete(turn_id, payload, facts=answer.facts, ended_by=answer.ended_by,
-                                      source=answer.source, customer_text=customer_text,
-                                      answered_at=max(now_ms(), turn.asked_at))
-        return AgentEvent("complete", saved)
+        return await _publish(turn, record, answer, current, proposal, now_ms())
     finally:
         if _ACTIVE_TURNS.get(thread_id) is running:
             del _ACTIVE_TURNS[thread_id]
@@ -518,38 +600,46 @@ async def run_turn(db: AsyncIOMotorDatabase, user: User, question: str | ResumeA
                    client_message_id: str, thread_id: str | None = None,
                    interrupt_id: str | None = None) -> AsyncIterator[AgentEvent]:
     try:
-        ledger, record, previous = await _resolve(db, user, question, client_message_id, thread_id, interrupt_id)
-        if record.get("complete"):
-            yield AgentEvent("complete", record["complete"])
-            return
-        turn_id = record["turn_id"]
-        running = _RUNNING.get(turn_id)
-        queue = None
-        if running is None:
-            running = _Running(protected=record["kind"] == "button")
-            queue = asyncio.Queue()
-
-            def finished(task):
-                if _RUNNING.get(turn_id) is running:
-                    del _RUNNING[turn_id]
-                if not task.cancelled():
-                    task.exception()  # detached socket, still retrieve any execution failure
-                queue.put_nowait(None)
-
-            _RUNNING[turn_id] = running
-            running.task = asyncio.create_task(_execute(db, user, ledger, record, previous, running, queue))
-            running.task.add_done_callback(finished)
-        running.subscribers += 1
+        running = None
         try:
+            async with contextlib.AsyncExitStack() as selection:
+                ledger, record = await _resolve(db, user, question, client_message_id, thread_id, interrupt_id, selection)
+                if record.get("complete"):
+                    await selection.aclose()
+                    yield AgentEvent("complete", record["complete"])
+                    return
+                turn_id = record["turn_id"]
+                running = _RUNNING.get(turn_id)
+                queue = None
+                if running is None:
+                    running = _Running(protected=record["kind"] == "button")
+                    queue = asyncio.Queue()
+
+                    def finished(task):
+                        if _RUNNING.get(turn_id) is running:
+                            del _RUNNING[turn_id]
+                        if not task.cancelled():
+                            task.exception()  # detached socket, still retrieve any execution failure
+                        running.admitted.set()
+                        queue.put_nowait(None)
+
+                    _RUNNING[turn_id] = running
+                    running.task = asyncio.create_task(_execute(db, user, ledger, record, running, queue))
+                    running.task.add_done_callback(finished)
+                running.subscribers += 1
+                # Release the automatic selector only after admission has resolved.
+                # A retry can already find the reserved key and join this worker.
+                await running.admitted.wait()
             if queue is not None:
                 while (event := await queue.get()) is not None:
                     yield event
             yield await asyncio.shield(running.task)
         finally:
-            running.subscribers -= 1
-            if not running.subscribers and not running.protected and not running.task.done():
-                running.task.cancel()
-                await asyncio.wait({running.task})
+            if running is not None:
+                running.subscribers -= 1
+                if not running.subscribers and not running.protected and not running.task.done():
+                    running.task.cancel()
+                    await asyncio.wait({running.task})
     except _Rejected as exc:
         yield AgentEvent("error", {"code": exc.code, "message": TURN_ERROR_MESSAGE})
     except Exception:

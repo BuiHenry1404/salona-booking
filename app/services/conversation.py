@@ -31,10 +31,12 @@ class ConversationService:
         message = ChatMessage(role=role, content=content, source=source)
         if created_at is not None:
             message.created_at = created_at
+        entry = message.model_dump()
+        push = {"$each": [entry], "$sort": {"created_at": 1}} if session is not None else entry
         await self.collection.update_one(
             {"user_id": user_id},
             {
-                "$push": {"messages": message.model_dump()},
+                "$push": {"messages": push},
                 "$set": {"updated_at": now_utc()},
                 "$setOnInsert": {"user_id": user_id, "created_at": now_utc()},
             },

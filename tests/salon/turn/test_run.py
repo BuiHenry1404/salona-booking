@@ -1512,3 +1512,207 @@ async def test_stale_legacy_button_cannot_adopt_unrelated_current_proposal(test_
     assert (await test_db.proposals.find_one({"_id": proposal.id}))["status"] == "pending"
     assert len(model.calls) == 1 and len((await test_db.conversations.find_one({}))["messages"]) == 2
     assert await keyed(test_db, user, "Chào", "opening") == [AgentEvent("complete", first)]
+
+
+async def test_exact_press_after_gate_consumption_before_transaction(test_db, monkeypatch):
+    from langgraph.checkpoint.mongodb import MongoDBSaver
+    from pymongo import MongoClient
+
+    from app.agents.salon.orchestrator import graph
+    from tests.conftest import TEST_DB_NAME, TEST_MONGO_URI
+
+    await default_hours(test_db)
+    user = await a_user(test_db)
+    proposal = await a_proposal(test_db, user)
+    model = orchestrator(monkeypatch, [outcome()])
+    entered = asyncio.Event()
+
+    async def before_transaction(*args, **kwargs):
+        entered.set()
+        await asyncio.Future()
+
+    with MongoClient(TEST_MONGO_URI) as first_client:
+        checkpoint.set_checkpointer(MongoDBSaver(first_client, db_name=TEST_DB_NAME, serde=checkpoint.make_serde()))
+        first = completed(await keyed(test_db, user, "Chào", "open"))
+        scope = {"thread_id": first["thread_id"], "interrupt_id": first["interrupt"]["id"]}
+        action = run_module.ResumeAction("approve")
+        with monkeypatch.context() as patch:
+            patch.setattr(graph, "decide_and_advance", before_transaction)
+            request = asyncio.create_task(keyed(test_db, user, action, "press", **scope))
+            await asyncio.wait_for(entered.wait(), 5)
+            row = await test_db.salon_turns.find_one({"client_message_id": "press"})
+            run_module._RUNNING[row["turn_id"]].task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await request
+
+    with MongoClient(TEST_MONGO_URI) as restarted:
+        checkpoint.set_checkpointer(MongoDBSaver(restarted, db_name=TEST_DB_NAME, serde=checkpoint.make_serde()))
+        turn = run_module._build_turn(test_db, user, TurnLedger(test_db), row)
+        cut = await turn.agent.aget_state(turn.config)
+        assert cut.next == ("decision",) and not cut.interrupts
+        assert cut.values["decision_target"] == row["execution_proposal_id"] == str(proposal.id)
+        assert (await test_db.proposals.find_one({"_id": proposal.id}))["status"] == "pending"
+        assert (await keyed(test_db, user, action, "different", **scope))[-1].data["code"] == "stale"
+        assert await test_db.appointments.count_documents({}) == 0
+        first_retry, second_retry = await asyncio.gather(*(keyed(test_db, user, action, "press", **scope) for _ in range(2)))
+        done = completed(first_retry)
+        assert completed(second_retry) == done
+        assert done["turn_id"] == row["turn_id"] and done["interrupt"] is None
+        assert (await test_db.salon_turns.find_one({"turn_id": row["turn_id"]}))["asked_at"] == row["asked_at"]
+        messages = (await turn.agent.aget_state(turn.config)).values["messages"]
+        assert sum(m.id == f"turn-{row['turn_id']}" for m in messages) == 1
+        assert messages[-1].text == done["answer"] and "đặt xong" in done["answer"]
+        assert await test_db.appointments.count_documents({}) == 1
+        assert await test_db.salon_turns.count_documents({"decision.outcome": "approved"}) == 1
+        assert await test_db.rate_limits.count_documents({"key": f"chat:user:{user.id}"}) == 1
+        assert len((await test_db.conversations.find_one({}))["messages"]) == 4 and len(model.calls) == 1
+
+
+@pytest.fixture
+def restart_mongo_saver():
+    from langgraph.checkpoint.mongodb import MongoDBSaver
+    from pymongo import MongoClient
+
+    from tests.conftest import TEST_DB_NAME, TEST_MONGO_URI
+
+    clients = []
+    def restart():
+        if clients:
+            clients[-1].close()
+        client = MongoClient(TEST_MONGO_URI)
+        clients.append(client)
+        checkpoint.set_checkpointer(MongoDBSaver(client, db_name=TEST_DB_NAME, serde=checkpoint.make_serde()))
+    restart()
+    yield restart
+    clients[-1].close()
+
+
+@pytest.mark.parametrize("decision", [False, True])
+async def test_unpublished_result_keeps_original_pause_after_a_later_turn(
+        test_db, monkeypatch, decision, restart_mongo_saver):
+    await default_hours(test_db)
+    user = await a_user(test_db)
+    if decision:
+        model, first = await open_two_bookings(test_db, user, monkeypatch)
+        model.replies.append(outcome("Dạ em nghe ạ."))
+        request = run_module.ResumeAction("approve")
+    else:
+        await a_proposal(test_db, user)
+        model = orchestrator(monkeypatch, [outcome(), outcome("Dạ em nghe ạ."), outcome("Dạ vâng ạ.")])
+        first = completed(await keyed(test_db, user, "Chào", "open"))
+        request = "Tin A"
+    scope = {"thread_id": first["thread_id"], "interrupt_id": first["interrupt"]["id"]}
+    expected = {}
+
+    async def disconnect(self, turn_id, payload, **kwargs):
+        expected.update(payload)
+        raise asyncio.CancelledError()
+
+    with monkeypatch.context() as patch:
+        patch.setattr(TurnLedger, "complete", disconnect)
+        with pytest.raises(asyncio.CancelledError):
+            await keyed(test_db, user, request, "lost-publish", **scope)
+    restart_mongo_saver()
+    second_gate = expected["interrupt"]["id"]
+    third = completed(await keyed(test_db, user, "Tin B", "later"))
+    assert third["interrupt"]["id"] != second_gate
+    await test_db.proposals.update_one({"status": "pending"}, {"$set": {"status": "expired"}})
+    retry = completed(await keyed(test_db, user, request, "lost-publish", **scope))
+    assert retry == expected
+    assert await keyed(test_db, user, request, "lost-publish", **scope) == [AgentEvent("complete", expected)]
+    assert await test_db.salon_turns.count_documents({"decision.outcome": "approved"}) == int(decision)
+    log = (await test_db.conversations.find_one({}))["messages"]
+    assert len(log) == 6 and log[-2]["content"] == "Tin B"
+    assert len(model.calls) == 3
+
+
+async def test_superseded_ordinary_retry_cannot_consume_later_gate(test_db, monkeypatch):
+    await default_hours(test_db)
+    user = await a_user(test_db)
+    model = orchestrator(monkeypatch, [Hang(), outcome()])
+    old = asyncio.create_task(keyed(test_db, user, "Tin cũ", "old"))
+    await wait_until(lambda: bool(model.calls))
+    proposal = await a_proposal(test_db, user)
+    new = completed(await keyed(test_db, user, "Tin mới", "new"))
+    with pytest.raises(asyncio.CancelledError):
+        await old
+    assert new["interrupt"]["value"]["proposal_id"] == str(proposal.id)
+    stale = await keyed(test_db, user, "Tin cũ", "old")
+    assert stale[-1].data["code"] == "stale"
+    row = await test_db.salon_turns.find_one({"client_message_id": "new"})
+    turn = run_module._build_turn(test_db, user, TurnLedger(test_db), row)
+    assert run_module.current_interrupt(await turn.agent.aget_state(turn.config)) == new["interrupt"]
+    assert len(model.calls) == 2 and await test_db.salon_turns.count_documents({"decision.outcome": {"$exists": True}}) == 0
+
+
+async def test_exact_recovered_text_retries_its_consumed_execution_gate(test_db, monkeypatch):
+    await default_hours(test_db)
+    user = await a_user(test_db)
+    await a_proposal(test_db, user)
+    model = orchestrator(monkeypatch, [outcome(), Hang(), Hang(), outcome()])
+    first = completed(await keyed(test_db, user, "Chào", "open"))
+    scope = {"thread_id": first["thread_id"], "interrupt_id": first["interrupt"]["id"]}
+    older = asyncio.create_task(keyed(test_db, user, "Trước", "older", **scope))
+    await wait_until(lambda: len(model.calls) == 2)
+    new = asyncio.create_task(keyed(test_db, user, "Sau", "new", **scope))
+    await wait_until(lambda: len(model.calls) == 3)
+    with pytest.raises(asyncio.CancelledError):
+        await older
+    new.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await new
+    row = await test_db.salon_turns.find_one({"client_message_id": "new"})
+    assert row["execution_interrupt_id"] != row["bound_interrupt_id"] == scope["interrupt_id"]
+    done = completed(await keyed(test_db, user, "Sau", "new", **scope))
+    assert done["turn_id"] == row["turn_id"] and done["interrupt"]["id"] != row["execution_interrupt_id"]
+    assert [m.text for m in await thread_messages(test_db, user) if isinstance(m, HumanMessage)] == ["Chào", "Trước", "Sau"]
+    assert await test_db.rate_limits.count_documents({"key": f"chat:user:{user.id}"}) == 3
+
+
+@pytest.mark.parametrize("implicit_first", [True, False])
+async def test_native_replay_precedes_an_unrelated_implicit_binding(test_db, monkeypatch, implicit_first):
+    from app.repositories.conversation_thread import ConversationThreadRepository
+    await default_hours(test_db)
+    user = await a_user(test_db)
+    await a_proposal(test_db, user)
+    model = orchestrator(monkeypatch, [outcome(), outcome(), outcome()])
+    first = completed(await keyed(test_db, user, "Chào", "open"))
+    scope = {"thread_id": first["thread_id"], "interrupt_id": first["interrupt"]["id"]}
+    now = now_utc()
+    second = await ConversationThreadRepository(test_db).create(user_id=str(user.id),
+        day=to_local(now).date(), started_at=now, previous_id=None)
+    if implicit_first:
+        implicit = completed(await keyed(test_db, user, "Tin B", "m", thread_id=str(second.id)))
+    native = completed(await keyed(test_db, user, "Tin A", "m", **scope))
+    if not implicit_first:
+        implicit = completed(await keyed(test_db, user, "Tin B", "m", thread_id=str(second.id)))
+    assert native["turn_id"] != implicit["turn_id"]
+    assert await keyed(test_db, user, "Tin A", "m", **scope) == [AgentEvent("complete", native)]
+    assert await keyed(test_db, user, "Tin B", "m", thread_id=str(second.id)) == [AgentEvent("complete", implicit)]
+    assert len(model.calls) == 3
+
+
+async def test_denied_turns_do_not_extend_carryover_or_claim_consolidation(test_db, monkeypatch):
+    from bson import ObjectId
+    await default_hours(test_db)
+    user = await a_user(test_db)
+    model = orchestrator(monkeypatch, [outcome(), outcome()])
+    day = to_local(now_utc()).date() - timedelta(days=1)
+    clock = [_vn(day, 23, 40)]
+    monkeypatch.setattr(run_module, "now_ms", lambda: clock[0])
+    previous = completed(await keyed(test_db, user, "Hôm qua", "yesterday"))
+    seen = []
+    async def memory(*args, previous_thread_id, **kwargs):
+        seen.append(previous_thread_id)
+    monkeypatch.setattr(run_module, "consolidate_memory", memory)
+    monkeypatch.setattr(settings, "chat_max_per_hour", 1)
+    for minute, key in [(9, "carry"), (9, "carry"), (20, "new"), (20, "new")]:
+        clock[0] = _vn(day + timedelta(days=1), 0, minute)
+        assert (await keyed(test_db, user, "Bị chặn", key))[-1].data["code"] == "rate_limited"
+    original = await test_db.conversation_threads.find_one({"_id": ObjectId(previous["thread_id"])})
+    assert original["last_turn_at"] == _vn(day, 23, 40)
+    assert seen == [] and await test_db.conversation_threads.count_documents({}) == 1
+    monkeypatch.setattr(settings, "chat_max_per_hour", 2)
+    new = completed(await keyed(test_db, user, "Chào", "accepted"))
+    assert new["thread_id"] != previous["thread_id"] and seen == [previous["thread_id"]]
+    assert len(model.calls) == 2 and await test_db.conversation_threads.count_documents({}) == 2

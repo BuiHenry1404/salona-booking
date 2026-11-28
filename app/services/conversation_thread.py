@@ -3,8 +3,10 @@
 """
 import asyncio
 from datetime import datetime, timedelta
+from hashlib import sha256
 from weakref import WeakValueDictionary
 
+from bson import ObjectId
 from motor.motor_asyncio import AsyncIOMotorDatabase
 
 from app.core.clock import to_local
@@ -28,22 +30,28 @@ class ConversationThreadService:
         """
         # Adjacent VN dates have different unique auto-open keys. Serialize the
         # lookback so simultaneous requests on either side see each other's thread.
-        lock = _USER_LOCKS.setdefault(user_id, asyncio.Lock())
-        async with lock:
-            return await self._current(user_id, now)
+        async with self.lock(user_id):
+            thread_id, previous_id, create = await self.select(user_id, now)
+            if create:
+                return await self.repository.open_automatic(
+                    user_id=user_id, day=to_local(now).date(), started_at=now,
+                    previous_id=previous_id, thread_id=thread_id)
+            await self.repository.touch(thread_id, last_turn_at=now)
+            return await self.repository.owned(user_id, thread_id), False
 
-    async def _current(self, user_id: str, now: datetime) -> tuple[ConversationThread, bool]:
+    @staticmethod
+    def lock(user_id: str):
+        return _USER_LOCKS.setdefault(user_id, asyncio.Lock())
+
+    async def select(self, user_id: str, now: datetime) -> tuple[str, str | None, bool]:
+        """Select a reservation target without opening a thread or changing its last admitted activity."""
         previous = await self.repository.most_recent(user_id)
+        day = to_local(now).date()
         if previous is not None and (
-            previous.day == to_local(now).date()
-            or now - previous.last_turn_at < timedelta(minutes=CARRY_OVER_MINUTES)
+            previous.day == day or now - previous.last_turn_at < timedelta(minutes=CARRY_OVER_MINUTES)
         ):
-            await self.repository.touch(str(previous.id), last_turn_at=now)
-            return previous.model_copy(update={"last_turn_at": now}), False
-
-        return await self.repository.open_automatic(
-            user_id=user_id,
-            day=to_local(now).date(),
-            started_at=now,
-            previous_id=str(previous.id) if previous is not None else None,
-        )
+            return str(previous.id), None, False
+        # Separate denied requests on the same VN day must reserve the same
+        # candidate without writing a conversation_threads document.
+        candidate = ObjectId(sha256(f"{user_id}:{day.isoformat()}".encode()).digest()[:12])
+        return str(candidate), str(previous.id) if previous else None, True

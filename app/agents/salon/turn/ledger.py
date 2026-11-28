@@ -116,15 +116,20 @@ class TurnLedger:
         return await self._collection.find_one({"user_id": user_id, "client_message_id": client_message_id,
                                                 "implicit_binding": True})
 
-    async def reserve(self, *, user_id: str, thread_id: str, interrupt_id: str | None,
-                      client_message_id: str, request: dict, implicit: bool, asked_at: datetime) -> dict:
-        await _ensure_indexes(self._db)
+    @staticmethod
+    def identity(user_id: str, thread_id: str, interrupt_id: str | None, client_message_id: str) -> str:
         key = json.dumps([user_id, thread_id, interrupt_id, client_message_id], separators=(",", ":"))
-        turn_id = sha256(key.encode()).hexdigest()
+        return sha256(key.encode()).hexdigest()
+
+    async def reserve(self, *, user_id: str, thread_id: str, interrupt_id: str | None,
+                      client_message_id: str, request: dict, implicit: bool, asked_at: datetime,
+                      open_thread: bool = False, previous_thread_id: str | None = None) -> dict:
+        await _ensure_indexes(self._db)
+        turn_id = self.identity(user_id, thread_id, interrupt_id, client_message_id)
         doc = self._initial(turn_id, user_id, thread_id, asked_at,
                             "typed" if request["action"] == "message" else "button")
         doc.update(client_message_id=client_message_id, interrupt_id=interrupt_id, request=request,
-                   implicit_binding=implicit)
+                   implicit_binding=implicit, open_thread=open_thread, previous_thread_id=previous_thread_id)
         try:
             return await self._collection.find_one_and_update(
                 {"turn_id": turn_id}, {"$setOnInsert": doc}, upsert=True, return_document=ReturnDocument.AFTER)
@@ -132,8 +137,13 @@ class TurnLedger:
             winner = await self.binding(user_id, client_message_id) if implicit else None
             return winner or await self._collection.find_one({"turn_id": turn_id})
 
+    async def ordinary(self, turn_id: str, checkpoint_id: str | None) -> None:
+        await self._collection.update_one({"turn_id": turn_id, "dispatch_mode": {"$exists": False}},
+            {"$set": {"dispatch_mode": "ordinary", "dispatch_checkpoint_id": checkpoint_id}})
+
     async def execution(self, turn_id: str, current: dict, original_id: str) -> None:
         await self._collection.update_one({"turn_id": turn_id}, [{"$set": {
+            "dispatch_mode": "resume",
             "bound_interrupt_id": {"$ifNull": ["$bound_interrupt_id", {"$literal": original_id}]},
             "execution_interrupt_id": {"$literal": current["id"]},
             "execution_proposal_id": {"$literal": current["value"]["proposal_id"]},

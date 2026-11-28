@@ -35,9 +35,9 @@ class ConversationThreadRepository:
         return ConversationThread(**doc) if doc else None
 
     async def open_automatic(self, *, user_id: str, day: date, started_at: datetime,
-                             previous_id: Optional[str]) -> tuple[ConversationThread, bool]:
+                             previous_id: Optional[str], thread_id: str) -> tuple[ConversationThread, bool]:
         key = {"user_id": user_id, "auto_open_day": _as_datetime(day)}
-        payload = {**key, "day": key["auto_open_day"], "started_at": started_at,
+        payload = {**key, "_id": ObjectId(thread_id), "day": key["auto_open_day"], "started_at": started_at,
                    "last_turn_at": started_at, "previous_id": previous_id,
                    "created_at": started_at, "updated_at": started_at}
         try:
