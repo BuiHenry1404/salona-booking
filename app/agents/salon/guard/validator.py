@@ -294,6 +294,8 @@ def _repeats(text: str, previous_replies: list[str]) -> bool:
 _ACTIONS = {"dat": "book", "doi": "move", "huy": "cancel", "tao": "proposal",
             "gui": "proposal", "giu": "hold", "chot": "hold"}
 _CLAUSE_SUBJECTS = {"em", "chi", "anh", "tiem"}
+_COMPLEMENT_MARKERS = {"cho", "cua", "cung", "den", "giup", "o", "tai", "tu", "vao", "voi"}
+_TRAILING_PARTICLES = {"a", "chu", "chua", "khong", "nha", "nhe", "nhi", "oi"}
 
 
 def _claim_kinds(clause: str):
@@ -323,13 +325,17 @@ def _claim_kinds(clause: str):
             yield kind, after
 
 
+def _has_subject_predicate(tokens: list[str]) -> bool:
+    # Recipient and location markers keep "cho chị" and "ở tiệm" inside the detail.
+    return any(subject in _CLAUSE_SUBJECTS and (i == 0 or tokens[i - 1] not in _COMPLEMENT_MARKERS)
+               and any(word not in _TRAILING_PARTICLES for word in tokens[i + 1:])
+               for i, subject in enumerate(tokens[:-1]))
+
+
 def _starts_event_detail(fragment: str) -> bool:
     tokens = words(fragment)
-    if fragment.rstrip().endswith("?"):
-        bare_tokens = [strip_diacritics(token) for token in tokens]
-        if any(subject in _CLAUSE_SUBJECTS and verb in {"co", "can", "muon", "se", "da", "chua", "den", "ghe"}
-               for subject, verb in zip(bare_tokens, bare_tokens[1:])):
-            return False
+    if _has_subject_predicate([strip_diacritics(token) for token in tokens]):
+        return False
     if tokens and strip_diacritics(tokens[0]) == "vao":
         tokens = tokens[1:]
     if not tokens:
@@ -343,16 +349,21 @@ def _starts_event_detail(fragment: str) -> bool:
 
 
 def _coordinated_clauses(clause: str):
-    # Keep a question or condition in scope over all of its coordinated actions.
-    if clause.endswith("?") or {"neu", "khi"}.intersection(words(strip_diacritics(clause))):
-        yield clause
-        return
-
     parts = clause.split()
     tokens = [strip_diacritics(part.strip(",.!?…")) for part in parts]
+    scoped = clause.endswith("?") or {"neu", "khi"}.intersection(tokens)
     start = 0
     prefix = ""
     for i, word in enumerate(tokens[:-1]):
+        if scoped:
+            # Preserve shared question and conditional scope. An asserted action before a
+            # contrast with its own subject stays separate from the question that follows it.
+            if word == "nhung" and _has_subject_predicate(tokens[i + 1:]):
+                left = " ".join(parts[start:i])
+                if any(_claim_kinds(left)):
+                    yield left
+                    start = i + 1
+            continue
         following = tokens[i + 1]
         if word == "de" and (parts[i] == "để" or (parts[i] == "de" and following != "xuat")):
             # Detach details of the purpose, which describes a separate, unrealized action.

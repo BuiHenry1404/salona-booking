@@ -380,6 +380,8 @@ def test_conditional_and_unaccented_negation_have_no_completed_event(text):
     "Em đã đặt lịch\nChị cần gì thêm không?",
     "Em đã đặt lịch.Chị cần gì thêm không?",
     "Em đã đặt lịch, hôm nay chị có muốn đổi không?",
+    "Em đã đặt lịch cho chị rồi nhưng khi nào chị đến?",
+    "Em đã đặt lịch cho chị rồi, mai chị rảnh không?",
     "Chị chưa cần xác nhận vì em đã giữ chỗ cho chị rồi.",
     "Em chưa hủy lịch nhưng đã đặt lịch mới cho chị rồi.",
 ])
@@ -419,9 +421,28 @@ def test_time_of_a_purpose_clause_does_not_describe_the_approved_booking():
     assert _codes("Em đã đặt lịch lúc 3 giờ chiều để chị xong trước 5 giờ chiều.", results) == []
 
 
+@pytest.mark.parametrize("continuation", [
+    "mai em sẽ gọi cho chị lúc 5 giờ chiều",
+    "mai em gọi cho chị lúc 5 giờ chiều",
+    "mai em không gọi trước 5 giờ chiều",
+    "mai tiệm nhắn cho chị lúc 5 giờ chiều",
+])
+def test_time_of_an_independent_callback_does_not_describe_the_approved_booking(continuation):
+    results = turn_results(pending_outcome=outcome(at(15)), question="3 giờ hay 5 giờ chiều?")
+    assert _codes(f"Em đã đặt lịch cho chị lúc 3 giờ chiều, {continuation}.", results) == []
+
+
+def test_booking_modifier_can_contain_a_recipient():
+    results = turn_results(pending_outcome=outcome(at(15)), question="3 giờ hay 5 giờ chiều?")
+    assert _codes("Em đã đặt lịch, ngày mai lúc 3 giờ chiều cho chị nhé.", results) == []
+    assert "ungrounded_booking_claim" in _codes("Em đã đặt lịch, ngày mai lúc 5 giờ chiều cho chị nhé.", results)
+
+
 @pytest.mark.parametrize("text", [
     "Nếu em đã gửi đề xuất và đã đặt lịch thì chị sẽ thấy tin nhắn.",
+    "Nếu em đã hủy lịch nhưng em đã đặt lịch mới thì chị sẽ thấy tin nhắn.",
     "Chị muốn biết em đã gửi đề xuất và đã đặt lịch chưa?",
+    "Em đã đặt lịch nhưng chưa gửi đề xuất phải không?",
     "Em đã đặt lịch, vào 5 giờ chiều chưa?",
 ])
 def test_coordinated_actions_inside_conditions_and_questions_are_exempt(text):
