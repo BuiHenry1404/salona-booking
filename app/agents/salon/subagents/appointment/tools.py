@@ -8,7 +8,9 @@ from langchain.tools import tool
 from langchain_core.tools import BaseTool
 
 from app.agents.salon.shared.text_scan import (
+    scan_numeric_clocks,
     scan_times,
+    scan_unit_clocks,
     scan_weekdays,
     split_sentences,
     words,
@@ -90,7 +92,8 @@ def _dumps(payload: dict) -> str:
 
 
 def _matching_appointments(upcoming: list[Appointment], phrase: str, today: date) -> list[Appointment]:
-    clocks = scan_times(phrase)
+    numeric = scan_numeric_clocks(phrase)
+    clocks = scan_unit_clocks(phrase)
     days = requested_days(phrase, today)
     weekdays = scan_weekdays(phrase)
     if days is None:
@@ -98,6 +101,8 @@ def _matching_appointments(upcoming: list[Appointment], phrase: str, today: date
 
     def matches(appt: Appointment) -> bool:
         at = to_local(appt.start_at)
+        if any(clock != (at.hour, at.minute) for clock in numeric):
+            return False
         for hour, period, minute in clocks:
             resolved = _to_24h(hour, strip_diacritics(period) if period else None)
             if resolved is None and not period:

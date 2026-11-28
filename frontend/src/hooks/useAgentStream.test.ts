@@ -619,6 +619,38 @@ describe("useAgentStream", () => {
     expect(socket.emitted.at(-1)?.data).not.toHaveProperty("thread_id");
   });
 
+  it.each(["send", "reconnect"])("releases an expired overnight card on %s", (operation) => {
+    vi.useFakeTimers({ now: new Date("2026-11-28T16:55:00Z") });
+    const { result } = renderHook(() => useAgentStream());
+    const gate = { id: "I1", value: { ...booking, expires_at: "2026-11-28T17:05:00Z" } };
+    act(() => socket.opens[0].ack({ thread_id: "yesterday", thread_day: "2026-11-28", interrupt: gate }));
+    vi.setSystemTime(new Date(gate.value.expires_at));
+
+    if (operation === "reconnect") {
+      disconnect();
+      reconnect();
+      expect(socket.opens.at(-1)?.data).toEqual({});
+    } else {
+      act(() => result.current.send("Chào buổi sáng"));
+      expect(socket.emitted.at(-1)?.data).toEqual({ message: "Chào buổi sáng", message_id: expect.any(String) });
+    }
+  });
+
+  it("keeps a same-day expired inquiry and replays its exact envelope after midnight", () => {
+    vi.useFakeTimers({ now: new Date("2026-11-28T16:55:00Z") });
+    const { result } = renderHook(() => useAgentStream());
+    const gate = { id: "I1", value: { ...booking, expires_at: "2026-11-28T16:57:00Z" } };
+    act(() => socket.opens[0].ack({ thread_id: "yesterday", thread_day: "2026-11-28", interrupt: gate }));
+    vi.setSystemTime(new Date(gate.value.expires_at));
+    act(() => result.current.send("Còn lịch khác không?"));
+    const request = socket.emitted.at(-1);
+    expect(request?.data).toMatchObject({ thread_id: "yesterday", interrupt_id: "I1" });
+    disconnect();
+    vi.setSystemTime(new Date("2026-11-28T17:05:00Z"));
+    reconnect();
+    expect(socket.emitted.at(-1)).toEqual(request);
+  });
+
   it("preserves a native inquiry, button, and stale reconciliation across midnight", () => {
     vi.useFakeTimers({ now: new Date("2026-11-28T16:55:00Z") });
     const { result } = startApproval();

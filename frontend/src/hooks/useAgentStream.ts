@@ -74,6 +74,13 @@ interface ThreadScope {
   needsReconciliation: boolean;
 }
 
+function automaticScope(current: ThreadScope | null): ThreadScope | null {
+  if (!current) return null;
+  const now = new Date();
+  if (current.day === vnDay(now) || current.needsReconciliation) return current;
+  return current.interrupt && now.getTime() < Date.parse(current.interrupt.value.expires_at) ? current : null;
+}
+
 export function useAgentStream() {
   const [messages, setMessages] = useState<ChatMessage[]>([]);
   const [steps, setSteps] = useState<ToolStep[]>([]);
@@ -105,14 +112,9 @@ export function useAgentStream() {
   }, [beginTurn]);
 
   const startText = useCallback((socket: Socket, { message, messageId }: QueuedText, queued: boolean) => {
-    const day = vnDay(new Date());
-    const current = scope.current;
+    const current = automaticScope(scope.current);
     const interruptId = current?.interrupt?.id;
-    // Để server chọn cuộc trò chuyện khi ngày khác hoặc chưa biết.
-    // Tin nhắn đang xử lý một đề xuất vẫn thuộc cuộc trò chuyện của đề xuất.
-    const threadId = current && (current.day === day || interruptId || current.needsReconciliation)
-      ? current.threadId
-      : undefined;
+    const threadId = current?.threadId;
     startRequest(socket, {
       event: "send_message",
       payload: {
@@ -143,10 +145,8 @@ export function useAgentStream() {
     let mounted = true;
     const openThread = () => {
       const generation = ++openGeneration.current;
-      const current = scope.current;
-      const keepThread = current && (current.day === vnDay(new Date())
-        || current.interrupt || current.needsReconciliation);
-      socket.emit("open_thread", keepThread ? { thread_id: current.threadId } : {}, (data: {
+      const current = automaticScope(scope.current);
+      socket.emit("open_thread", current ? { thread_id: current.threadId } : {}, (data: {
         error?: string; thread_id: string | null; thread_day?: string; interrupt: BookingInterrupt | null;
       }) => {
         if (!mounted || generation !== openGeneration.current || !data || data.error) return;

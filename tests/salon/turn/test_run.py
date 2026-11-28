@@ -1127,6 +1127,50 @@ async def test_retry_consumed_interrupt(test_db, monkeypatch):
     assert record["complete"] == second and record["client_message_id"] == "inquiry"
 
 
+@pytest.mark.parametrize("incoming,gate", [
+    ("Tin từ thẻ cũ", "old"),
+    (run_module.ResumeAction("approve"), "old"),
+    (run_module.ResumeAction("approve"), "consumed"),
+])
+async def test_stale_native_request_preserves_running_inquiry(test_db, monkeypatch, incoming, gate):
+    await default_hours(test_db)
+    user = await a_user(test_db)
+    proposal = await a_proposal(test_db, user)
+    model = orchestrator(monkeypatch, [outcome(), outcome(), outcome("Dạ em nghe ạ.")])
+    first = completed(await keyed(test_db, user, "Chào", "start"))
+    old = {"thread_id": first["thread_id"], "interrupt_id": first["interrupt"]["id"]}
+    second = completed(await keyed(test_db, user, "Em ơi", "first-inquiry", **old))
+    current = {**old, "interrupt_id": second["interrupt"]["id"]}
+    assert current != old
+    entered, release = asyncio.Event(), asyncio.Event()
+    respond = type(model)._anext
+
+    async def held_reply(self, messages):
+        entered.set()
+        await release.wait()
+        return await respond(self, messages)
+
+    monkeypatch.setattr(type(model), "_anext", held_reply)
+    inquiry = asyncio.create_task(keyed(test_db, user, "Chị hỏi thêm", "inquiry", **current))
+    await asyncio.wait_for(entered.wait(), 5)
+    try:
+        stale = await asyncio.wait_for(keyed(test_db, user, incoming, "fresh-id",
+                                             **(old if gate == "old" else current)), 5)
+        assert stale[-1].data["code"] == "stale"
+    finally:
+        release.set()
+        events, = await asyncio.gather(inquiry, return_exceptions=True)
+    assert not isinstance(events, BaseException), "stale request cancelled the active inquiry"
+    done = completed(events)
+    assert await keyed(test_db, user, "Chị hỏi thêm", "inquiry", **current) == [AgentEvent("complete", done)]
+    row = await test_db.salon_turns.find_one({"client_message_id": "inquiry"})
+    assert row["complete"] == done and done["interrupt"]["id"] != current["interrupt_id"]
+    history = await test_db.conversations.find_one({"user_id": str(user.id)})
+    assert [m["content"] for m in history["messages"] if m["role"] == "user"] == ["Chào", "Em ơi", "Chị hỏi thêm"]
+    assert (await test_db.proposals.find_one({"_id": proposal.id}))["status"] == "pending"
+    assert len(model.calls) == 3
+
+
 @pytest.mark.parametrize("terminal", [False, True])
 async def test_superseded_inquiry_recovers_exact_gate(test_db, monkeypatch, terminal):
     await default_hours(test_db)

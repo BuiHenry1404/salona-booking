@@ -192,6 +192,11 @@ def _split_attached_unit(tok: str) -> Optional[Tuple[int, str, Optional[int]]]:
 
 def scan_times(text: str) -> List[Tuple[int, Optional[str], Optional[int]]]:
     """Tìm mọi mốc `(hour, period, minute)` trong câu khách (có dấu hoặc không dấu)."""
+    return scan_unit_clocks(text) + [(hour, None, minute) for hour, minute in scan_numeric_clocks(text)]
+
+
+def scan_unit_clocks(text: str) -> List[Tuple[int, Optional[str], Optional[int]]]:
+    """Clocks expressed with a spoken or abbreviated time unit, such as '3 giờ' or '3h30'."""
     if not text:
         return []
     out: List[Tuple[int, Optional[str], Optional[int]]] = []
@@ -254,7 +259,6 @@ def scan_times(text: str) -> List[Tuple[int, Optional[str], Optional[int]]]:
                 continue
         i += 1
 
-    out.extend((hour, None, minute) for hour, minute in scan_numeric_clocks(text))
     return out
 
 

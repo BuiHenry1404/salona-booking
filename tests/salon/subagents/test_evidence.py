@@ -287,6 +287,24 @@ async def test_mixed_hold_requires_grounded_booking_clause(
     assert [row["item"]["iso"] for row in msg.artifact["evidence"].values()] == expected
 
 
+@pytest.mark.parametrize("instruction,question,hour,minute,matched", [
+    ("Resolve cancellation target", "Hủy lịch lúc 03:00 ngày mai", 15, 0, False),
+    ("Resolve move target", "Dời lịch 09:30 ngày mai sang 14:00", 21, 30, False),
+    ("Resolve move target", "Dời lịch 09:30 ngày mai sang 14:00", 9, 30, True),
+    ("Resolve cancellation target", "Hủy lịch lúc 3 giờ ngày mai", 15, 0, True),
+])
+async def test_resolve_target_matches_numeric_clocks_exactly(test_db, monkeypatch, instruction, question,
+                                                             hour, minute, matched):
+    await ShopService(test_db).set_hours("08:00", "23:00", [])
+    user = await a_user(test_db)
+    at = tomorrow_at(hour, minute)
+    appointment = await AppointmentService(test_db).create(user, at, None)
+    model = scripted([tool_call("resolve_target", {"selected_iso": at.isoformat()}), result(status="ok")])
+    msg = await invoke(test_db, user, APPOINTMENT, instruction, model, monkeypatch, question=question)
+    assert [r["item"]["appointment_id"] for r in msg.artifact["evidence"].values()] == (
+        [str(appointment.id)] if matched else [])
+
+
 async def test_move_resolves_original_clock_with_its_morning_period(test_db, monkeypatch):
     await ShopService(test_db).set_hours("08:00", "23:00", [])
     user = await a_user(test_db)

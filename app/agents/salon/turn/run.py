@@ -418,6 +418,7 @@ async def _consolidate(db: AsyncIOMotorDatabase, user: User, previous_thread_id:
 
 @dataclass
 class _Running:
+    turn_id: str
     protected: bool
     task: asyncio.Task | None = None
     subscribers: int = 0
@@ -538,15 +539,33 @@ async def _resolve(db, user, question, client_message_id, thread_id, interrupt_i
     return ledger, record
 
 
-async def _supersede(thread_id: str, running: _Running, *, recovery: bool):
+async def _can_replace_at_gate(turn: _Turn, expected: str, previous: _Running) -> bool:
+    snapshot = await turn.agent.aget_state(turn.config)
+    current = current_interrupt(snapshot)
+    if current:
+        return current["id"] == expected
+    # Only text can recover the exact gate consumed by the current writer.
+    owner = snapshot.values.get("resume_turn_id") or snapshot.values.get("turn_id")
+    if turn.kind != "typed" or not snapshot.next or owner != previous.turn_id:
+        return False
+    prior = await turn.ledger.reservation(owner)
+    return prior is not None and prior.get("execution_interrupt_id") == expected
+
+
+async def _supersede(turn: _Turn, running: _Running, record: dict):
+    thread_id = turn.thread_id
     lock = _THREAD_LOCKS.setdefault(thread_id, asyncio.Lock())
     async with lock:
         previous = _ACTIVE_TURNS.get(thread_id)
         if previous and not previous.task.done():
             # Only a new customer action may replace a live writer. Decide
             # under the same lock that installs its successor.
-            if recovery:
+            if record.get("dispatch_mode"):
                 raise _Rejected("stale")
+            expected = record.get("interrupt_id") or record.get("bound_interrupt_id")
+            if expected and not previous.protected and not await _can_replace_at_gate(turn, expected, previous):
+                raise _Rejected("stale")
+            # The writer may have entered protected publication during the checkpoint read.
             if not previous.protected:
                 previous.task.cancel()
             await asyncio.wait({previous.task})
@@ -636,10 +655,10 @@ async def _execute(db, user, ledger, record, running, events) -> AgentEvent:
     if not record.get("dispatch_mode"):
         await threads.repository.touch(thread_id, last_turn_at=record["asked_at"])
     running.admitted.set()
-    await _supersede(thread_id, running, recovery=bool(record.get("dispatch_mode")))
+    turn = turn or _build_turn(db, user, ledger, record)
+    await _supersede(turn, running, record)
     try:
         events.put_nowait(AgentEvent("turn_started"))
-        turn = turn or _build_turn(db, user, ledger, record)
         if previous:
             await _consolidate(db, user, previous, turn.asked_at, turn.ids)
         try:
@@ -676,7 +695,7 @@ async def run_turn(db: AsyncIOMotorDatabase, user: User, question: str | ResumeA
                 running = _RUNNING.get(turn_id)
                 queue = None
                 if running is None:
-                    running = _Running(protected=record["kind"] == "button")
+                    running = _Running(turn_id=turn_id, protected=record["kind"] == "button")
                     queue = asyncio.Queue()
 
                     def finished(task):
