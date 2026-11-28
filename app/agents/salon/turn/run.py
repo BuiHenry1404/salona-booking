@@ -51,6 +51,7 @@ from app.core.logging import get_logger
 from app.core.text import single_line
 from app.core.vi_format import format_vi_datetime
 from app.models.user import User
+from app.repositories.conversation_thread import ConversationThreadRepository
 from app.services.conversation_thread import ConversationThreadService
 from app.services.proposal import ProposalService
 from app.services.rate_limit import RateLimitService, too_fast_message
@@ -507,6 +508,9 @@ def _build_turn(db, user, ledger, record):
 async def _publish(turn: _Turn, record: dict, answer: _Answer, current, proposal, answered_at: datetime) -> AgentEvent:
     payload = {"answer": answer.text, "proposal": proposal, "interrupt": current, "thread_id": turn.thread_id,
                "turn_id": turn.turn_id, "client_message_id": record["client_message_id"]}
+    thread = await ConversationThreadRepository(turn.db).owned(str(turn.user.id), turn.thread_id)
+    if thread is not None:
+        payload["thread_day"] = thread.day.isoformat()
     request = record["request"]
     customer_text = request.get("message") or BUTTON_LABELS[request["action"]]
     saved = await turn.ledger.complete(turn.turn_id, payload, facts=answer.facts, ended_by=answer.ended_by,

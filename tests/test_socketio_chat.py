@@ -382,6 +382,58 @@ async def test_registered_chat_events_echo_their_request_id(test_db, monkeypatch
     ]
 
 
+async def test_registered_chat_replays_authoritative_thread_day_across_midnight(test_db, monkeypatch):
+    from datetime import datetime, timezone
+
+    from app.agents.salon.turn import run as run_module
+    from tests.salon.orchestrator.test_turn_commit import outcome
+    from tests.salon.subagents import a_user, default_hours
+    from tests.salon.turn.test_run import orchestrator
+
+    await default_hours(test_db)
+    user = await a_user(test_db)
+    model = orchestrator(monkeypatch, [outcome(), outcome(), outcome()])
+    service = SocketIOService(test_db)
+    send = service.sio.handlers["/"]["send_message"]
+    service.sid_to_user["first"] = service.sid_to_user["remount"] = str(user.id)
+    service.sio = Recorder()
+    clock = datetime(2026, 11, 28, 16, 55, tzinfo=timezone.utc)  # 23:55 VN
+    monkeypatch.setattr(run_module, "now_ms", lambda: clock)
+
+    async def skip_memory(*args, **kwargs):
+        pass
+
+    monkeypatch.setattr(run_module, "consolidate_memory", skip_memory)
+    await send("first", {"message": "Chào", "message_id": "before-midnight"})
+    before = service.sio.sent[-1][1]
+
+    clock = datetime(2026, 11, 28, 17, 5, tzinfo=timezone.utc)  # 00:05 VN
+    carried_request = {"message": "Cho chị hỏi", "message_id": "carry"}
+    await send("remount", carried_request)
+    carried = service.sio.sent[-1][1]
+    assert carried["thread_id"] == before["thread_id"]
+    assert carried["thread_day"] == before["thread_day"] == "2026-11-28"
+    stored = await test_db.salon_turns.find_one({"client_message_id": "carry"})
+    assert stored["complete"] == carried
+
+    clock = datetime(2026, 11, 28, 17, 45, tzinfo=timezone.utc)  # 00:45 VN
+    await send("remount", {"message": "Tiệm mở cửa không?", "message_id": "after-gap"})
+    after = service.sio.sent[-1][1]
+    assert after["thread_id"] != carried["thread_id"]
+    assert after["thread_day"] == "2026-11-29"
+
+    await send("remount", carried_request)
+    assert service.sio.sent[-1] == ("complete", carried, "remount")
+
+    await test_db.salon_turns.update_one(
+        {"client_message_id": "before-midnight"}, {"$unset": {"complete.thread_day": ""}},
+    )
+    await send("first", {"message": "Chào", "message_id": "before-midnight"})
+    legacy = {key: value for key, value in before.items() if key != "thread_day"}
+    assert service.sio.sent[-1] == ("complete", legacy, "first")
+    assert len(model.calls) == 3
+
+
 @pytest.mark.parametrize("still_connected", [True, False])
 async def test_registered_chat_reports_reordered_supersession_to_live_sockets(test_db, monkeypatch, still_connected):
     from app.services.rate_limit import RateLimitService

@@ -70,16 +70,21 @@ const booking = {
 
 function complete(
   answer: string,
-  { interrupt = null, clientId = messageId(), turnId = `turn-${clientId}`, threadId = "thread-1" }: {
+  {
+    interrupt = null, clientId = messageId(), turnId = `turn-${clientId}`, threadId = "thread-1",
+    threadDay = new Date(Date.now() + 7 * 3_600_000).toISOString().slice(0, 10),
+  }: {
     interrupt?: { id: string; value: typeof booking } | null;
     clientId?: string;
     turnId?: string;
     threadId?: string;
+    threadDay?: string | null;
   } = {},
 ) {
   act(() => socket.fire("complete", {
     answer, client_message_id: clientId, turn_id: turnId, thread_id: threadId, interrupt,
     proposal: null,
+    ...(threadDay !== null && { thread_day: threadDay }),
   }));
 }
 
@@ -497,7 +502,7 @@ describe("useAgentStream", () => {
     vi.useFakeTimers({ now: new Date("2026-11-28T16:40:00Z") }); // 23:40 in Vietnam
     const { result } = renderHook(() => useAgentStream());
     act(() => result.current.send("câu hỏi một"));
-    complete("câu trả lời một", { threadId: "yesterday" });
+    complete("câu trả lời một", { threadId: "yesterday", threadDay: "2026-11-28" });
 
     vi.setSystemTime(new Date("2026-11-28T16:48:00Z"));
     act(() => result.current.send("câu hỏi hai"));
@@ -510,7 +515,7 @@ describe("useAgentStream", () => {
     vi.setSystemTime(new Date("2026-11-28T17:20:00Z")); // 00:20 in Vietnam
     reconnect();
     expect(socket.emitted.at(-1)).toEqual(preMidnight);
-    complete("câu trả lời hai", { threadId: "yesterday" });
+    complete("câu trả lời hai", { threadId: "yesterday", threadDay: "2026-11-28" });
 
     act(() => result.current.send("câu hỏi ba"));
     expect(socket.emitted.at(-1)?.data).toEqual({
@@ -522,7 +527,7 @@ describe("useAgentStream", () => {
     expect(socket.emitted.at(-1)?.data).toMatchObject({ thread_id: "today" });
   });
 
-  it("a first response replayed after midnight keeps its original request day", () => {
+  it("a first response replayed after midnight keeps its stored thread day", () => {
     vi.useFakeTimers({ now: new Date("2026-11-28T16:40:00Z") });
     const { result } = renderHook(() => useAgentStream());
     act(() => result.current.send("câu hỏi đầu tiên"));
@@ -532,7 +537,7 @@ describe("useAgentStream", () => {
     vi.setSystemTime(new Date("2026-11-28T17:20:00Z"));
     reconnect();
     expect(socket.emitted.at(-1)).toEqual(original);
-    complete("câu trả lời đầu tiên", { threadId: "yesterday" });
+    complete("câu trả lời đầu tiên", { threadId: "yesterday", threadDay: "2026-11-28" });
 
     act(() => result.current.send("câu hỏi mới"));
     expect(socket.emitted.at(-1)?.data).not.toHaveProperty("thread_id");
@@ -542,15 +547,47 @@ describe("useAgentStream", () => {
     vi.useFakeTimers({ now: new Date("2026-11-28T16:55:00Z") });
     const { result } = renderHook(() => useAgentStream());
     act(() => result.current.send("câu hỏi một"));
-    complete("câu trả lời một", { threadId: "yesterday" });
+    complete("câu trả lời một", { threadId: "yesterday", threadDay: "2026-11-28" });
 
     vi.setSystemTime(new Date("2026-11-28T17:05:00Z"));
     act(() => result.current.send("câu hỏi hai"));
     expect(socket.emitted.at(-1)?.data).not.toHaveProperty("thread_id");
-    complete("câu trả lời hai", { threadId: "yesterday" });
+    complete("câu trả lời hai", { threadId: "yesterday", threadDay: "2026-11-28" });
 
     vi.setSystemTime(new Date("2026-11-28T17:45:00Z"));
     act(() => result.current.send("câu hỏi ba"));
+    expect(socket.emitted.at(-1)?.data).not.toHaveProperty("thread_id");
+  });
+
+  it("a remounted chat uses the server day for a thread carried over after midnight", () => {
+    vi.useFakeTimers({ now: new Date("2026-11-28T16:55:00Z") });
+    const previous = renderHook(() => useAgentStream());
+    act(() => previous.result.current.send("câu hỏi trước nửa đêm"));
+    complete("Dạ", { threadId: "yesterday", threadDay: "2026-11-28" });
+    previous.unmount();
+
+    vi.setSystemTime(new Date("2026-11-28T17:05:00Z"));
+    const { result } = renderHook(() => useAgentStream());
+    act(() => result.current.send("câu hỏi đầu tiên sau nửa đêm"));
+    expect(socket.emitted.at(-1)?.data).not.toHaveProperty("thread_id");
+    complete("Dạ", { threadId: "yesterday", threadDay: "2026-11-28" });
+
+    vi.setSystemTime(new Date("2026-11-28T17:45:00Z"));
+    act(() => result.current.send("câu hỏi sau 40 phút"));
+    expect(socket.emitted.at(-1)?.data).not.toHaveProperty("thread_id");
+    complete("Dạ", { threadId: "today", threadDay: "2026-11-29" });
+    act(() => result.current.send("câu hỏi tiếp theo hôm nay"));
+    expect(socket.emitted.at(-1)?.data).toMatchObject({ thread_id: "today" });
+  });
+
+  it("a legacy complete without a known thread day leaves ordinary text unscoped", () => {
+    vi.useFakeTimers({ now: new Date("2026-11-28T17:05:00Z") });
+    const { result } = renderHook(() => useAgentStream());
+    act(() => result.current.send("câu hỏi đầu tiên"));
+    complete("Dạ", { threadId: "legacy", threadDay: null });
+
+    vi.setSystemTime(new Date("2026-11-28T17:45:00Z"));
+    act(() => result.current.send("câu hỏi tiếp theo"));
     expect(socket.emitted.at(-1)?.data).not.toHaveProperty("thread_id");
   });
 
@@ -561,7 +598,9 @@ describe("useAgentStream", () => {
 
     act(() => result.current.send("hỏi chen"));
     expect(socket.emitted.at(-1)?.data).toMatchObject({ thread_id: "thread-1", interrupt_id: "I1" });
-    complete("Dạ em trả lời rồi ạ", { interrupt: { id: "I2", value: booking } });
+    complete("Dạ em trả lời rồi ạ", {
+      threadDay: "2026-11-28", interrupt: { id: "I2", value: booking },
+    });
 
     act(() => result.current.confirm("approve", "I2"));
     expect(socket.emitted.at(-1)?.data).toMatchObject({ thread_id: "thread-1", interrupt_id: "I2" });
@@ -571,7 +610,7 @@ describe("useAgentStream", () => {
     expect(socket.emitted.at(-1)?.data).toEqual({
       message: "giờ còn lịch nào không?", message_id: expect.any(String), thread_id: "thread-1",
     });
-    complete("Dạ em trả lời rồi ạ");
+    complete("Dạ em trả lời rồi ạ", { threadDay: "2026-11-28" });
 
     act(() => result.current.send("câu hỏi mới"));
     expect(socket.emitted.at(-1)?.data).not.toHaveProperty("thread_id");

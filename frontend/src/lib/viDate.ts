@@ -1,10 +1,19 @@
 const WEEKDAYS = ["Chủ Nhật", "Thứ Hai", "Thứ Ba", "Thứ Tư", "Thứ Năm", "Thứ Sáu", "Thứ Bảy"];
 
-const vnCalendarDay = new Intl.DateTimeFormat("en-CA", { timeZone: "Asia/Ho_Chi_Minh" });
+const vnCalendarDay = new Intl.DateTimeFormat("en-CA", {
+  timeZone: "Asia/Ho_Chi_Minh",
+  year: "numeric",
+  month: "2-digit",
+  day: "2-digit",
+});
 
 /** Ngày của tiệm dùng cho route API và so sánh ngày của cuộc trò chuyện. */
 export function vnDay(value: Date | string): string {
-  return vnCalendarDay.format(value instanceof Date ? value : new Date(value));
+  const date = value instanceof Date ? value : new Date(value);
+  const { year, month, day } = Object.fromEntries(
+    vnCalendarDay.formatToParts(date).map(({ type, value }) => [type, value]),
+  );
+  return `${year}-${month}-${day}`;
 }
 
 /**
