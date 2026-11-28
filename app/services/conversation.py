@@ -24,7 +24,7 @@ class ConversationService:
 
     async def append(
         self, user_id: str, role: str, content: str, source: str = "llm",
-        created_at: Optional[datetime] = None,
+        created_at: Optional[datetime] = None, *, session=None,
     ) -> None:
         """`created_at`: mốc của lượt (`now_ms()`), dùng chung với message
         trong thread checkpointer."""
@@ -38,7 +38,7 @@ class ConversationService:
                 "$set": {"updated_at": now_utc()},
                 "$setOnInsert": {"user_id": user_id, "created_at": now_utc()},
             },
-            upsert=True,
+            upsert=True, session=session,
         )
 
     async def _all_messages(self, user_id: str) -> List[ChatMessage]:

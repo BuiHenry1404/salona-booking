@@ -12,14 +12,17 @@ nguồn sự thật của hạn đề xuất (đó là `proposals.expires_at`).
 """
 from __future__ import annotations
 
+import json
 from datetime import date, datetime, timedelta
+from hashlib import sha256
 from typing import Literal, Optional, Sequence
 
 from motor.motor_asyncio import AsyncIOMotorDatabase
 from pydantic import BaseModel, TypeAdapter
+from pymongo import ReturnDocument
+from pymongo.errors import DuplicateKeyError
 
 from app.agents.salon.shared.schemas import (
-    Moment,
     PendingOutcome,
     ServiceFact,
     TurnFact,
@@ -57,6 +60,13 @@ class TurnRecord(BaseModel):
     ended_by: Optional[EndedBy] = None
     answer_source: Optional[Literal["llm", "code"]] = None
     announced: bool = False
+    client_message_id: str | None = None
+    request: dict | None = None
+    interrupt_id: str | None = None
+    bound_interrupt_id: str | None = None
+    execution_interrupt_id: str | None = None
+    execution_proposal_id: str | None = None
+    complete: dict | None = None
 
 
 async def _ensure_indexes(db: AsyncIOMotorDatabase) -> None:
@@ -88,31 +98,74 @@ class TurnLedger:
         self._db = db
         self._collection = db[LEDGER_COLLECTION]
 
+    @staticmethod
+    def _initial(turn_id, user_id, thread_id, asked_at, kind):
+        return {"turn_id": turn_id, "user_id": user_id, "thread_id": thread_id,
+                "day": to_local(asked_at).date().isoformat(), "asked_at": asked_at, "kind": kind,
+                "facts": [], "decision": None, "ended_by": None, "answer_source": None,
+                "announced": False, "created_at": asked_at}
+
     async def start(
         self, *, turn_id: str, user_id: str, thread_id: str, asked_at: datetime, kind: str
     ) -> None:
         await _ensure_indexes(self._db)
-        day = to_local(asked_at).date().isoformat()
-        await self._collection.update_one(
-            {"turn_id": turn_id},
-            {
-                "$setOnInsert": {
-                    "turn_id": turn_id,
-                    "user_id": user_id,
-                    "thread_id": thread_id,
-                    "day": day,
-                    "asked_at": asked_at,
-                    "kind": kind,
-                    "facts": [],
-                    "decision": None,
-                    "ended_by": None,
-                    "answer_source": None,
-                    "announced": False,
-                    "created_at": asked_at,
-                }
-            },
-            upsert=True,
-        )
+        doc = self._initial(turn_id, user_id, thread_id, asked_at, kind)
+        await self._collection.update_one({"turn_id": turn_id}, {"$setOnInsert": doc}, upsert=True)
+
+    async def binding(self, user_id: str, client_message_id: str) -> dict | None:
+        return await self._collection.find_one({"user_id": user_id, "client_message_id": client_message_id,
+                                                "implicit_binding": True})
+
+    async def reserve(self, *, user_id: str, thread_id: str, interrupt_id: str | None,
+                      client_message_id: str, request: dict, implicit: bool, asked_at: datetime) -> dict:
+        await _ensure_indexes(self._db)
+        key = json.dumps([user_id, thread_id, interrupt_id, client_message_id], separators=(",", ":"))
+        turn_id = sha256(key.encode()).hexdigest()
+        doc = self._initial(turn_id, user_id, thread_id, asked_at,
+                            "typed" if request["action"] == "message" else "button")
+        doc.update(client_message_id=client_message_id, interrupt_id=interrupt_id, request=request,
+                   implicit_binding=implicit)
+        try:
+            return await self._collection.find_one_and_update(
+                {"turn_id": turn_id}, {"$setOnInsert": doc}, upsert=True, return_document=ReturnDocument.AFTER)
+        except DuplicateKeyError:
+            winner = await self.binding(user_id, client_message_id) if implicit else None
+            return winner or await self._collection.find_one({"turn_id": turn_id})
+
+    async def execution(self, turn_id: str, current: dict, original_id: str) -> None:
+        await self._collection.update_one({"turn_id": turn_id}, [{"$set": {
+            "bound_interrupt_id": {"$ifNull": ["$bound_interrupt_id", {"$literal": original_id}]},
+            "execution_interrupt_id": {"$literal": current["id"]},
+            "execution_proposal_id": {"$literal": current["value"]["proposal_id"]},
+        }}])
+
+    async def reservation(self, turn_id: str) -> dict | None:
+        return await self._collection.find_one({"turn_id": turn_id})
+
+    async def complete(self, turn_id: str, payload: dict, *, facts, ended_by, source,
+                       customer_text: str, answered_at: datetime) -> dict:
+        """Publish the replay envelope and the two visible history messages in one transaction."""
+        async def write(session):
+            record = await self._collection.find_one_and_update(
+                {"turn_id": turn_id, "complete": {"$exists": False}},
+                {"$set": {"complete": payload, "ended_by": ended_by, "answer_source": source,
+                          "facts": [_FactAdapter.dump_python(f, mode="json") for f in facts]}},
+                session=session)
+            if record is None:
+                saved = await self._collection.find_one({"turn_id": turn_id}, session=session)
+                return saved["complete"]
+            if ended_by == "stale_button":
+                return payload
+            from app.services.conversation import ConversationService
+            history = ConversationService(self._db)
+            await history.append(record["user_id"], "user", customer_text,
+                                 created_at=record["asked_at"], session=session)
+            await history.append(record["user_id"], "assistant", payload["answer"], source=source,
+                                 created_at=answered_at, session=session)
+            return payload
+
+        async with await self._db.client.start_session() as session:
+            return await session.with_transaction(write)
 
     async def add_facts(self, turn_id: str, facts: Sequence[TurnFact]) -> None:
         if not facts:

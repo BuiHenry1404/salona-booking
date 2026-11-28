@@ -19,7 +19,9 @@ ALLOWED = {
     ("app/agents/salon/orchestrator/decide.py", "ProposalService(db)", "approve"),
     # Huỷ asyncio.Task của lượt cũ (supersede) trong `run_turn` của gói `salon`
     # (Task 15), không phải huỷ lịch.
-    ("app/agents/salon/turn/run.py", "previous", "cancel"),
+    ("app/agents/salon/turn/run.py", "previous.task", "cancel"),
+    # Last socket subscriber disconnected while a cancellable text turn was running.
+    ("app/agents/salon/turn/run.py", "running.task", "cancel"),
 }
 
 

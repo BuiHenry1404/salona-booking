@@ -24,8 +24,8 @@ from app.models.service import Service
 from app.models.user import User
 from app.services.appointment import AppointmentService
 from app.services.auth import AuthService
-from app.services.shop import ShopService
 from app.services.service_catalog import ServiceCatalogService
+from app.services.shop import ShopService
 from evals.checks import Check, CheckContext, ProposalSeen, TurnRecord, check_turn
 from evals.scenarios import Scenario, Slot
 from scripts.seed_services import DATA_PATH
@@ -181,8 +181,12 @@ async def run_scenario(db: AsyncIOMotorDatabase, scenario: Scenario, *,
                        turn_fn: Optional[TurnFn] = None,
                        today: Optional[date] = None) -> ScenarioRun:
     if turn_fn is None:
+        from uuid import uuid4
+
         from app.agents.salon import run_turn
-        turn_fn = run_turn
+
+        def turn_fn(db, user, question):
+            return run_turn(db, user, question, client_message_id=uuid4().hex)
     today = today or to_local(now_utc()).date()
     user = await prepare(db, scenario, today)
     ctx = await check_context(db, today)

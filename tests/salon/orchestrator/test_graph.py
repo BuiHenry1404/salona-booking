@@ -247,11 +247,11 @@ async def test_runner_emits_one_complete_with_native_pause_and_resumes_it(test_d
     monkeypatch.setattr(agent, "build_chat_model", lambda **kwargs: model)
     monkeypatch.setattr(middleware, "build_chat_model", lambda **kwargs: scripted([]))
     row = await a_proposal(test_db, user)
-    first = [e async for e in run_turn(test_db, user, "Chào em")]
+    first = [e async for e in run_turn(test_db, user, "Chào em", client_message_id="hello")]
     assert [e.type for e in first] == ["turn_started", "complete"]
     interrupt = first[-1].data["interrupt"]
     assert interrupt["id"] and interrupt["value"]["proposal_id"] == first[-1].data["proposal"]["id"] == str(row.id)
-    second = [e async for e in run_turn(test_db, user, ButtonReply(str(row.id), "yes"))]
+    second = [e async for e in run_turn(test_db, user, ButtonReply(str(row.id), "yes"), client_message_id="accept")]
     assert [e.type for e in second] == ["turn_started", "complete"]
     assert second[-1].data["interrupt"] is second[-1].data["proposal"] is None
     assert await test_db.appointments.count_documents({"status": "booked"}) == 1
@@ -295,7 +295,7 @@ async def test_fallback_preserves_pending_after_guard_exception(test_db, monkeyp
         raise RuntimeError("guard unavailable")
 
     monkeypatch.setattr(reply_guard, "validate", guard_failure)
-    events = [e async for e in run_turn(test_db, user, "Đặt cho chị 5 giờ chiều mai nhé.")]
+    events = [e async for e in run_turn(test_db, user, "Đặt cho chị 5 giờ chiều mai nhé.", client_message_id="book")]
     assert [e.type for e in events].count("complete") == 1
     data = events[-1].data
     assert "đề xuất" in data["answer"] and data["interrupt"]["value"]["proposal_id"] == data["proposal"]["id"]
@@ -404,7 +404,7 @@ async def test_production_ledger_contains_successful_service_evidence(test_db, m
     monkeypatch.setattr(agent, "build_chat_model", lambda **kwargs: model)
     monkeypatch.setattr(middleware, "build_chat_model", lambda **kwargs: scripted([]))
     use_model(monkeypatch, scripted([tool_call("get_service", {"service_id": "blk-45"}), result(status="ok")]))
-    events = [e async for e in run_turn(test_db, user, "Sơn gel giá bao nhiêu?")]
+    events = [e async for e in run_turn(test_db, user, "Sơn gel giá bao nhiêu?", client_message_id="price")]
     assert events[-1].type == "complete"
     row = await test_db.salon_turns.find_one({"user_id": str(user.id)})
     assert [f["service_id"] for f in row["facts"] if f["kind"] == "service"] == ["blk-45"]
@@ -455,10 +455,10 @@ async def test_runner_rejects_empty_text_without_consuming_pending_gate(test_db,
     monkeypatch.setattr(agent, "build_chat_model", lambda **kwargs: model)
     monkeypatch.setattr(middleware, "build_chat_model", lambda **kwargs: scripted([]))
     await a_proposal(test_db, user)
-    first = [e async for e in run_turn(test_db, user, "Chào em")]
+    first = [e async for e in run_turn(test_db, user, "Chào em", client_message_id="open")]
     config = {"configurable": {"thread_id": await latest_thread_id(test_db, user)}}
     before = await checkpoint.get_checkpointer().aget_tuple(config)
-    second = [e async for e in run_turn(test_db, user, "   ")]
+    second = [e async for e in run_turn(test_db, user, "   ", client_message_id="empty")]
     assert second[-1].type == "error"
     after = await checkpoint.get_checkpointer().aget_tuple(config)
     assert before.checkpoint["id"] == after.checkpoint["id"]

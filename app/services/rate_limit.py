@@ -14,6 +14,7 @@ class RateLimitService:
     """
 
     def __init__(self, db: AsyncIOMotorDatabase):
+        self.db = db
         self.collection = db["rate_limits"]
 
     async def hit(self, key: str, window_seconds: int = 3600, *, session=None) -> None:
@@ -72,7 +73,7 @@ class RateLimitService:
             raise RateLimitedError()
 
     async def check_and_hit(self, key: str, limit: int = 5, window_seconds: int = 3600,
-                            *, session=None) -> None:
+                            *, session=None, turn_id: str | None = None) -> None:
         """Ghi TRƯỚC rồi mới đếm — thứ tự này là cố ý.
 
         Đếm trước rồi ghi thì giữa hai thao tác có một await, và mọi request
@@ -86,6 +87,33 @@ class RateLimitService:
         burst sẽ khoá luôn người dùng thật đến hết cửa sổ. Với chức năng đổi
         mật khẩu thì chặn nhầm an toàn hơn cho lọt.
         """
+        if turn_id is not None:
+            # The durable admission survives both process restarts and expiry of the quota window.
+            async def admit(tx):
+                admitted = await self.db.salon_turns.update_one(
+                    {"turn_id": turn_id, "quota_accepted": {"$ne": True}},
+                    {"$set": {"quota_accepted": True}}, session=tx)
+                if not admitted.matched_count:
+                    return
+                # Contending admissions must conflict even when they insert different hit documents.
+                await self.collection.update_one(
+                    {"_id": "admit:" + key},
+                    {"$inc": {"version": 1}, "$set": {"expires_at": now_utc() + timedelta(seconds=window_seconds)}},
+                    upsert=True, session=tx,
+                )
+                await self.check(key, limit, window_seconds, session=tx)
+                await self.hit(key, window_seconds, session=tx)
+
+            async with await self.db.client.start_session() as tx:
+                await tx.with_transaction(admit)
+            return
         await self.hit(key, window_seconds, session=session)
         if await self._count(key, window_seconds, session=session) > limit:
             raise RateLimitedError()
+
+
+def too_fast_message(retry_after_seconds: int) -> str:
+    minutes = max(round(retry_after_seconds / 60), 1)
+    when = "1 tiếng" if minutes >= 60 else f"{minutes} phút"
+    return (f"Anh chị nhắn hơi nhanh, khoảng {when} nữa nhắn lại giúp em nhé. "
+            "Gấp thì anh chị gọi thẳng cho tiệm ạ.")

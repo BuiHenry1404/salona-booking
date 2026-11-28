@@ -220,3 +220,19 @@ async def test_service_facts_of_the_thread(test_db):
 
 async def test_collection_name_is_salon_turns(test_db):
     assert LEDGER_COLLECTION == "salon_turns"
+
+
+async def test_reservation_roundtrips_envelope_and_trusted_time(test_db):
+    import asyncio
+
+    ledger = TurnLedger(test_db)
+    now = now_utc()
+    key = {"user_id": "u", "thread_id": "t", "client_message_id": "message", "interrupt_id": "gate",
+           "request": {"action": "approve"}, "implicit": False}
+    first, retry = await asyncio.gather(ledger.reserve(**key, asked_at=now),
+                                        ledger.reserve(**key, asked_at=now + timedelta(hours=1)))
+    assert first["turn_id"] == retry["turn_id"] and first["asked_at"] == retry["asked_at"]
+    row = await ledger.record(first["turn_id"])
+    assert row.client_message_id == "message" and row.request == {"action": "approve"}
+    assert row.interrupt_id == "gate" and row.complete is None
+    assert await test_db.salon_turns.count_documents({}) == 1

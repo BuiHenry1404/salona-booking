@@ -36,9 +36,11 @@ nghiệp vụ trong Mongo sau lượt (phiên chờ, đề xuất gần nhất, 
 """
 import argparse
 import asyncio
+import json
 import time
 from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional
+from uuid import uuid4
 
 from motor.motor_asyncio import AsyncIOMotorClient
 
@@ -48,17 +50,16 @@ from app.core.clock import TZ, local_day_bounds, now_utc, to_local
 from app.core.config import settings
 from app.core.vi_format import format_vi_hhmm
 from app.infrastructure.database import ensure_indexes
+from app.models.service import Service
 from app.models.user import User
 from app.repositories.user import UserRepository
 from app.services.appointment import AppointmentService
 from app.services.auth import AuthService
 from app.services.proposal import ProposalService
+from app.services.service_catalog import ServiceCatalogService
 from app.services.waiting_session import WaitingSessionService
 from scripts.seed_dev_users import DEV_USERS
 from scripts.seed_services import DATA_PATH
-from app.models.service import Service
-from app.services.service_catalog import ServiceCatalogService
-import json
 
 
 async def clear_database(db) -> None:
@@ -201,7 +202,7 @@ async def execute_turn(turn_idx: int, db, user: User, description: str,
     error_event: Optional[Dict[str, Any]] = None
 
     started = time.monotonic()
-    async for event in run_turn(db, user, question):
+    async for event in run_turn(db, user, question, client_message_id=uuid4().hex):
         if event.type == "tool_started":
             print(f"  [TOOL BẮT ĐẦU] {event.data.get('name')} — {event.data.get('label')}")
             tools_called.append({"name": event.data.get("name")})

@@ -122,6 +122,7 @@ class SalonGraphState(SalonState):
     failed_calls: NotRequired[list]
     proposals_created: NotRequired[int]
     prepare_only: NotRequired[bool]
+    prepared_turn_id: NotRequired[Optional[str]]
     resume_turn_id: NotRequired[Optional[str]]
     resume_request: NotRequired[Optional[dict]]
     decision_action: NotRequired[Optional[str]]

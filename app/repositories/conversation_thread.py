@@ -7,6 +7,7 @@ from typing import Optional
 
 from bson import ObjectId
 from motor.motor_asyncio import AsyncIOMotorDatabase
+from pymongo.errors import DuplicateKeyError
 
 from app.core.clock import now_utc
 from app.models.conversation_thread import ConversationThread
@@ -26,6 +27,26 @@ class ConversationThreadRepository:
             {"user_id": user_id}, sort=[("started_at", -1)]
         )
         return ConversationThread(**doc) if doc else None
+
+    async def owned(self, user_id: str, thread_id: str) -> Optional[ConversationThread]:
+        if not ObjectId.is_valid(thread_id):
+            return None
+        doc = await self.collection.find_one({"_id": ObjectId(thread_id), "user_id": user_id})
+        return ConversationThread(**doc) if doc else None
+
+    async def open_automatic(self, *, user_id: str, day: date, started_at: datetime,
+                             previous_id: Optional[str]) -> tuple[ConversationThread, bool]:
+        key = {"user_id": user_id, "auto_open_day": _as_datetime(day)}
+        payload = {**key, "day": key["auto_open_day"], "started_at": started_at,
+                   "last_turn_at": started_at, "previous_id": previous_id,
+                   "created_at": started_at, "updated_at": started_at}
+        try:
+            result = await self.collection.update_one(key, {"$setOnInsert": payload}, upsert=True)
+            opened = result.upserted_id is not None
+        except DuplicateKeyError:
+            opened = False
+        doc = await self.collection.find_one(key)
+        return ConversationThread(**doc), opened
 
     async def create(
         self, *, user_id: str, day: date, started_at: datetime,
@@ -48,5 +69,5 @@ class ConversationThreadRepository:
     async def touch(self, thread_id: str, *, last_turn_at: datetime) -> None:
         await self.collection.update_one(
             {"_id": ObjectId(thread_id)},
-            {"$set": {"last_turn_at": last_turn_at, "updated_at": now_utc()}},
+            {"$max": {"last_turn_at": last_turn_at}, "$set": {"updated_at": now_utc()}},
         )

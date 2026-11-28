@@ -77,6 +77,19 @@ async def ensure_indexes(db: AsyncIOMotorDatabase) -> None:
     await db["appointments"].create_index("start_at")
     await db["appointments"].create_index([("user_id", 1), ("start_at", 1)])
 
+    await db["conversation_threads"].create_index(
+        [("user_id", 1), ("auto_open_day", 1)], unique=True,
+        partialFilterExpression={"auto_open_day": {"$type": "date"}}, name="uniq_auto_open_day",
+    )
+    await db["salon_turns"].create_index(
+        "turn_id", unique=True, name="uniq_salon_turn_id",
+        partialFilterExpression={"turn_id": {"$type": "string"}},
+    )
+    await db["salon_turns"].create_index(
+        [("user_id", 1), ("client_message_id", 1)], unique=True,
+        partialFilterExpression={"implicit_binding": True}, name="uniq_implicit_message",
+    )
+
     # TTL tự dọn token hết hạn; unique để hai token không bao giờ trùng hash.
     await db["refresh_tokens"].create_index("token_hash", unique=True)
     await db["refresh_tokens"].create_index("expires_at", expireAfterSeconds=0)

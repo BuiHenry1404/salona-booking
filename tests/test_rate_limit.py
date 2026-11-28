@@ -83,3 +83,28 @@ async def test_check_does_not_record_a_hit_of_its_own(test_db):
         await svc.check("login:ip:1.2.3.4", limit=2, window_seconds=900)
 
     assert await test_db["rate_limits"].count_documents({"key": "login:ip:1.2.3.4"}) == 1
+
+
+async def test_concurrent_chat_admissions_survive_restart_and_respect_limit(test_db):
+    import asyncio
+
+    from app.agents.salon.turn.ledger import TurnLedger
+    from app.core.clock import now_utc
+
+    ledger = TurnLedger(test_db)
+    key = "chat:user:u"
+    async def admit(i):
+        row = await ledger.reserve(user_id="u", thread_id="t", client_message_id=str(i), interrupt_id=None,
+                                   asked_at=now_utc(), implicit=True, request={"action": "message", "message": str(i)})
+        try:
+            await RateLimitService(test_db).check_and_hit(key, 2, 3600, turn_id=row["turn_id"])
+        except RateLimitedError:
+            return None
+        return row["turn_id"]
+
+    accepted = [turn_id for turn_id in await asyncio.gather(*(admit(i) for i in range(8))) if turn_id]
+    assert len(accepted) == 2
+    for turn_id in accepted:
+        await RateLimitService(test_db).check_and_hit(key, 2, 3600, turn_id=turn_id)
+    assert await test_db.rate_limits.count_documents({"key": key}) == 2
+    assert await test_db.salon_turns.count_documents({"quota_accepted": True}) == 2

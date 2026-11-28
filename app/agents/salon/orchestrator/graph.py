@@ -76,7 +76,7 @@ def build_salon_graph(db: AsyncIOMotorDatabase, user: User, holder: SnapshotHold
         if prepare:
             if intent and ctx.asked_at >= datetime.fromisoformat(intent["expires_at"]):
                 restored["booking_intent"] = None
-            return {**restored, "prepare_only": False, "resume_request": None, "resume_turn_id": None,
+            return {**restored, "prepare_only": False, "prepared_turn_id": ctx.turn_id, "resume_request": None, "resume_turn_id": None,
                     "decision_target": None, "decision_action": None,
                     "entry_route": "prepare_approval" if await live(ctx.thread_id) else END,
                     "proposal_interrupt_payload": None}
@@ -102,7 +102,7 @@ def build_salon_graph(db: AsyncIOMotorDatabase, user: User, holder: SnapshotHold
                 **restored, "booking_intent": BookingIntentController.start_turn(intent, ctx.asked_at),
                 "pending_decided": bool((restored.get("booking_control_result") or {}).get("decision")),
                 "turn_kind": "button" if button else "typed", "turn_id": ctx.turn_id,
-                "last_customer_at": ctx.asked_at.isoformat(), "prepare_only": False,
+                "last_customer_at": ctx.asked_at.isoformat(), "prepare_only": False, "prepared_turn_id": None,
                 "resume_request": None, "resume_turn_id": None, "decision_action": action if button else None,
                 "decision_target": target if button else None, "proposal_interrupt_payload": None,
                 "entry_route": "decision" if button else "orchestrator",

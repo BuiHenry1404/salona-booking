@@ -59,3 +59,24 @@ async def test_day_is_vietnam_day_not_utc(test_db):
 
     assert opened is False
     assert second.id == first.id
+
+
+@pytest.mark.parametrize("hour,opens", [(0, False), (8, True)])
+async def test_concurrent_midnight_open_has_one_winner(test_db, hour, opens):
+    import asyncio
+
+    service = ConversationThreadService(test_db)
+    first, _ = await service.current("u1", vn(2026, 11, 9, 23, 58))
+    results = await asyncio.gather(*(service.current("u1", vn(2026, 11, 10, hour, 10)) for _ in range(8)))
+    ids = {thread.id for thread, _ in results}
+    assert len(ids) == 1 and (first.id not in ids) == opens
+    assert sum(opened for _, opened in results) == int(opens)
+
+
+async def test_two_first_messages_straddling_midnight_share_a_thread(test_db):
+    import asyncio
+    service = ConversationThreadService(test_db)
+    results = await asyncio.gather(service.current("u1", vn(2026, 11, 9, 23, 58)),
+                                   service.current("u1", vn(2026, 11, 10, 0, 1)))
+    assert results[0][0].id == results[1][0].id
+    assert sum(opened for _, opened in results) == 1
