@@ -373,3 +373,56 @@ def test_other_known_service_and_day_cannot_describe_the_approved_event():
 ])
 def test_conditional_and_unaccented_negation_have_no_completed_event(text):
     assert "ungrounded_booking_claim" not in _codes(text, turn_results())
+
+
+@pytest.mark.parametrize("text", [
+    "Em chưa hủy lịch và đã đặt lịch mới cho chị rồi.",
+    "Em đã đặt lịch\nChị cần gì thêm không?",
+    "Em đã đặt lịch.Chị cần gì thêm không?",
+    "Em đã đặt lịch, hôm nay chị có muốn đổi không?",
+    "Chị chưa cần xác nhận vì em đã giữ chỗ cho chị rồi.",
+    "Em chưa hủy lịch nhưng đã đặt lịch mới cho chị rồi.",
+])
+def test_exempt_clauses_do_not_hide_a_completed_booking_claim(text):
+    assert "ungrounded_booking_claim" in _codes(text, turn_results())
+
+
+def test_proposal_does_not_ground_a_second_completed_booking_claim():
+    results = turn_results(snapshot=a_snapshot(pending=pending_at(at(15))))
+    assert _codes("Em đã tạo đề xuất đặt lịch.", results) == []
+    assert "ungrounded_booking_claim" in _codes("Em đã tạo đề xuất và đã đặt lịch cho chị rồi.", results)
+    assert "ungrounded_booking_claim" in _codes("Em đã tạo đề xuất và đặt lịch cho chị rồi.", results)
+
+
+@pytest.mark.parametrize("detail", ["vào 5 giờ chiều mai", "ngày mai lúc 5 giờ chiều", "hôm nay lúc 3 giờ chiều"])
+def test_comma_separated_event_details_must_match_the_approved_booking(detail):
+    results = turn_results(pending_outcome=outcome(at(15)), question="3 giờ hay 5 giờ chiều?")
+    assert _codes("Em đã đặt lịch cho chị rồi, vào 3 giờ chiều mai.", results) == []
+    assert "ungrounded_booking_claim" in _codes(f"Em đã đặt lịch cho chị rồi, {detail}.", results)
+
+
+def test_date_immediately_after_a_comma_still_qualifies_the_booking():
+    results = turn_results(pending_outcome=outcome(at(15)))
+    assert _codes("Em đã đặt lịch,10/11.", results) == []
+    assert "ungrounded_booking_claim" in _codes("Em đã đặt lịch,9/11.", results)
+
+
+def test_comma_separated_service_must_match_the_approved_booking():
+    results = turn_results(pending_outcome=outcome(at(15), service_ids=[GEL.id]),
+                           turn_facts=[service_fact(CAT), service_fact(GEL)])
+    assert _codes("Em đã đặt lịch cho chị rồi, dịch vụ Sơn gel.", results) == []
+    assert "ungrounded_booking_claim" in _codes("Em đã đặt lịch cho chị rồi, dịch vụ Cắt tóc nữ.", results)
+
+
+def test_time_of_a_purpose_clause_does_not_describe_the_approved_booking():
+    results = turn_results(pending_outcome=outcome(at(15)), question="3 giờ hay 5 giờ chiều?")
+    assert _codes("Em đã đặt lịch lúc 3 giờ chiều để chị xong trước 5 giờ chiều.", results) == []
+
+
+@pytest.mark.parametrize("text", [
+    "Nếu em đã gửi đề xuất và đã đặt lịch thì chị sẽ thấy tin nhắn.",
+    "Chị muốn biết em đã gửi đề xuất và đã đặt lịch chưa?",
+    "Em đã đặt lịch, vào 5 giờ chiều chưa?",
+])
+def test_coordinated_actions_inside_conditions_and_questions_are_exempt(text):
+    assert _codes(text, turn_results(question="5 giờ chiều?")) == []

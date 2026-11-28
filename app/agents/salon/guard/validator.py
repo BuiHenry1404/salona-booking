@@ -293,6 +293,7 @@ def _repeats(text: str, previous_replies: list[str]) -> bool:
 
 _ACTIONS = {"dat": "book", "doi": "move", "huy": "cancel", "tao": "proposal",
             "gui": "proposal", "giu": "hold", "chot": "hold"}
+_CLAUSE_SUBJECTS = {"em", "chi", "anh", "tiem"}
 
 
 def _claim_kinds(clause: str):
@@ -322,24 +323,70 @@ def _claim_kinds(clause: str):
             yield kind, after
 
 
-def _claim_clauses(text: str):
-    # A comma before a numeric clock in a spoken date belongs to the same event.
-    text = normalize_for_match(text)
-    for boundary in (";", "!", ".", " nhưng ", "\n"):
-        text = text.replace(boundary, "|")
-    for subject in ("em", "chị", "anh"):
-        text = text.replace(f" và {subject} ", f"|{subject} ")
-    text = text.replace("?", "?|")
-    for sentence in text.split("|"):
-        parts = sentence.split(",")
-        clause = parts[0]
-        for part in parts[1:]:
-            if part.lstrip()[:1].isdigit() or part.lstrip().startswith("lúc "):
-                clause += "," + part
-            else:
-                yield clause
-                clause = part
+def _starts_event_detail(fragment: str) -> bool:
+    tokens = words(fragment)
+    if fragment.rstrip().endswith("?"):
+        bare_tokens = [strip_diacritics(token) for token in tokens]
+        if any(subject in _CLAUSE_SUBJECTS and verb in {"co", "can", "muon", "se", "da", "chua", "den", "ghe"}
+               for subject, verb in zip(bare_tokens, bare_tokens[1:])):
+            return False
+    if tokens and strip_diacritics(tokens[0]) == "vao":
+        tokens = tokens[1:]
+    if not tokens:
+        return False
+    head = " ".join(tokens[:2])
+    bare = strip_diacritics(head)
+    return bool(head[0].isdigit() or bare.startswith(("luc ", "ngay ", "dich vu"))
+                or scan_day_offsets(head) or scan_weekdays(head)
+                or (bare.split()[0] in {"sang", "trua", "chieu", "toi", "dem"}
+                    and clocks_in_text(fragment)))
+
+
+def _coordinated_clauses(clause: str):
+    # Keep a question or condition in scope over all of its coordinated actions.
+    if clause.endswith("?") or {"neu", "khi"}.intersection(words(strip_diacritics(clause))):
         yield clause
+        return
+
+    parts = clause.split()
+    tokens = [strip_diacritics(part.strip(",.!?…")) for part in parts]
+    start = 0
+    prefix = ""
+    for i, word in enumerate(tokens[:-1]):
+        following = tokens[i + 1]
+        if word == "de" and (parts[i] == "để" or (parts[i] == "de" and following != "xuat")):
+            # Detach details of the purpose, which describes a separate, unrealized action.
+            yield prefix + " ".join(parts[start:i])
+            start, prefix = i + 1, "để "
+            continue
+        if word not in {"va", "nhung", "vi", "do", "roi"}:
+            continue
+        has_subject = following in _CLAUSE_SUBJECTS
+        verb_at = i + (2 if has_subject else 1)
+        verb = tokens[verb_at] if verb_at < len(tokens) else ""
+        left = prefix + " ".join(parts[start:i])
+        shared_completion = (word in {"va", "nhung"} and not has_subject and verb in _ACTIONS
+                             and any(_claim_kinds(left)))
+        if word == "nhung" or verb == "da" or (word == "va" and has_subject) or shared_completion:
+            yield left
+            start = i + 1
+            prefix = "đã " if shared_completion else ""
+    yield prefix + " ".join(parts[start:])
+
+
+def _claim_clauses(text: str):
+    # Preserve question marks and split before normalization can erase line boundaries.
+    for punctuation in ".!?…":
+        text = text.replace(punctuation, punctuation + "\n")
+    for line in text.replace(";", "\n").splitlines():
+        clause, *fragments = normalize_for_match(line).split(",")
+        for fragment in fragments:
+            if _starts_event_detail(fragment):
+                clause += ", " + fragment.strip()
+            else:
+                yield from _coordinated_clauses(clause)
+                clause = fragment.strip()
+        yield from _coordinated_clauses(clause)
 
 
 def _matches_event(clause: str, moment: Moment, service_ids: list[str], results: TurnResults) -> bool:

@@ -19,7 +19,6 @@ from langchain.agents.middleware import (
     AgentMiddleware,
     ModelCallLimitMiddleware,
     ModelRetryMiddleware,
-    SummarizationMiddleware,
 )
 from motor.motor_asyncio import AsyncIOMotorDatabase
 
@@ -31,6 +30,7 @@ from app.agents.salon.orchestrator.middleware.budget import (
 )
 from app.agents.salon.orchestrator.middleware.context import ContextMiddleware
 from app.agents.salon.orchestrator.middleware.reply_guard import ReplyGuardMiddleware
+from app.agents.salon.orchestrator.middleware.summary import HistorySummaryMiddleware
 from app.agents.salon.orchestrator.middleware.tool_limit import (
     DomainToolCallLimitMiddleware,
 )
@@ -62,7 +62,8 @@ def orchestrator_middleware(db: AsyncIOMotorDatabase, user: User, holder: Snapsh
         TurnStartMiddleware(),
         # Model nén nhỏ, tag riêng, không stream. Lời gọi này đi thẳng, không qua
         # `wrap_model_call`, nên BudgetMiddleware không đếm — chấp nhận.
-        SummarizationMiddleware(
+        HistorySummaryMiddleware(
+            db=db, holder=holder,
             model=build_chat_model(tags=["summary"], streaming=False, max_retries=0),
             # Mệnh đề AND: vượt ngưỡng token VÀ có ít nhất 20 message mới ngoài phần giữ.
             trigger={"tokens": settings.salon_summary_trigger_tokens,

@@ -6,6 +6,7 @@ import openai
 import pytest
 from langchain.agents.middleware.tool_call_limit import ToolCallLimitExceededError
 from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
+from structlog.testing import capture_logs
 
 from app.agents.salon.orchestrator import agent, middleware
 from app.agents.salon.orchestrator.state import SalonContext
@@ -46,10 +47,10 @@ def model_filter():
 async def run(test_db, monkeypatch):
     user = await a_user(test_db)
     await default_hours(test_db)
-    async def invoke(replies, *, question="Chào em", state=None):
+    async def invoke(replies, *, question="Chào em", state=None, history=(), summary=None):
         model = recorder(replies)
         monkeypatch.setattr(agent, "build_chat_model", lambda **kw: model)
-        monkeypatch.setattr(middleware, "build_chat_model", lambda **kw: scripted([]))
+        monkeypatch.setattr(middleware, "build_chat_model", lambda **kw: summary if summary is not None else scripted([]))
         context = SalonContext(str(user.id), "turn-seven", THREAD_ID,
                                now_utc() + timedelta(seconds=1), question, None)
         ledger = TurnLedger(test_db)
@@ -57,7 +58,7 @@ async def run(test_db, monkeypatch):
                            asked_at=context.asked_at, kind="typed")
         holder = SnapshotHolder(test_db, user, asked_at=context.asked_at, thread_id=THREAD_ID, services=ledger)
         graph = agent.build_orchestrator(test_db, user, holder)
-        value = await graph.ainvoke({**(state or {}), "messages": [HumanMessage(question)]},
+        value = await graph.ainvoke({**(state or {}), "messages": [*history, HumanMessage(question)]},
                                     {"configurable": {"thread_id": THREAD_ID},
                                      "recursion_limit": agent.recursion_limit(graph)}, context=context)
         _check_history(value["messages"])
@@ -175,6 +176,38 @@ async def test_content_filter_ends_without_draft_or_retry(run, test_db, filtered
     assert "đề xuất" in value["messages"][-1].text
     assert value["messages"][-1].additional_kwargs["salon_source"] == "code"
     assert await test_db.proposals.count_documents({"_id": proposal.id, "status": "pending"}) == 1
+
+
+@pytest.mark.parametrize("filtered", [
+    model_filter(),
+    AIMessage("Sensitive summary draft", response_metadata={"finish_reason": "content_filter"}),
+], ids=["provider-error", "finish-reason"])
+async def test_filtered_history_summary_falls_back_without_retry(run, test_db, monkeypatch, filtered):
+    user, invoke = run
+    proposal = await _pending(test_db, user)
+    monkeypatch.setattr(settings, "salon_summary_trigger_tokens", 50)
+    old = []
+    for i in range(settings.salon_summary_keep_messages):
+        old.extend([HumanMessage(f"Câu cũ {i}"), AIMessage(f"Dạ trả lời {i} ạ.")])
+    summary = scripted([filtered, AIMessage("Unexpected summary retry")], tags=("summary",))
+    question = "Chị có cần xác nhận không?"
+
+    with capture_logs() as logs:
+        value, model = await invoke([outcome("Unexpected receptionist call")], question=question, history=old,
+                                    summary=summary)
+
+    assert len(summary.calls) == 1
+    assert model.calls == []
+    assert value["messages"][-2].text == question
+    assert "đề xuất" in value["messages"][-1].text
+    assert value["messages"][-1].additional_kwargs["salon_source"] == "code"
+    assert not value.get("booking_committed_turn_id")
+    assert await test_db.proposals.count_documents({"_id": proposal.id, "status": "pending"}) == 1
+    assert [event["extra"] for event in logs if event["event"] == "model_filtered"] == [
+        {"category": "content_filter", "model": None},
+    ]
+    assert "sensitive provider details" not in str(logs)
+    assert "Sensitive summary draft" not in str(logs)
 
 
 async def test_pending_appointment_inquiry_remains_readable(run, test_db, monkeypatch):
