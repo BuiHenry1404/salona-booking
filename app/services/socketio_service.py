@@ -92,7 +92,12 @@ class SocketIOService:
     def _message_id(payload):
         return payload.get("client_message_id", payload.get("message_id"))
 
+    @staticmethod
+    def _event_scope(message_id):
+        return {"client_message_id": message_id} if isinstance(message_id, str) and message_id.strip() else {}
+
     async def _stream(self, sid, user, question, message_id, thread_id, interrupt_id):
+        scope = self._event_scope(message_id)
         # Pre-id clients sent neither a thread nor a logical message ID. Each send
         # from those clients is a new action. Native resumes always supply an ID.
         if message_id is None and thread_id is None and interrupt_id is None:
@@ -100,10 +105,12 @@ class SocketIOService:
         try:
             async for event in run_turn(self.db, user, question, client_message_id=message_id,
                                         thread_id=thread_id, interrupt_id=interrupt_id):
-                await self.sio.emit(event.type, event.data, room=sid)
+                # Complete already carries its durable identity and must replay unchanged.
+                data = event.data if event.type == "complete" else {**event.data, **scope}
+                await self.sio.emit(event.type, data, room=sid)
         except Exception:
             logger.exception("chat_turn_failed")
-            await self.sio.emit("error", {"message": TURN_ERROR_MESSAGE}, room=sid)
+            await self.sio.emit("error", {"message": TURN_ERROR_MESSAGE, **scope}, room=sid)
 
     async def handle_message(self, sid: str, user: User, message: str, message_id: Optional[str] = None,
                              *, thread_id=None, interrupt_id=None) -> None:
@@ -112,16 +119,17 @@ class SocketIOService:
 
     async def handle_button(self, sid: str, user: User, data: dict, message_id: Optional[str] = None) -> None:
         payload = data if isinstance(data, dict) else {}
+        if message_id is None:
+            message_id = self._message_id(payload)
         if "action" in payload:
             reply = ResumeAction(payload["action"])
         elif (isinstance(payload.get("proposal_id"), str) and payload["proposal_id"]
               and payload.get("decision") in BUTTON_DECISIONS):
             reply = ButtonReply(payload["proposal_id"], payload["decision"])
         else:
-            await self.sio.emit("error", {"message": TURN_ERROR_MESSAGE}, room=sid)
+            await self.sio.emit("error", {"message": TURN_ERROR_MESSAGE, **self._event_scope(message_id)}, room=sid)
             return
-        await self._stream(sid, user, reply, message_id if message_id is not None else self._message_id(payload),
-                           payload.get("thread_id"), payload.get("interrupt_id"))
+        await self._stream(sid, user, reply, message_id, payload.get("thread_id"), payload.get("interrupt_id"))
 
     async def broadcast(self, event: str, data: dict) -> None:
         """Dùng cho shop_status_changed: mọi khách đang mở app phải thấy thẻ

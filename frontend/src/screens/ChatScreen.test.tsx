@@ -3,6 +3,23 @@ import userEvent from "@testing-library/user-event";
 import { MemoryRouter } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ChatScreen } from "./ChatScreen";
+import type { BookingInterrupt, ProposalAction } from "../hooks/useAgentStream";
+
+const booking: BookingInterrupt = {
+  id: "I1",
+  value: {
+    type: "booking_proposal",
+    proposal_id: "p1",
+    kind: "book",
+    expires_at: "2030-01-01T00:00:00+07:00",
+    summary: "Đặt lịch 3 giờ chiều mai",
+    actions: [
+      { action: "approve", label: "Đồng ý" },
+      { action: "change_time", label: "Chọn giờ khác" },
+      { action: "reject", label: "Không đặt" },
+    ],
+  },
+};
 
 /** Tất cả mock đều là object mutate được — test gán giá trị rồi rerender.
  * Factory chỉ trả closure đọc biến lúc GỌI nên không dính TDZ khi hoisted. */
@@ -19,14 +36,10 @@ const stream = {
   connected: true,
   offline: false,
   failed: false,
-  proposal: null as {
-    id: string;
-    kind: "book" | "move" | "cancel";
-    expiresAt: string;
-    whenSpoken: string;
-  } | null,
+  interrupt: null as BookingInterrupt | null,
+  interruptStale: false,
   send: vi.fn<(text: string) => void>(),
-  confirm: vi.fn<(decision: "yes" | "no") => void>(),
+  confirm: vi.fn<(action: ProposalAction, interruptId: string) => void>(),
 };
 
 const shop = {
@@ -74,11 +87,13 @@ beforeEach(() => {
   stream.messages = [];
   stream.steps = [];
   stream.phase = "idle";
+  stream.connected = true;
   stream.offline = false;
   stream.failed = false;
-  stream.proposal = null;
+  stream.interrupt = null;
+  stream.interruptStale = false;
   stream.send = vi.fn<(text: string) => void>();
-  stream.confirm = vi.fn<(decision: "yes" | "no") => void>();
+  stream.confirm = vi.fn<(action: ProposalAction, interruptId: string) => void>();
   shop.status = { is_busy: false, busy_until: null, minutes_left: null };
   shop.loading = false;
   speech.supported = true;
@@ -92,6 +107,7 @@ beforeEach(() => {
 
 afterEach(() => {
   vi.unstubAllEnvs();
+  vi.useRealTimers();
 });
 
 describe("ChatScreen", () => {
@@ -364,81 +380,76 @@ describe("ChatScreen", () => {
     expect(link).toHaveAttribute("href", "/lich-su");
   });
 
-  it("36. có proposal + phase idle: hiện nút Đồng ý/Không", () => {
-    stream.proposal = {
-      id: "p1",
-      kind: "book",
-      expiresAt: "2030-01-01T00:00:00+07:00",
-      whenSpoken: "Đặt lịch 3 giờ chiều mai",
-    };
+  it("shows the current card while idle", () => {
+    stream.interrupt = booking;
     renderChat();
+    const card = screen.getByRole("group", { name: "Xác nhận đề xuất" });
+    expect(card).toHaveTextContent("Đặt lịch 3 giờ chiều mai");
+    expect(screen.getByRole("button", { name: "Chọn giờ khác" })).toBeEnabled();
+  });
+
+  it("removes the action card when a complete clears the interrupt", () => {
+    stream.interrupt = booking;
+    const view = renderChat();
     expect(screen.getByRole("button", { name: "Đồng ý" })).toBeInTheDocument();
-    expect(screen.getByRole("button", { name: "Không" })).toBeInTheDocument();
+
+    stream.interrupt = null;
+    view.rerender(<MemoryRouter><ChatScreen /></MemoryRouter>);
+
+    expect(screen.queryByRole("group", { name: "Xác nhận đề xuất" })).not.toBeInTheDocument();
   });
 
-  it("37. KHÔNG có proposal: không render nút Đồng ý/Không", () => {
+  it.each(["thinking", "tool"] as const)(
+    "keeps the current card visible and disabled during %s without a network warning",
+    (phase) => {
+      stream.interrupt = booking;
+      stream.phase = phase;
+      renderChat();
+      expect(screen.getByText("Đặt lịch 3 giờ chiều mai")).toBeInTheDocument();
+      expect(screen.getByRole("button", { name: "Đồng ý" })).toBeDisabled();
+      expect(screen.getByRole("button", { name: "Chọn giờ khác" })).toBeDisabled();
+      expect(screen.getByRole("button", { name: "Không đặt" })).toBeDisabled();
+      expect(screen.queryByText(/mất mạng/i)).not.toBeInTheDocument();
+    },
+  );
+
+  it("keeps a stale card disabled until the next complete", () => {
+    stream.interrupt = booking;
+    stream.interruptStale = true;
     renderChat();
-    expect(screen.queryByRole("button", { name: "Đồng ý" })).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Đồng ý" })).toBeDisabled();
+    expect(screen.queryByText(/mất mạng/i)).not.toBeInTheDocument();
   });
 
-  it("38. có proposal nhưng đang có lượt chạy (phase khác idle): KHÔNG hiện nút", () => {
-    stream.proposal = {
-      id: "p1",
-      kind: "book",
-      expiresAt: "2030-01-01T00:00:00+07:00",
-      whenSpoken: "Đặt lịch 3 giờ chiều mai",
-    };
-    stream.phase = "thinking";
+  it("confirms the selected action against the shown interrupt", async () => {
+    stream.interrupt = booking;
     renderChat();
-    expect(screen.queryByRole("button", { name: "Đồng ý" })).not.toBeInTheDocument();
+    await userEvent.setup().click(screen.getByRole("button", { name: "Chọn giờ khác" }));
+    expect(stream.confirm).toHaveBeenCalledWith("change_time", "I1");
   });
 
-  it("39. bấm Đồng ý: gọi confirm('yes') của hook", async () => {
-    stream.proposal = {
-      id: "p1",
-      kind: "book",
-      expiresAt: "2030-01-01T00:00:00+07:00",
-      whenSpoken: "Đặt lịch 3 giờ chiều mai",
-    };
-    renderChat();
-    const user = userEvent.setup();
-    await user.click(screen.getByRole("button", { name: "Đồng ý" }));
-    expect(stream.confirm).toHaveBeenCalledWith("yes");
-  });
-
-  it("40. đề xuất hết hạn: nút mờ đi SAU 15 giây mà không cần sự kiện mới từ server", () => {
+  it("disables actions as soon as the proposal expires", () => {
     const start = Date.now();
     vi.useFakeTimers({ now: start });
-    // Còn hiệu lực 5 giây nữa lúc render — chưa hết hạn.
-    stream.proposal = {
-      id: "p1",
-      kind: "book",
-      expiresAt: new Date(start + 5000).toISOString(),
-      whenSpoken: "Đặt lịch 3 giờ chiều mai",
+    stream.interrupt = {
+      ...booking,
+      value: { ...booking.value, expires_at: new Date(start + 5000).toISOString() },
     };
     renderChat();
-    expect(screen.getByRole("button", { name: "Đồng ý" })).not.toBeDisabled();
+    expect(screen.getByRole("button", { name: "Đồng ý" })).toBeEnabled();
 
-    // Tick đồng hồ nội bộ (mỗi 15s) — KHÔNG có complete/turn_started mới nào
-    // từ server, nút phải tự mờ đi.
-    act(() => {
-      vi.advanceTimersByTime(15000);
-    });
+    act(() => vi.advanceTimersByTime(5000));
 
     expect(screen.getByRole("button", { name: "Đồng ý" })).toBeDisabled();
-    vi.useRealTimers();
+    expect(screen.getByText(/đề xuất đã hết hạn/i)).toBeInTheDocument();
   });
 
-  it("41. mất mạng + có proposal: nút Đồng ý/Không bị disable", () => {
-    stream.proposal = {
-      id: "p1",
-      kind: "book",
-      expiresAt: "2030-01-01T00:00:00+07:00",
-      whenSpoken: "Đặt lịch 3 giờ chiều mai",
-    };
+  it("disables actions offline even while no turn is pending", () => {
+    stream.interrupt = booking;
     stream.offline = true;
+    stream.connected = false;
     renderChat();
     expect(screen.getByRole("button", { name: "Đồng ý" })).toBeDisabled();
-    expect(screen.getByRole("button", { name: "Không" })).toBeDisabled();
+    expect(screen.getByText(/chờ chút rồi bấm lại/i)).toBeInTheDocument();
   });
 });

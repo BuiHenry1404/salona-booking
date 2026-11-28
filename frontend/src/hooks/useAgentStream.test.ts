@@ -47,6 +47,57 @@ beforeEach(() => {
   released = 0;
 });
 
+function messageId(index = -1) {
+  const sent = socket.emitted.at(index);
+  if (!sent) throw new Error("Expected an emitted request");
+  return (sent.data as { message_id: string }).message_id;
+}
+
+const booking = {
+  type: "booking_proposal",
+  proposal_id: "proposal-1",
+  kind: "book",
+  summary: "Đặt lịch 3 giờ chiều mai",
+  expires_at: "2030-01-01T00:00:00+07:00",
+  actions: [
+    { action: "approve", label: "Đồng ý" },
+    { action: "change_time", label: "Chọn giờ khác" },
+    { action: "reject", label: "Không đặt" },
+  ],
+};
+
+function complete(
+  answer: string,
+  { interrupt = null, clientId = messageId(), turnId = `turn-${clientId}`, threadId = "thread-1" }: {
+    interrupt?: { id: string; value: typeof booking } | null;
+    clientId?: string;
+    turnId?: string;
+    threadId?: string;
+  } = {},
+) {
+  act(() => socket.fire("complete", {
+    answer, client_message_id: clientId, turn_id: turnId, thread_id: threadId, interrupt,
+    proposal: null,
+  }));
+}
+
+function startApproval() {
+  const view = renderHook(() => useAgentStream());
+  act(() => view.result.current.send("cho cô đặt lịch chiều mai"));
+  complete("Dạ anh chị xem đề xuất giúp em ạ.", { interrupt: { id: "I1", value: booking } });
+  return view;
+}
+
+function disconnect() {
+  socket.connected = false;
+  act(() => socket.fire("disconnect"));
+}
+
+function reconnect() {
+  socket.connected = true;
+  act(() => socket.fire("connect"));
+}
+
 describe("useAgentStream", () => {
   it("A. send online: thêm bong bóng khách, emit đúng payload, phase thinking", () => {
     const { result } = renderHook(() => useAgentStream());
@@ -85,18 +136,20 @@ describe("useAgentStream", () => {
     expect(socket.emitted).toEqual([]);
   });
 
-  it("D. nhiều câu offline: reconnect flush đúng thứ tự, mỗi câu emit 1 lần, không bubble đôi", () => {
+  it("reconnect sends all offline text in order", () => {
     const { result } = renderHook(() => useAgentStream());
     socket.connected = false;
     act(() => result.current.send("câu một"));
     act(() => result.current.send("câu hai"));
 
-    socket.connected = true;
-    act(() => socket.fire("connect"));
+    reconnect();
+    expect(socket.emitted).toHaveLength(1);
+    expect(result.current.messages[1]?.pending).toBe(true);
+    complete("câu trả lời một");
 
     expect(socket.emitted).toEqual([
       { event: "send_message", data: { message: "câu một", message_id: expect.any(String) } },
-      { event: "send_message", data: { message: "câu hai", message_id: expect.any(String) } },
+      { event: "send_message", data: { message: "câu hai", message_id: expect.any(String), thread_id: "thread-1" } },
     ]);
     expect(result.current.messages.every((m) => !m.pending)).toBe(true);
     expect(result.current.messages.filter((m) => m.role === "user")).toHaveLength(2);
@@ -104,8 +157,9 @@ describe("useAgentStream", () => {
 
   it("E. MẤT MẠNG GIỮA CHỪNG: câu đã hiện giữ nguyên, offline=true", () => {
     const { result } = renderHook(() => useAgentStream());
-    act(() => socket.fire("complete", { answer: "Dạ mai 3 giờ còn trống ạ" }));
-    act(() => socket.fire("disconnect"));
+    act(() => result.current.send("mai 3h được không em"));
+    complete("Dạ mai 3 giờ còn trống ạ");
+    disconnect();
 
     expect(result.current.offline).toBe(true);
     expect(result.current.messages.at(-1)?.text).toBe("Dạ mai 3 giờ còn trống ạ");
@@ -124,6 +178,7 @@ describe("useAgentStream", () => {
     const { result } = renderHook(() => useAgentStream());
     act(() => result.current.send("gì đó"));
     act(() => socket.fire("error", { message: "lỗi cũ" }));
+    act(() => result.current.send("câu mới"));
     act(() => socket.fire("turn_started"));
     expect(result.current.phase).toBe("thinking");
     expect(result.current.failed).toBe(false);
@@ -131,6 +186,7 @@ describe("useAgentStream", () => {
 
   it("tool_started hiện label, không hiện tên tool", () => {
     const { result } = renderHook(() => useAgentStream());
+    act(() => result.current.send("mai 3h được không em"));
     // Nhãn do server gửi (`TOOL_LABELS` của gói salon) — kể cả tool frontend
     // chưa từng biết tên.
     act(() =>
@@ -146,6 +202,7 @@ describe("useAgentStream", () => {
 
   it("I. tool_started thiếu label: câu chung, không lộ tên thô/dấu gạch dưới", () => {
     const { result } = renderHook(() => useAgentStream());
+    act(() => result.current.send("mai 3h được không em"));
     act(() => socket.fire("tool_started", { name: "some_new_internal_tool_v2" }));
     act(() => socket.fire("tool_started", { name: "other_tool", label: "" }));
 
@@ -155,6 +212,7 @@ describe("useAgentStream", () => {
 
   it("J. tool_finished: GIỮ LẠI dòng đã xong chứ không xoá, vẫn là label của server", () => {
     const { result } = renderHook(() => useAgentStream());
+    act(() => result.current.send("mai 3h được không em"));
     act(() =>
       socket.fire("tool_started", { name: "find_free_slots", label: "Đang xem lịch trống…" }),
     );
@@ -184,7 +242,7 @@ describe("useAgentStream", () => {
     expect(result.current.messages.filter((m) => m.role === "bot")).toHaveLength(0);
     expect(result.current.phase).toBe("thinking");
 
-    act(() => socket.fire("complete", { answer: "Dạ mai 3 giờ chiều còn trống ạ", proposal: null }));
+    complete("Dạ mai 3 giờ chiều còn trống ạ");
 
     const bot = result.current.messages.filter((m) => m.role === "bot");
     expect(bot).toHaveLength(1);
@@ -194,9 +252,10 @@ describe("useAgentStream", () => {
 
   it("M. complete sau tool: clear steps, phase idle", () => {
     const { result } = renderHook(() => useAgentStream());
+    act(() => result.current.send("mai 3h được không em"));
     act(() => socket.fire("turn_started"));
     act(() => socket.fire("tool_started", { name: "parse_time", label: "Đang xem lịch…" }));
-    act(() => socket.fire("complete", { answer: "Dạ mai 3 giờ chiều còn trống ạ" }));
+    complete("Dạ mai 3 giờ chiều còn trống ạ");
 
     const bot = result.current.messages.filter((m) => m.role === "bot");
     expect(bot).toHaveLength(1);
@@ -207,8 +266,9 @@ describe("useAgentStream", () => {
 
   it("N. complete khi chưa có token: vẫn tạo assistant bubble final", () => {
     const { result } = renderHook(() => useAgentStream());
+    act(() => result.current.send("mai 3h được không em"));
     act(() => socket.fire("turn_started"));
-    act(() => socket.fire("complete", { answer: "Dạ chủ tiệm đang rảnh ạ" }));
+    complete("Dạ chủ tiệm đang rảnh ạ");
 
     expect(result.current.messages.at(-1)).toMatchObject({
       role: "bot",
@@ -218,9 +278,10 @@ describe("useAgentStream", () => {
 
   it("O. DUPLICATE complete cùng turn: chỉ finalize MỘT lần, không bubble thứ hai", () => {
     const { result } = renderHook(() => useAgentStream());
+    act(() => result.current.send("mai 3h được không em"));
     act(() => socket.fire("turn_started"));
-    act(() => socket.fire("complete", { answer: "Dạ được ạ" }));
-    act(() => socket.fire("complete", { answer: "Dạ được ạ" }));
+    complete("Dạ được ạ");
+    complete("Dạ được ạ");
 
     const bot = result.current.messages.filter((m) => m.role === "bot");
     expect(bot).toHaveLength(1);
@@ -229,11 +290,12 @@ describe("useAgentStream", () => {
 
   it("P. turn mới sau complete: guard reset, complete của turn mới hoạt động", () => {
     const { result } = renderHook(() => useAgentStream());
-    act(() => socket.fire("complete", { answer: "câu trả lời một" }));
+    act(() => result.current.send("câu hỏi một"));
+    complete("câu trả lời một");
 
     act(() => result.current.send("câu hỏi hai"));
     act(() => socket.fire("turn_started"));
-    act(() => socket.fire("complete", { answer: "câu trả lời hai" }));
+    complete("câu trả lời hai");
 
     const bot = result.current.messages.filter((m) => m.role === "bot");
     expect(bot.map((m) => m.text)).toEqual(["câu trả lời một", "câu trả lời hai"]);
@@ -260,8 +322,9 @@ describe("useAgentStream", () => {
     const { result } = renderHook(() => useAgentStream());
     act(() => result.current.send("hỏi gì đó"));
     act(() => socket.fire("error", { message: "Máy đang bận chút xíu ạ" }));
+    act(() => result.current.send("câu hỏi mới"));
     act(() => socket.fire("turn_started"));
-    act(() => socket.fire("complete", { answer: "Dạ chị cần gì ạ?" }));
+    complete("Dạ chị cần gì ạ?");
 
     expect(result.current.messages.filter((m) => m.role === "bot").map((m) => m.text))
       .toEqual(["Máy đang bận chút xíu ạ", "Dạ chị cần gì ạ?"]);
@@ -283,7 +346,8 @@ describe("useAgentStream", () => {
     first.unmount();
     const second = renderHook(() => useAgentStream());
 
-    act(() => socket.fire("complete", { answer: "Xin chào" }));
+    act(() => second.result.current.send("chào em"));
+    complete("Xin chào");
 
     const bot = second.result.current.messages.filter((m) => m.role === "bot");
     expect(bot).toHaveLength(1);
@@ -291,40 +355,37 @@ describe("useAgentStream", () => {
     expect(released).toBe(1); // đúng một release cho mỗi chu kỳ mount
   });
 
-  it("T. disconnect KHÔNG resend: reconnect không gửi lại message đã emit", () => {
+  it("does not retry a request already completed before disconnect", () => {
     const { result } = renderHook(() => useAgentStream());
     act(() => result.current.send("câu đã gửi rồi"));
-    expect(socket.emitted).toHaveLength(1);
+    complete("Dạ vâng ạ");
 
-    act(() => socket.fire("disconnect"));
-    act(() => socket.fire("connect"));
+    disconnect();
+    reconnect();
 
     expect(socket.emitted).toHaveLength(1);
     expect(result.current.messages.filter((m) => m.role === "user")).toHaveLength(1);
   });
 
-  it("U. REGRESSION: complete phải tự đưa failed về false (không nhờ turn_started)", () => {
+  it("a replay can complete an active request without turn_started", () => {
     const { result } = renderHook(() => useAgentStream());
 
-    // Lượt trước hỏng → failed=true.
+    act(() => result.current.send("hỏi gì đó"));
     act(() => socket.fire("error", { message: "Máy đang bận chút xíu ạ" }));
     expect(result.current.failed).toBe(true);
 
-    // Lượt mới: KHÔNG qua turn_started (đường gửi lại lỗi mạng vẫn có thể
-    // thiếu) — complete đến trực tiếp. Chính onComplete phải reset failed.
-    act(() => socket.fire("complete", { answer: "Đã ổn ạ" }));
+    act(() => result.current.send("câu hỏi mới"));
+    complete("Đã ổn ạ");
 
     expect(result.current.failed).toBe(false);
     expect(result.current.phase).toBe("idle");
-    const bot = result.current.messages.filter((m) => m.role === "bot");
-    expect(bot.map((m) => m.text)).toEqual([
-      "Máy đang bận chút xíu ạ",
-      "Đã ổn ạ",
-    ]);
+    expect(result.current.messages.filter((m) => m.role === "bot").map((m) => m.text))
+      .toEqual(["Máy đang bận chút xíu ạ", "Đã ổn ạ"]);
   });
 
   it("V. REGRESSION: cùng tool chạy 2 lần — tool_finished chỉ đích MỘT invocation gần nhất", () => {
     const { result } = renderHook(() => useAgentStream());
+    act(() => result.current.send("mai 3h được không em"));
     const label = "Đang xem lịch trống…";
     act(() => socket.fire("tool_started", { name: "find_free_slots", label }));
     act(() => socket.fire("tool_started", { name: "find_free_slots", label }));
@@ -373,7 +434,7 @@ describe("useAgentStream", () => {
       { name: "find_free_slots", label, done: true, ok: true },
     ]);
 
-    act(() => socket.fire("complete", { answer: "Dạ chào cô, hôm nay tiệm còn trống buổi sáng ạ." }));
+    complete("Dạ chào cô, hôm nay tiệm còn trống buổi sáng ạ.");
 
     // Câu của khách phải còn.
     expect(result.current.messages[0]).toMatchObject({ role: "user" });
@@ -385,147 +446,257 @@ describe("useAgentStream", () => {
     expect(result.current.failed).toBe(false);
   });
 
-  it("Y. complete kèm proposal: proposal được điền từ data (snake_case → camelCase)", () => {
-    const { result } = renderHook(() => useAgentStream());
-    act(() =>
-      socket.fire("complete", {
-        answer: "Dạ đặt lịch 3 giờ chiều mai giúp cô nhé ạ?",
-        proposal: {
-          id: "p1",
-          kind: "book",
-          expires_at: "2030-01-01T00:00:00+07:00",
-          when_spoken: "Đặt lịch 3 giờ chiều mai",
-        },
-      }),
-    );
+  it("inquiry replaces buttons with the new interrupt", () => {
+    const { result } = startApproval();
+    expect(result.current.interrupt).toMatchObject({ id: "I1", value: booking });
 
-    expect(result.current.proposal).toEqual({
-      id: "p1",
-      kind: "book",
-      expiresAt: "2030-01-01T00:00:00+07:00",
-      whenSpoken: "Đặt lịch 3 giờ chiều mai",
+    act(() => result.current.send("tiệm mở tới mấy giờ?"));
+
+    expect(result.current.interrupt?.id).toBe("I1");
+    expect(result.current.phase).toBe("thinking");
+    expect(socket.emitted.at(-1)).toEqual({
+      event: "send_message",
+      data: {
+        message: "tiệm mở tới mấy giờ?",
+        message_id: expect.any(String),
+        thread_id: "thread-1",
+        interrupt_id: "I1",
+      },
+    });
+
+    const next = { ...booking, summary: "Đặt lịch 4 giờ chiều mai" };
+    complete("Dạ tới 7 giờ ạ", { interrupt: { id: "I2", value: next } });
+    expect(result.current.phase).toBe("idle");
+    expect(result.current.interrupt).toEqual({ id: "I2", value: next });
+  });
+
+  it("ignores an older complete both during and after a newer inquiry", () => {
+    const { result } = startApproval();
+    const previous = messageId();
+    act(() => result.current.send("hỏi chen"));
+    complete("câu trả lời cũ đến trễ", { clientId: previous, turnId: "late-turn" });
+    expect(result.current.phase).toBe("thinking");
+    expect(result.current.interrupt?.id).toBe("I1");
+
+    const newest = { id: "I2", value: booking };
+    complete("câu trả lời mới", { interrupt: newest });
+    complete("câu trả lời cũ đến trễ", {
+      clientId: previous, turnId: "late-turn", interrupt: { id: "I1", value: booking },
+      threadId: "obsolete-thread",
+    });
+    expect(result.current.interrupt).toEqual(newest);
+    expect(result.current.messages.filter((m) => m.role === "bot").map((m) => m.text))
+      .toEqual(["Dạ anh chị xem đề xuất giúp em ạ.", "câu trả lời mới"]);
+    act(() => result.current.send("hỏi tiếp"));
+    expect(socket.emitted.at(-1)?.data).toMatchObject({ thread_id: "thread-1", interrupt_id: "I2" });
+  });
+
+  it("a second live ordinary question still supersedes the first", () => {
+    const { result } = renderHook(() => useAgentStream());
+    act(() => result.current.send("câu hỏi một"));
+    const first = messageId();
+    act(() => result.current.send("câu hỏi hai"));
+    expect(socket.emitted).toHaveLength(2);
+
+    complete("câu trả lời một", { clientId: first });
+    expect(result.current.phase).toBe("thinking");
+    complete("câu trả lời hai");
+
+    expect(result.current.messages.filter((m) => m.role === "bot").map((m) => m.text))
+      .toEqual(["câu trả lời hai"]);
+  });
+
+  it("ignores superseded progress and errors while the latest ordinary request completes", () => {
+    const { result } = renderHook(() => useAgentStream());
+    act(() => result.current.send("câu hỏi một"));
+    const first = messageId();
+    act(() => result.current.send("câu hỏi hai"));
+    const second = messageId();
+    act(() => socket.fire("tool_started", {
+      name: "find_free_slots", label: "Đang xem lịch…", client_message_id: second,
+    }));
+
+    act(() => {
+      socket.fire("turn_started", { client_message_id: first });
+      socket.fire("tool_finished", { name: "find_free_slots", client_message_id: first });
+      socket.fire("tool_started", { name: "unrelated", client_message_id: first });
+      socket.fire("error", { message: "Lỗi của câu đầu", client_message_id: first });
+    });
+    expect(result.current.failed).toBe(false);
+    expect(result.current.phase).toBe("tool");
+    expect(result.current.steps).toMatchObject([{ name: "find_free_slots", done: false }]);
+
+    complete("Dạ em trả lời câu hai ạ");
+    expect(result.current.messages.filter((m) => m.role === "bot").map((m) => m.text))
+      .toEqual(["Dạ em trả lời câu hai ạ"]);
+  });
+
+  it("an unsolicited complete with no client message ID cannot open an approval", () => {
+    const { result } = renderHook(() => useAgentStream());
+    act(() => socket.fire("complete", {
+      answer: "lượt chưa yêu cầu", turn_id: "unscoped", thread_id: "thread-1",
+      interrupt: { id: "I1", value: booking },
+    }));
+    expect(result.current.messages).toEqual([]);
+    expect(result.current.interrupt).toBeNull();
+  });
+
+  it("a stale reconnect retry preserves its envelope and the next text rediscovers the gate", () => {
+    const { result } = startApproval();
+    act(() => result.current.confirm("approve", "I1"));
+    const firstAction = socket.emitted.at(-1);
+    const actionId = messageId();
+
+    disconnect();
+    reconnect();
+    expect(socket.emitted.at(-1)).toEqual(firstAction);
+    act(() => socket.fire("error", { code: "stale", client_message_id: actionId }));
+    expect(result.current.interrupt?.id).toBe("I1");
+    expect(result.current.interruptStale).toBe(true);
+    act(() => result.current.confirm("approve", "I1"));
+    expect(socket.emitted).toHaveLength(3);
+
+    act(() => result.current.send("giờ còn lịch nào không?"));
+    expect(socket.emitted.at(-1)?.data).toEqual({
+      message: "giờ còn lịch nào không?", message_id: expect.any(String), thread_id: "thread-1",
+    });
+    complete("Dạ em có đề xuất này ạ", { interrupt: { id: "I2", value: booking } });
+    expect(result.current.interrupt?.id).toBe("I2");
+    expect(result.current.interruptStale).toBe(false);
+  });
+
+  it("a previously processed turn cannot finalize another active message", () => {
+    const { result } = renderHook(() => useAgentStream());
+    act(() => result.current.send("câu hỏi một"));
+    complete("câu trả lời một", { turnId: "original-turn" });
+    act(() => result.current.send("câu hỏi hai"));
+
+    complete("câu trả lời bị replay", { turnId: "original-turn" });
+    expect(result.current.phase).toBe("thinking");
+    complete("câu trả lời hai");
+    expect(result.current.messages.filter((m) => m.role === "bot").map((m) => m.text))
+      .toEqual(["câu trả lời một", "câu trả lời hai"]);
+  });
+
+  it("a complete with interrupt null clears the card", () => {
+    const { result } = startApproval();
+    act(() => result.current.send("thôi để lần khác"));
+    complete("Dạ vâng ạ");
+    expect(result.current.interrupt).toBeNull();
+  });
+
+  it("retry retains original interrupt and message ids", () => {
+    const { result } = startApproval();
+    act(() => result.current.confirm("change_time", "I1"));
+    const original = socket.emitted.at(-1);
+    expect(original).toEqual({
+      event: "confirm_proposal",
+      data: {
+        action: "change_time",
+        thread_id: "thread-1",
+        interrupt_id: "I1",
+        message_id: expect.any(String),
+      },
+    });
+
+    disconnect();
+    reconnect();
+    expect(socket.emitted.slice(1)).toEqual([original, original]);
+    expect(result.current.messages.filter((m) => m.text === "Chọn giờ khác")).toHaveLength(1);
+    complete("Dạ anh chị muốn chọn khung giờ nào ạ?");
+    expect(result.current.phase).toBe("idle");
+  });
+
+  it("retries a typed inquiry before sending offline text against the next interrupt", () => {
+    const { result } = startApproval();
+    act(() => result.current.send("tiệm mở tới mấy giờ?"));
+    const original = socket.emitted.at(-1);
+    expect(original?.data).toMatchObject({ thread_id: "thread-1", interrupt_id: "I1" });
+
+    disconnect();
+    act(() => result.current.send("có chỗ để xe không?"));
+    act(() => result.current.send("giá bao nhiêu?"));
+    reconnect();
+    expect(socket.emitted.slice(1)).toEqual([original, original]);
+
+    complete("Dạ tới 7 giờ ạ", { interrupt: { id: "I2", value: booking } });
+    expect(socket.emitted.at(-1)).toEqual({
+      event: "send_message",
+      data: {
+        message: "có chỗ để xe không?",
+        message_id: expect.any(String),
+        thread_id: "thread-1",
+        interrupt_id: "I2",
+      },
+    });
+
+    complete("Dạ có ạ", { interrupt: { id: "I3", value: booking } });
+    expect(socket.emitted.at(-1)?.data).toMatchObject({
+      message: "giá bao nhiêu?", interrupt_id: "I3",
+    });
+    expect(result.current.messages.every((m) => !m.pending)).toBe(true);
+  });
+
+  it("queues live text behind an approval already sent", () => {
+    const { result } = startApproval();
+    act(() => result.current.confirm("approve", "I1"));
+    act(() => result.current.send("có chỗ để xe không?"));
+    expect(socket.emitted).toHaveLength(2);
+
+    complete("Dạ em đã đặt lịch ạ");
+    expect(socket.emitted.at(-1)).toEqual({
+      event: "send_message",
+      data: { message: "có chỗ để xe không?", message_id: expect.any(String), thread_id: "thread-1" },
     });
   });
 
-  it("Z. complete không proposal: proposal là null", () => {
-    const { result } = renderHook(() => useAgentStream());
-    act(() => socket.fire("complete", { answer: "Dạ vâng ạ" }));
-    expect(result.current.proposal).toBeNull();
-  });
+  it("two button presses before the next render send one action", () => {
+    const { result } = startApproval();
+    act(() => {
+      result.current.confirm("approve", "I1");
+      result.current.confirm("reject", "I1");
+    });
 
-  it("AA. complete mới THAY proposal cũ bằng giá trị mới (hoặc null)", () => {
-    const { result } = renderHook(() => useAgentStream());
-    act(() =>
-      socket.fire("complete", {
-        answer: "câu 1",
-        proposal: {
-          id: "p1",
-          kind: "book",
-          expires_at: "2030-01-01T00:00:00+07:00",
-          when_spoken: "Đặt lịch 3 giờ chiều mai",
-        },
-      }),
-    );
-    expect(result.current.proposal?.id).toBe("p1");
-
-    act(() => socket.fire("turn_started"));
-    act(() => socket.fire("complete", { answer: "câu 2" }));
-    expect(result.current.proposal).toBeNull();
-  });
-
-  it("BB. confirm('yes'): emit confirm_proposal đúng payload, thêm bong bóng 'Đồng ý', xoá proposal, phase thinking", () => {
-    const { result } = renderHook(() => useAgentStream());
-    act(() =>
-      socket.fire("complete", {
-        answer: "Dạ đặt lịch 3 giờ chiều mai giúp cô nhé ạ?",
-        proposal: {
-          id: "p1",
-          kind: "book",
-          expires_at: "2030-01-01T00:00:00+07:00",
-          when_spoken: "Đặt lịch 3 giờ chiều mai",
-        },
-      }),
-    );
-
-    act(() => result.current.confirm("yes"));
-
-    expect(socket.emitted).toEqual([
-      {
-        event: "confirm_proposal",
-        data: { proposal_id: "p1", decision: "yes", message_id: expect.any(String) },
-      },
+    expect(socket.emitted.slice(1)).toEqual([
+      { event: "confirm_proposal", data: expect.objectContaining({ action: "approve" }) },
     ]);
-    expect(result.current.messages.at(-1)).toMatchObject({ role: "user", text: "Đồng ý" });
-    expect(result.current.proposal).toBeNull();
-    expect(result.current.phase).toBe("thinking");
+    expect(result.current.messages.at(-1)?.text).toBe("Đồng ý");
+    expect(result.current.interrupt?.id).toBe("I1");
   });
 
-  it("CC. confirm('no'): bong bóng 'Không'", () => {
-    const { result } = renderHook(() => useAgentStream());
-    act(() =>
-      socket.fire("complete", {
-        answer: "Dạ huỷ lịch 3 giờ chiều mai giúp cô nhé ạ?",
-        proposal: {
-          id: "p2",
-          kind: "cancel",
-          expires_at: "2030-01-01T00:00:00+07:00",
-          when_spoken: "Huỷ lịch 3 giờ chiều mai",
-        },
-      }),
-    );
+  it("blocks an action from an older card and actions during a side inquiry", () => {
+    const { result } = startApproval();
+    act(() => result.current.send("hỏi chen"));
+    act(() => result.current.confirm("approve", "I1"));
+    expect(socket.emitted).toHaveLength(2);
+    complete("Dạ em trả lời rồi ạ", { interrupt: { id: "I2", value: booking } });
 
-    act(() => result.current.confirm("no"));
+    act(() => result.current.confirm("approve", "I1"));
+    expect(socket.emitted).toHaveLength(2);
 
-    expect(result.current.messages.at(-1)).toMatchObject({ role: "user", text: "Không" });
-    expect(socket.emitted[0]).toMatchObject({ data: { decision: "no" } });
+    act(() => result.current.confirm("approve", "I2"));
+    expect(socket.emitted.at(-1)?.data).toMatchObject({ action: "approve", interrupt_id: "I2" });
   });
 
-  it("DD. send(): câu gõ mới xoá proposal đang treo", () => {
-    const { result } = renderHook(() => useAgentStream());
-    act(() =>
-      socket.fire("complete", {
-        answer: "Dạ đặt lịch 3 giờ chiều mai giúp cô nhé ạ?",
-        proposal: {
-          id: "p1",
-          kind: "book",
-          expires_at: "2030-01-01T00:00:00+07:00",
-          when_spoken: "Đặt lịch 3 giờ chiều mai",
-        },
-      }),
-    );
-    act(() => result.current.send("thôi để con nhắn lại"));
-    expect(result.current.proposal).toBeNull();
+  it("blocks approval at the expiry boundary", () => {
+    vi.useFakeTimers({ now: Date.parse(booking.expires_at) });
+    try {
+      const { result } = startApproval();
+      act(() => result.current.confirm("approve", "I1"));
+      expect(socket.emitted).toHaveLength(1);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
-  it("EE. confirm() lúc MẤT MẠNG: không emit, không bong bóng, proposal GIỮ NGUYÊN", () => {
-    const { result } = renderHook(() => useAgentStream());
-    act(() =>
-      socket.fire("complete", {
-        answer: "Dạ đặt lịch 3 giờ chiều mai giúp cô nhé ạ?",
-        proposal: {
-          id: "p1",
-          kind: "book",
-          expires_at: "2030-01-01T00:00:00+07:00",
-          when_spoken: "Đặt lịch 3 giờ chiều mai",
-        },
-      }),
-    );
+  it("does not queue or send an action clicked offline", () => {
+    const { result } = startApproval();
+    disconnect();
+    act(() => result.current.confirm("approve", "I1"));
+    reconnect();
 
-    socket.connected = false;
-    act(() => result.current.confirm("yes"));
-
-    expect(socket.emitted).toEqual([]);
+    expect(socket.emitted).toHaveLength(1);
     expect(result.current.messages.some((m) => m.text === "Đồng ý")).toBe(false);
-    expect(result.current.proposal?.id).toBe("p1");
-    // Khách có mạng lại rồi bấm lại thì vẫn đi đúng đường bình thường.
-    socket.connected = true;
-    act(() => result.current.confirm("yes"));
-    expect(socket.emitted).toEqual([
-      {
-        event: "confirm_proposal",
-        data: { proposal_id: "p1", decision: "yes", message_id: expect.any(String) },
-      },
-    ]);
-    expect(result.current.proposal).toBeNull();
+    expect(result.current.interrupt?.id).toBe("I1");
   });
 });

@@ -1,64 +1,96 @@
-import { render, screen } from "@testing-library/react";
+import { render, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { describe, expect, it, vi } from "vitest";
 import { ConfirmButtons } from "./ConfirmButtons";
-import type { Proposal } from "../hooks/useAgentStream";
+import type { BookingInterrupt } from "../hooks/useAgentStream";
 
-const proposal: Proposal = {
-  id: "p1",
-  kind: "book",
-  expiresAt: "2030-01-01T00:00:00+07:00",
-  whenSpoken: "Đặt lịch 3 giờ chiều mai",
+const booking: BookingInterrupt = {
+  id: "I1",
+  value: {
+    type: "booking_proposal",
+    proposal_id: "p1",
+    kind: "book",
+    expires_at: "2030-01-01T00:00:00+07:00",
+    summary: "Đặt lịch 3 giờ chiều mai",
+    actions: [
+      { action: "approve", label: "Đồng ý" },
+      { action: "change_time", label: "Chọn giờ khác" },
+      { action: "reject", label: "Không đặt" },
+    ],
+  },
 };
 
+function buttons() {
+  return within(screen.getByRole("group", { name: "Xác nhận đề xuất" })).getAllByRole("button");
+}
+
 describe("ConfirmButtons", () => {
-  it("1. render đúng hai nút Đồng ý / Không", () => {
-    render(<ConfirmButtons proposal={proposal} onConfirm={vi.fn()} expired={false} />);
-    expect(screen.getByRole("button", { name: "Đồng ý" })).toBeInTheDocument();
-    expect(screen.getByRole("button", { name: "Không" })).toBeInTheDocument();
+  it.each([
+    ["book", ["Đồng ý", "Chọn giờ khác", "Không đặt"]],
+    ["move", ["Đồng ý", "Chọn giờ khác", "Không đổi"]],
+  ] as const)("renders the server labels in order for %s", (kind, labels) => {
+    const interrupt: BookingInterrupt = {
+      ...booking,
+      value: {
+        ...booking.value,
+        kind,
+        actions: [
+          { action: "approve", label: labels[0] },
+          { action: "change_time", label: labels[1] },
+          { action: "reject", label: labels[2] },
+        ],
+      },
+    };
+    render(<ConfirmButtons interrupt={interrupt} onConfirm={vi.fn()} expired={false} />);
+    expect(buttons().map((button) => button.textContent)).toEqual(labels);
   });
 
-  it("2. bấm Đồng ý gọi onConfirm('yes')", async () => {
+  it("renders only Hủy lịch and Không hủy for cancellation", () => {
+    const interrupt: BookingInterrupt = {
+      ...booking,
+      value: {
+        ...booking.value,
+        kind: "cancel",
+        summary: "Hủy lịch 3 giờ chiều mai",
+        actions: [
+          { action: "approve", label: "Hủy lịch" },
+          { action: "reject", label: "Không hủy" },
+        ],
+      },
+    };
+    render(<ConfirmButtons interrupt={interrupt} onConfirm={vi.fn()} expired={false} />);
+    expect(buttons().map((button) => button.textContent)).toEqual(["Hủy lịch", "Không hủy"]);
+    expect(screen.getByText("Hủy lịch 3 giờ chiều mai")).toBeInTheDocument();
+  });
+
+  it("passes the selected native action to onConfirm", async () => {
     const onConfirm = vi.fn();
-    render(<ConfirmButtons proposal={proposal} onConfirm={onConfirm} expired={false} />);
-    await userEvent.setup().click(screen.getByRole("button", { name: "Đồng ý" }));
-    expect(onConfirm).toHaveBeenCalledWith("yes");
+    const interrupt: BookingInterrupt = {
+      ...booking,
+      value: {
+        ...booking.value,
+        actions: [{ action: "change_time", label: "Chọn khung giờ khác" }],
+      },
+    };
+    render(<ConfirmButtons interrupt={interrupt} onConfirm={onConfirm} expired={false} />);
+    await userEvent.setup().click(screen.getByRole("button", { name: "Chọn khung giờ khác" }));
+    expect(onConfirm).toHaveBeenCalledWith("change_time");
   });
 
-  it("3. bấm Không gọi onConfirm('no')", async () => {
-    const onConfirm = vi.fn();
-    render(<ConfirmButtons proposal={proposal} onConfirm={onConfirm} expired={false} />);
-    await userEvent.setup().click(screen.getByRole("button", { name: "Không" }));
-    expect(onConfirm).toHaveBeenCalledWith("no");
+  it("disables all actions on expiry and announces it", () => {
+    render(<ConfirmButtons interrupt={booking} onConfirm={vi.fn()} expired />);
+    for (const button of buttons()) expect(button).toBeDisabled();
+    expect(screen.getByRole("status")).toHaveTextContent("Đề xuất đã hết hạn");
   });
 
-  it("4. expired: cả hai nút disabled, hiện chữ hết hạn", () => {
-    render(<ConfirmButtons proposal={proposal} onConfirm={vi.fn()} expired={true} />);
-    expect(screen.getByRole("button", { name: "Đồng ý" })).toBeDisabled();
-    expect(screen.getByRole("button", { name: "Không" })).toBeDisabled();
-    expect(screen.getByText("Đề xuất đã hết hạn, anh chị nhắn lại giúp em")).toBeInTheDocument();
+  it("keeps each action full width", () => {
+    render(<ConfirmButtons interrupt={booking} onConfirm={vi.fn()} expired={false} />);
+    for (const button of buttons()) expect(button).toHaveClass("btn--full");
   });
 
-  it("5. CONTEXT.md: cả hai nút rộng HẾT CHIỀU NGANG, không chia đôi hàng ngang", () => {
-    render(<ConfirmButtons proposal={proposal} onConfirm={vi.fn()} expired={false} />);
-    const yes = screen.getByRole("button", { name: "Đồng ý" });
-    const no = screen.getByRole("button", { name: "Không" });
-    // Button.tsx gắn "btn--full" khi fullWidth (mặc định) — "btn--full" vắng
-    // mặt nghĩa là ai đó lại truyền fullWidth={false}, phá quy tắc 56px cao /
-    // rộng hết chiều ngang của CONTEXT.md.
-    expect(yes.className).toMatch(/\bbtn--full\b/);
-    expect(no.className).toMatch(/\bbtn--full\b/);
-  });
-
-  it("6. disabled (mất mạng): cả hai nút disabled, hiện chữ chờ mạng, KHÔNG phải chữ hết hạn", () => {
-    render(
-      <ConfirmButtons proposal={proposal} onConfirm={vi.fn()} expired={false} disabled={true} />,
-    );
-    expect(screen.getByRole("button", { name: "Đồng ý" })).toBeDisabled();
-    expect(screen.getByRole("button", { name: "Không" })).toBeDisabled();
-    expect(
-      screen.getByText("Đang mất mạng, anh chị chờ chút rồi bấm lại nhé"),
-    ).toBeInTheDocument();
-    expect(screen.queryByText(/hết hạn/)).not.toBeInTheDocument();
+  it("disables all actions during a disconnect and announces the issue", () => {
+    render(<ConfirmButtons interrupt={booking} onConfirm={vi.fn()} expired={false} offline />);
+    for (const button of buttons()) expect(button).toBeDisabled();
+    expect(screen.getByRole("status")).toHaveTextContent("Đang mất mạng");
   });
 });

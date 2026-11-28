@@ -349,6 +349,39 @@ class TestConfirmProposalEvent:
         assert svc.sio.sent == [("error", {"message": TURN_ERROR_MESSAGE}, "s1")]
 
 
+async def test_registered_chat_events_echo_their_request_id(test_db, monkeypatch):
+    user = await AuthService(test_db).create_user("0912345678", "matkhau123", "Cô Lan")
+    service = SocketIOService(test_db)
+    handlers = service.sio.handlers["/"]
+    service.sid_to_user["s1"] = str(user.id)
+    service.sio = Recorder()
+    complete = {"answer": "Dạ được ạ", "client_message_id": "question", "turn_id": "turn",
+                "thread_id": "thread", "interrupt": None, "proposal": None}
+
+    async def turn(db, customer, question, **kwargs):
+        if isinstance(question, str):
+            yield AgentEvent("turn_started")
+            yield AgentEvent("tool_started", {"name": "parse_time", "label": "Đang xem lịch…"})
+            yield AgentEvent("tool_finished", {"name": "parse_time", "ok": True})
+            yield AgentEvent("complete", complete)
+        else:
+            yield AgentEvent("error", {"code": "stale", "message": "Cần câu hỏi mới"})
+
+    monkeypatch.setattr(socketio_service, "run_turn", turn)
+    await handlers["send_message"]("s1", {"message_id": "question", "message": "Còn lịch không?"})
+    await handlers["confirm_proposal"]("s1", {"client_message_id": "click", "action": "approve",
+                                             "interrupt_id": "I1", "thread_id": "thread"})
+
+    assert service.sio.sent == [
+        ("turn_started", {"client_message_id": "question"}, "s1"),
+        ("tool_started", {"client_message_id": "question", "name": "parse_time",
+                          "label": "Đang xem lịch…"}, "s1"),
+        ("tool_finished", {"client_message_id": "question", "name": "parse_time", "ok": True}, "s1"),
+        ("complete", complete, "s1"),
+        ("error", {"client_message_id": "click", "code": "stale", "message": "Cần câu hỏi mới"}, "s1"),
+    ]
+
+
 async def test_duplicate_sockets_join_and_replay_one_turn(service, test_db, monkeypatch):
     from tests.fakes import Hang
     from tests.salon.orchestrator.test_turn_commit import outcome

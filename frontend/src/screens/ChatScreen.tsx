@@ -15,28 +15,35 @@ import "./ChatScreen.css";
 
 /**
  * Màn hình chính: thẻ trạng thái tiệm, khung chat, ô nhập có mic.
- * Chỉ VẼ — mọi logic dòng chở (queue offline, stream token, canonical
- * complete, tool state) đã nằm trong `useAgentStream`.
+ * `useAgentStream` quản lý các lượt chat, hàng đợi và đề xuất mới nhất.
  */
 export function ChatScreen() {
   // Đọc TRONG component chứ không phải hằng số module: hằng số bị đóng băng
   // lúc import, `vi.stubEnv` trong test sẽ không tác dụng.
   const shopPhone = import.meta.env.VITE_SHOP_PHONE ?? "";
-  // `connected` không destruct — offline đã đủ cho UI, destruct mà không dùng
-  // thì noUnusedLocals của tsc bắt.
-  const { messages, steps, phase, offline, failed, proposal, send, confirm } = useAgentStream();
+  const {
+    messages, steps, phase, connected, offline, failed, interrupt, interruptStale, send, confirm,
+  } = useAgentStream();
   const { status, loading } = useShopStatus();
   const { fullName } = useAuth();
   const [draft, setDraft] = useState("");
   const bottomRef = useRef<HTMLDivElement>(null);
-  // Đồng hồ riêng để tự "hết hạn" nút Đồng ý/Không mà không cần server đẩy
-  // sự kiện mới — khách im lặng quá lâu thì nút phải mờ đi tại chỗ.
-  const [now, setNow] = useState(() => Date.now());
+  const expiresAt = interrupt ? Date.parse(interrupt.value.expires_at) : NaN;
+  const [now, setNow] = useState(Date.now);
   useEffect(() => {
-    const timer = setInterval(() => setNow(Date.now()), 15000);
-    return () => clearInterval(timer);
-  }, []);
-  const proposalExpired = proposal ? now > Date.parse(proposal.expiresAt) : false;
+    if (!Number.isFinite(expiresAt)) return;
+    let timer: ReturnType<typeof setTimeout>;
+    const updateExpiry = () => {
+      const current = Date.now();
+      setNow(current);
+      if (current < expiresAt) {
+        timer = setTimeout(updateExpiry, Math.min(expiresAt - current, 2_147_483_647));
+      }
+    };
+    updateExpiry();
+    return () => clearTimeout(timer);
+  }, [expiresAt]);
+  const proposalExpired = !(now < expiresAt);
   // Transcript NỐI THÊM vào ô nhập (không gửi ngay) — khách muốn xem lại và
   // sửa trước khi gửi. Nối tại ranh giới bằng đúng MỘT khoảng trắng: bỏ
   // whitespace thừa ở đuôi draft, trim transcript phòng thủ, draft toàn
@@ -121,15 +128,13 @@ export function ChatScreen() {
 
         <ToolProgress steps={steps} />
 
-        {/* CHỈ đề xuất GẦN NHẤT mới có nút, và chỉ khi không còn lượt nào
-            đang chạy — bấm xong `confirm()` xoá proposal ngay nên không có
-            chuyện bấm đúp gửi hai lần. */}
-        {proposal && phase === "idle" && (
+        {interrupt && (
           <ConfirmButtons
-            proposal={proposal}
-            onConfirm={confirm}
+            interrupt={interrupt}
+            onConfirm={(action) => confirm(action, interrupt.id)}
             expired={proposalExpired}
-            disabled={offline}
+            offline={!connected}
+            disabled={phase !== "idle" || interruptStale}
           />
         )}
 
