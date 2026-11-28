@@ -332,6 +332,9 @@ def _has_subject_predicate(tokens: list[str]) -> bool:
     # subject search at the end of that phrase, including a following callback.
     complement_end = 0
     for i, token in enumerate(tokens[:-1]):
+        if (token == "ben" and tokens[i + 1:i + 3] == ["em", "goi"]
+                and i >= complement_end):
+            return True
         if token in _COMPLEMENT_MARKERS or token in _SPATIAL_PREPOSITIONS:
             complement_end = i + 2
             if (i + 3 < len(tokens) and tokens[i + 2] in _CLAUSE_SUBJECTS
@@ -416,7 +419,8 @@ def _claim_clauses(text: str):
             if question_scope:
                 # A leading interrogative spans repeated subjects and shared
                 # predicates up to its local closing particle or sentence end.
-                question_scope = tokens[-1] not in {"đâu", "dau", "chưa", "chua", "không", "khong", "hả", "ha"}
+                closing = tokens[:-1] if tokens[-1] in {"ạ", "a", "nhé", "nha"} else tokens
+                question_scope = not closing or closing[-1] not in {"đâu", "dau", "chưa", "chua", "không", "khong", "hả", "ha"}
                 continue
             if clause and _starts_event_detail(fragment, tokens) and not _has_subject_predicate(bare):
                 clause += ", " + fragment

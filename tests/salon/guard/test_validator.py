@@ -383,6 +383,8 @@ def test_conditional_and_unaccented_negation_have_no_completed_event(text):
     "Em đã đặt lịch cho chị rồi nhưng khi nào chị đến?",
     "Em đã đặt lịch cho chị rồi, mai chị rảnh không?",
     "Em đã đặt lịch cho chị rồi, ngày mai ở tiệm thì chị muốn em tư vấn thêm gì không?",
+    "Có phải đợi đâu ạ, em đã đặt lịch cho chị rồi, chị còn cần gì nữa không?",
+    "Em đã đặt lịch cho chị rồi, mai bên em gọi lại cho chị được không?",
     "Có phải đợi đâu, em đã đặt lịch cho chị rồi, chị còn cần gì nữa không?",
     "Có phải đợi đâu, nhưng em đã đặt lịch cho chị rồi, chị còn cần gì nữa không?",
     "Chị chưa cần xác nhận vì em đã giữ chỗ cho chị rồi.",
@@ -420,6 +422,7 @@ def test_comma_separated_service_must_match_the_approved_booking():
 
 
 @pytest.mark.parametrize("correct,incorrect,location", [
+    ("vào 3 giờ chiều mai", "vào 5 giờ chiều mai", "tại tiệm bên em"),
     ("vào 3 giờ chiều mai", "vào 5 giờ chiều mai", "tại tiệm em ở Quận 1"),
     ("dịch vụ Sơn gel", "dịch vụ Cắt tóc nữ", "tại tiệm em ở Quận 1"),
     ("vào 3 giờ chiều mai", "vào 5 giờ chiều mai", "tại tiệm em gần chợ Bến Thành"),
@@ -440,6 +443,7 @@ def test_time_of_a_purpose_clause_does_not_describe_the_approved_booking():
 
 
 @pytest.mark.parametrize("continuation", [
+    "mai bên em gọi lại cho chị lúc 5 giờ chiều",
     "mai em sẽ gọi cho chị lúc 5 giờ chiều",
     "mai ở tiệm thì em sẽ gọi cho chị lúc 5 giờ chiều",
     "mai tại tiệm em sẽ gọi cho chị lúc 5 giờ chiều",
