@@ -4,6 +4,7 @@ from app.agents.salon.shared.text_scan import (
     digits_in,
     scan_day_offsets,
     scan_money,
+    scan_numeric_clocks,
     scan_spoken_clocks,
     scan_times,
     scan_weekdays,
@@ -42,6 +43,18 @@ def test_scan_spoken_clocks_and_scan_times():
     ]
     # "3 giờ chiều 2 người" không được lấy "2" làm phút
     assert scan_times("ừ 3 giờ chiều 2 người") == [(3, "chiều", None)]
+
+
+@pytest.mark.parametrize("text,expected", [
+    ("Hủy lúc 03:00,ngày mai", [(3, 0)]),
+    ("Dời(09:30);sang“14:00”", [(9, 30), (14, 0)]),
+    ("Lúc:09:30,nhé", [(9, 30)]),
+    ("Lúc-09:30/ngày mai", [(9, 30)]),
+    ("mãA09:30 09:30xyz 109:30 09:300", []),
+    ("2026-11-29T09:30:00.000+07:00,ngày mai 09:30:15", []),
+])
+def test_numeric_clock_boundaries(text, expected):
+    assert scan_numeric_clocks(text) == expected
 
 
 def test_scan_day_offsets_and_weekdays():

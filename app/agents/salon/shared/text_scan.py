@@ -264,15 +264,25 @@ def scan_unit_clocks(text: str) -> List[Tuple[int, Optional[str], Optional[int]]
 
 def scan_numeric_clocks(text: str) -> List[Tuple[int, int]]:
     """Explicit HH:MM clocks, including tokens surrounded by punctuation."""
+    if not text or ":" not in text:
+        return []
+    characters = []
+    for index, ch in enumerate(text):
+        if ch in ".,!?;:()[]{}\"'«»“”‘’…–—-/":
+            # Keep numeric fields together, so date components and fractional timestamps
+            # cannot turn into a standalone HH:MM.
+            between_digits = (0 < index < len(text) - 1
+                              and text[index - 1].isdigit() and text[index + 1].isdigit())
+            if ch not in ":./-" or not between_digits:
+                ch = " "
+        characters.append(ch)
     out = []
-    for raw in (text or "").split():
-        cleaned = raw.strip(".,!?;:()[]\"'«»")
-        if ":" in cleaned:
-            left, sep, right = cleaned.partition(":")
-            if (sep and left.isascii() and right.isascii()
-                    and left.isdigit() and right.isdigit()
-                    and 1 <= len(left) <= 2 and len(right) == 2):
-                out.append((int(left), int(right)))
+    for token in "".join(characters).split():
+        left, sep, right = token.partition(":")
+        if (sep and left.isascii() and right.isascii()
+                and left.isdigit() and right.isdigit()
+                and 1 <= len(left) <= 2 and len(right) == 2):
+            out.append((int(left), int(right)))
     return out
 
 

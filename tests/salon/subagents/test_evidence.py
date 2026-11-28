@@ -289,6 +289,9 @@ async def test_mixed_hold_requires_grounded_booking_clause(
 
 @pytest.mark.parametrize("instruction,question,hour,minute,matched", [
     ("Resolve cancellation target", "Hủy lịch lúc 03:00 ngày mai", 15, 0, False),
+    ("Resolve cancellation target", "Hủy lịch lúc 03:00,ngày mai", 15, 0, False),
+    ("Resolve cancellation target", "Hủy lịch lúc 09:30,ngày mai", 21, 30, False),
+    ("Resolve move target", "Dời lịch 09:30,ngày mai sang 14:00", 21, 30, False),
     ("Resolve move target", "Dời lịch 09:30 ngày mai sang 14:00", 21, 30, False),
     ("Resolve move target", "Dời lịch 09:30 ngày mai sang 14:00", 9, 30, True),
     ("Resolve cancellation target", "Hủy lịch lúc 3 giờ ngày mai", 15, 0, True),
