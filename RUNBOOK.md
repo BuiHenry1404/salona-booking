@@ -247,7 +247,9 @@ ghi nhận phiên bản backend/frontend đang chạy và tên DB từ cấu hì
    `proposal_id` khớp. Đối chiếu `thread_id` với ObjectId trong
    `conversation_threads` cùng user. Không có origin, nhiều origin, sai chủ,
    thread không tồn tại, hoặc đã quá hạn thì expire. Với Proposal legacy đã có
-   thread, scope phải thuộc user và nhất quán với origin xác minh được.
+   thread, scope phải thuộc user. Nếu còn bằng chứng trong ledger, phải có đúng
+   một bản ghi chỉ về chính thread đó. Nếu toàn bộ bằng chứng đã hết TTL, giữ
+   nguyên scope đã kiểm chủ sở hữu.
    Nếu sai, dừng để operator đối chiếu và sửa dữ liệu trước khi chạy lại.
    Nếu nhiều legacy pending cùng đích, tất cả legacy trong nhóm expire cùng
    transaction. Khách có thể tạo yêu cầu mới. Khi nhóm có một Proposal native,

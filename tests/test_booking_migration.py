@@ -195,3 +195,23 @@ async def test_scoped_legacy_integrity_checked_before_mutations(test_db):
                 await migrate(db, apply=apply)
             assert before == await db.proposals.find().to_list(None)
         await db.proposals.delete_one({"_id": bad})
+
+
+async def test_existing_legacy_scope_requires_consistent_surviving_origin_evidence(test_db):
+    import pytest
+    db = test_db
+    ids = [str((await db.conversation_threads.insert_one({"user_id": owner})).inserted_id)
+           for owner in ("u", "u", "other")]
+    current, other, foreign = ids
+    orphan = await seed(db, "unrelated")
+    for evidence in ([other, other], [current, current], [current, other], [str(ObjectId())], [foreign], ["invalid"]):
+        target = await seed(db, "u", *(("u", t) for t in evidence), thread_id=current)
+        for apply in (False, True):
+            with pytest.raises(ValueError, match=str(target)) as error:
+                await migrate(db, apply=apply)
+            assert all(t in str(error.value) for t in evidence)
+            assert (await db.proposals.find_one({"_id": orphan}))["status"] == "pending"
+        await db.proposals.delete_one({"_id": target})
+    unchanged = await seed(db, "u", ("other", other), thread_id=current)
+    assert (await migrate(db, apply=True))["skip"] == 1
+    assert (await db.proposals.find_one({"_id": unchanged}))["thread_id"] == current

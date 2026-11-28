@@ -20,11 +20,15 @@ async def _owned(db, user_id, thread, *, session=None):
         {"_id": ObjectId(thread), "user_id": user_id}, {"_id": 1}, session=session)
 
 
-async def _origin(db, doc, *, session=None):
-    rows = await db.salon_turns.find({
+async def _origin_rows(db, doc, *, session=None):
+    return await db.salon_turns.find({
         "user_id": doc["user_id"],
         "facts": {"$elemMatch": {"kind": "proposal", "proposal_id": str(doc["_id"])}},
-    }, {"thread_id": 1}, session=session).limit(2).to_list(2)
+    }, {"thread_id": 1}, session=session).to_list(None)
+
+
+async def _origin(db, doc, *, session=None):
+    rows = await _origin_rows(db, doc, session=session)
     if len(rows) == 1 and await _owned(db, doc["user_id"], rows[0].get("thread_id"), session=session):
         return rows[0]["thread_id"]
     return None
@@ -34,9 +38,11 @@ async def _validate_scope(db, doc, *, session=None):
     thread = doc["thread_id"]
     if not await _owned(db, doc["user_id"], thread, session=session):
         raise ValueError(f"Legacy proposal {doc['_id']} has an unowned or invalid thread {thread}")
-    origin = await _origin(db, doc, session=session)
-    if origin is not None and origin != thread:
-        raise ValueError(f"Legacy proposal {doc['_id']} thread {thread} contradicts owned origin {origin}")
+    rows = await _origin_rows(db, doc, session=session)
+    # The ledger TTL can remove all evidence. Any surviving evidence must
+    # uniquely corroborate the already-owned scope.
+    if rows and (len(rows) != 1 or rows[0].get("thread_id") != thread):
+        raise ValueError(f"Legacy proposal {doc['_id']} thread {thread} has inconsistent origin rows {rows}")
 
 
 def _server_options(index):

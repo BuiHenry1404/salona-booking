@@ -446,34 +446,43 @@ async def open_booking_thread(db: AsyncIOMotorDatabase, user: User, *, thread_id
     if thread is None:
         return {"error": "invalid_thread"}
     thread_id = str(thread.id)
-    result = {"thread_id": thread_id, "thread_day": thread.day.isoformat(), "proposal": None, "interrupt": None}
-    async with _THREAD_LOCKS.setdefault(thread_id, asyncio.Lock()):
-        writer = _ACTIVE_TURNS.get(thread_id)
-        if writer and not writer.task.done():
-            await asyncio.wait({writer.task})
-        now = now_utc()
-        candidate = await ProposalService(db).repo.outstanding(user_id, thread_id=thread_id)
-        if candidate is None or candidate.status != "pending" or candidate.expires_at <= now:
-            return result
-        holder = SnapshotHolder(db, user, asked_at=now, thread_id=thread_id)
-        graph = build_salon_graph(db, user, holder)
-        config = {"configurable": {"thread_id": thread_id}, "recursion_limit": recursion_limit(graph)}
-        snapshot = await graph.aget_state(config)
-        if not current_interrupt(snapshot) and candidate.assembly_key is None:
-            # A process cut can leave a customer's decision or other dispatch
-            # in the checkpoint. Its reserved writer owns recovery.
-            previous_id = snapshot.values.get("resume_turn_id") or snapshot.values.get("turn_id")
-            if snapshot.next and previous_id:
-                previous = await TurnLedger(db).reservation(previous_id)
-                if previous and previous.get("dispatch_mode") and not previous.get("complete"):
-                    return result
-            context = SalonContext(user_id, f"open-{thread_id}", thread_id, now, "", None)
-            await graph.ainvoke({"prepare_only": True}, config, context=context)
-            snapshot = await graph.aget_state(config)
-        current, projection = await _live_projections(db, user, thread_id, snapshot)
-        if projection and projection["id"] == str(candidate.id):
-            result.update(interrupt=current, proposal=projection)
+    lock = _THREAD_LOCKS.setdefault(thread_id, asyncio.Lock())
+    while True:
+        async with lock:
+            writer = _ACTIVE_TURNS.get(thread_id)
+            if writer is None or writer.task.done():
+                return await _open_gate(db, user, thread_id, thread.day.isoformat())
+        # A fresh input can supersede a replaceable writer while chat opens.
+        # Recheck ownership under the lock before touching the checkpoint.
+        await asyncio.wait({writer.task})
+
+
+async def _open_gate(db, user, thread_id, day):
+    result = {"thread_id": thread_id, "thread_day": day, "proposal": None, "interrupt": None}
+    user_id = str(user.id)
+    now = now_utc()
+    candidate = await ProposalService(db).repo.outstanding(user_id, thread_id=thread_id)
+    if candidate is None or candidate.status != "pending" or candidate.expires_at <= now:
         return result
+    holder = SnapshotHolder(db, user, asked_at=now, thread_id=thread_id)
+    graph = build_salon_graph(db, user, holder)
+    config = {"configurable": {"thread_id": thread_id}, "recursion_limit": recursion_limit(graph)}
+    snapshot = await graph.aget_state(config)
+    if not current_interrupt(snapshot) and candidate.assembly_key is None:
+        # A process cut can leave a customer's decision or other dispatch
+        # in the checkpoint. Its reserved writer owns recovery.
+        previous_id = snapshot.values.get("resume_turn_id") or snapshot.values.get("turn_id")
+        if snapshot.next and previous_id:
+            previous = await TurnLedger(db).reservation(previous_id)
+            if previous and previous.get("dispatch_mode") and not previous.get("complete"):
+                return result
+        context = SalonContext(user_id, f"open-{thread_id}", thread_id, now, "", None)
+        await graph.ainvoke({"prepare_only": True}, config, context=context)
+        snapshot = await graph.aget_state(config)
+    current, projection = await _live_projections(db, user, thread_id, snapshot)
+    if projection and projection["id"] == str(candidate.id):
+        result.update(interrupt=current, proposal=projection)
+    return result
 
 
 def _canonical(question, interrupt_id):

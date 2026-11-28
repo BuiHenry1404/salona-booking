@@ -1858,9 +1858,17 @@ async def test_open_waits_for_first_writer_before_reading_its_successor_gate(tes
     writer = asyncio.create_task(keyed(test_db, user, "Chào em", "first-text"))
     await asyncio.wait_for(started.wait(), 5)
     opening = asyncio.create_task(run_module.open_booking_thread(test_db, user, thread_id=p.thread_id))
+    waiting = asyncio.Event()
+    wait = asyncio.wait
+
+    async def observe_open(tasks, *args, **kwargs):
+        if asyncio.current_task() == opening:
+            waiting.set()
+        return await wait(tasks, *args, **kwargs)
+
+    monkeypatch.setattr(asyncio, "wait", observe_open)
     try:
-        await wait_until(lambda: run_module._THREAD_LOCKS[p.thread_id].locked()
-                         if p.thread_id in run_module._THREAD_LOCKS else False)
+        await asyncio.wait_for(waiting.wait(), 5)
         assert not opening.done()
     finally:
         release.set()
@@ -1870,3 +1878,55 @@ async def test_open_waits_for_first_writer_before_reading_its_successor_gate(tes
     row, = await ledger_rows(test_db, user)
     assert opened["interrupt"]["id"] != row["bound_interrupt_id"]
     assert len(model.calls) == 1
+
+
+@pytest.mark.parametrize("protected", [False, True], ids=["typed", "button"])
+async def test_open_does_not_block_a_later_writers_supersede(test_db, monkeypatch, protected):
+    await default_hours(test_db)
+    user = await a_user(test_db)
+    p = await a_proposal(test_db, user)
+    await test_db.proposals.update_one({"_id": p.id}, {"$unset": {"assembly_key": "", "intent_id": "", "recovery": ""}})
+    orchestrator(monkeypatch, [outcome("Dạ em nghe ạ.")])
+    started_a, release_a = asyncio.Event(), asyncio.Event()
+    open_waiting, b_waiting = asyncio.Event(), asyncio.Event()
+    graph_turn = run_module._graph_turn
+    original_wait = asyncio.wait
+    owner_a = None
+
+    async def hold_a(turn, record, events):
+        nonlocal owner_a
+        if record["client_message_id"] == "A":
+            owner_a = asyncio.current_task()
+            started_a.set()
+            await release_a.wait()
+        return await graph_turn(turn, record, events)
+
+    async def observe_wait(tasks, *args, **kwargs):
+        if owner_a in tasks:
+            if asyncio.current_task() == opening:
+                open_waiting.set()
+            else:
+                b_waiting.set()
+        return await original_wait(tasks, *args, **kwargs)
+
+    monkeypatch.setattr(run_module, "_graph_turn", hold_a)
+    question = ButtonReply(str(p.id), "no") if protected else "Tin A"
+    first = asyncio.create_task(keyed(test_db, user, question, "A", thread_id=p.thread_id))
+    await asyncio.wait_for(started_a.wait(), 5)
+    opening = asyncio.create_task(run_module.open_booking_thread(test_db, user, thread_id=p.thread_id))
+    monkeypatch.setattr(asyncio, "wait", observe_wait)
+    await asyncio.wait_for(open_waiting.wait(), 5)
+    second = asyncio.create_task(keyed(test_db, user, "Tin B", "B", thread_id=p.thread_id))
+    try:
+        await asyncio.wait_for(b_waiting.wait(), 3)
+        assert owner_a.cancelling() == int(not protected)
+    finally:
+        release_a.set()
+        first_events, opened, second_events = await asyncio.gather(first, opening, second, return_exceptions=True)
+
+    if protected:
+        assert completed(first_events)["interrupt"] is None
+    else:
+        assert isinstance(first_events, asyncio.CancelledError)
+    assert opened["interrupt"] == completed(second_events)["interrupt"]
+    assert (await test_db.proposals.find_one({"_id": p.id}))["status"] == ("rejected" if protected else "pending")
