@@ -1,29 +1,4 @@
-"""`run_turn` — một lượt chat trọn vẹn, gõ chữ hoặc nút bấm (spec §3.2, §3.4,
-§5, §5.1, §8; docs/architech-agent.md luật 3, 7, 8).
-
-Thứ tự một lượt:
-
-1. Một lượt mỗi khách: lượt mới ĐĂNG KÝ mình trước, rồi huỷ lượt cũ còn chạy và
-   chờ nó dừng tối đa `SUPERSEDE_WAIT_SECONDS` (gõ chữ và nút bấm dùng chung khoá).
-2. Cuộc trò chuyện (`ConversationThreadService.current`, SAU bước huỷ để hai
-   lượt không cùng mở cuộc mới); `thread_id = conversation_id` cũng là session
-   Langfuse. Lượt đầu của cuộc mới gom bộ nhớ dài hạn từ cuộc trước.
-3. `TurnLedger.start` trước mọi lệnh ledger khác; `SnapshotHolder` đọc qua chính
-   ledger đó.
-4. Nút bấm = API bằng code: kiểm nút, `apply_decision`, câu báo do code viết,
-   không gọi model — trừ khi vừa duyệt mà phiên Đặt lịch còn yêu cầu kế
-   (spec §5.1): khi đó Orchestrator chạy tiếp để đề xuất lịch kế.
-   Gõ chữ: Orchestrator (`astream_events` v2), chỉ phát sự kiện tool có nhãn.
-5. Lỗi trần / ngân sách / timeout / model: câu mẫu code dựng từ ledger + state
-   đã lưu (hoặc `TURN_ERROR_MESSAGE` khi lượt chưa làm được gì), đóng phiên mở
-   trong lượt, ghi thread bằng MỘT `aupdate_state` không để lại tool call dở.
-6. Ghi ledger + `conversations` (trong `asyncio.shield`), phát `complete`, rồi
-   đánh dấu đã báo (R0) — chỉ sau khi khách thật sự nhận câu.
-
-Lượt bị lượt mới huỷ: đóng các phiên nó mở (khách chưa nghe câu hỏi), trong
-`asyncio.shield`, rồi ném lại `CancelledError`. Log có cấu trúc luôn mang
-`user_id` / `turn_id` / `thread_id`, không bao giờ mang chữ khách.
-"""
+"""Run a customer turn through the thread-persistent SalonGraph and stream guarded results."""
 from __future__ import annotations
 
 import asyncio
@@ -35,28 +10,29 @@ from typing import Any, AsyncIterator, Awaitable, Literal, Optional
 
 from langchain.agents.middleware.model_call_limit import ModelCallLimitExceededError
 from langchain.agents.middleware.tool_call_limit import ToolCallLimitExceededError
-from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, RemoveMessage
+from langchain_core.messages import AIMessage, BaseMessage, HumanMessage
 from langgraph.graph.state import CompiledStateGraph
+from langgraph.types import Command
 from motor.motor_asyncio import AsyncIOMotorDatabase
 
-from app.agents.salon.guard.planner import ReplyPlan, build_plan
-from app.agents.salon.guard.results import TurnResults, build_turn_results
-from app.agents.salon.guard.templates import BUTTON_STALE_REPLY, button_reply, compose
+from app.agents.salon.guard.results import artifact_facts, current_artifacts
+from app.agents.salon.guard.templates import BUTTON_STALE_REPLY, grounded_fallback
 from app.agents.salon.memory.long_term import consolidate_memory
 from app.agents.salon.memory.store import get_store
-from app.agents.salon.orchestrator.agent import build_orchestrator, recursion_limit
-from app.agents.salon.orchestrator.decide import decide_and_advance
+from app.agents.salon.orchestrator.agent import recursion_limit
+from app.agents.salon.orchestrator.graph import build_salon_graph
 from app.agents.salon.orchestrator.middleware.budget import LlmBudgetExceeded
+from app.agents.salon.orchestrator.middleware.reply_guard import reply_inputs_for
 from app.agents.salon.orchestrator.middleware.turn_start import broken_message_ids
-from app.agents.salon.orchestrator.middleware.turns import BUTTON_MARK, has_calls, previous_replies
+from app.agents.salon.orchestrator.middleware.turns import clean_model_output, has_calls
 from app.agents.salon.orchestrator.state import (
     SalonContext,
+    SalonGraphState,
     read_facts,
-    read_pending_outcome,
 )
 from app.agents.salon.shared.context import SnapshotHolder
-from app.agents.salon.shared.schemas import PendingOutcome, ProposalFact, TurnFact
-from app.agents.salon.turn.events import AgentEvent, tool_event
+from app.agents.salon.shared.schemas import TurnFact
+from app.agents.salon.turn.events import AgentEvent, current_interrupt, tool_event
 from app.agents.salon.turn.ledger import EndedBy, TurnLedger
 from app.core.clock import now_ms, now_utc, to_local
 from app.core.config import settings
@@ -130,9 +106,6 @@ class _Progress:
     turn_id: Optional[str] = None
     thread_id: Optional[str] = None
     completed: bool = False
-    # Lượt đã đánh dấu ĐÃ BÁO trước `complete` (nhánh nút + yêu cầu kế) — bị
-    # huỷ trước `complete` thì phải hoàn lại (Ruling R14).
-    premarked: bool = False
 
     def ids(self) -> dict[str, Optional[str]]:
         return {"user_id": self.user_id, "turn_id": self.turn_id, "thread_id": self.thread_id}
@@ -150,7 +123,6 @@ class _Turn:
     holder: SnapshotHolder
     agent: CompiledStateGraph
     config: dict
-    progress: _Progress
 
     @property
     def ids(self) -> dict[str, str]:
@@ -161,10 +133,10 @@ class _Turn:
         """Id của message mở lượt — để tìm lại phần thread của lượt này."""
         return f"turn-{self.turn_id}"
 
-    def context(self, *, question: str, preset: Optional[PendingOutcome]) -> SalonContext:
+    def context(self, *, question: str) -> SalonContext:
         return SalonContext(user_id=str(self.user.id), turn_id=self.turn_id,
                             thread_id=self.thread_id, asked_at=self.asked_at,
-                            question=question, preset=preset)
+                            question=question, preset=None)
 
 
 # ---------------------------------------------------------------------------
@@ -219,55 +191,16 @@ def _same_turn(state: dict, turn_id: str) -> bool:
 
 
 # ---------------------------------------------------------------------------
-# Câu ghi lại việc bấm nút (tiếng Anh — model đọc ở lượt sau)
+# Stream the outer graph and read the guarded reply from its checkpoint.
 # ---------------------------------------------------------------------------
 
 
-def _pressed(decision: str) -> str:
-    return "Agree" if decision == "yes" else "Decline"
-
-
-def button_note(outcome: PendingOutcome, reply: str, *, pressed: Literal["yes", "no"],
-                continue_next: bool) -> str:
-    """HumanMessage do code dựng cho lượt nút bấm: khách bấm nút gì cho đề xuất
-    nào, kết quả, câu khách đã được báo. `continue_next`: Orchestrator làm tiếp
-    yêu cầu kế của phiên Đặt lịch (spec §5.1)."""
-    note = (
-        f'Button press (written by code, not typed by the customer): the customer pressed '
-        f'"{_pressed(pressed)}" on the pending {outcome.kind} proposal {outcome.proposal_id} '
-        f"for {outcome.at.spoken} ({outcome.at.iso}). Result: {outcome.outcome}. "
-        f"The customer has already been told: {reply}"
-    )
-    if continue_next:
-        note += (
-            "\nNow continue with the next request in the waiting appointment session "
-            "(appointment_task with continue_session=true), then ask the customer to confirm "
-            "the new proposal. Do not repeat what the customer has already been told."
-        )
-    return note
-
-
-def _stale_note(pressed: Literal["yes", "no"], reply: str) -> str:
-    # Không chép `proposal_id` của client vào thread — chuỗi đó không đáng tin.
-    return (
-        f'Button press (written by code, not typed by the customer): the customer pressed '
-        f'"{_pressed(pressed)}" on a proposal that is no longer pending (expired, replaced or '
-        f"already decided). Nothing was changed. The customer has already been told: {reply}"
-    )
-
-
-# ---------------------------------------------------------------------------
-# Chạy Orchestrator
-# ---------------------------------------------------------------------------
-
-
-async def _orchestrate(turn: _Turn, message: HumanMessage,
-                       context: SalonContext) -> AsyncIterator[AgentEvent]:
+async def _orchestrate(turn: _Turn, graph_input, context: SalonContext) -> AsyncIterator[AgentEvent]:
     """Chạy Orchestrator trong trần `orch_orchestrate_timeout_seconds`, chỉ phát
     sự kiện tool có nhãn. Trần chỉ bọc lúc CHỜ graph, không bọc `yield`."""
     loop = asyncio.get_running_loop()
     deadline = loop.time() + settings.orch_orchestrate_timeout_seconds
-    stream = turn.agent.astream_events({"messages": [message]}, config=turn.config,
+    stream = turn.agent.astream_events(graph_input, config=turn.config,
                                        context=context, version="v2")
     try:
         while True:
@@ -297,8 +230,7 @@ async def _final_answer(turn: _Turn, opener: HumanMessage) -> _Answer:
         raise RuntimeError("turn_ended_without_reply")
     code = reply.additional_kwargs.get("salon_source") == "code"
     same = _same_turn(state, turn.turn_id)
-    facts = read_facts(state) if same else []
-    # Câu model lẫn câu mẫu của guard: guard ghi `plan.announce_turn_ids()`.
+    facts = read_facts(state) + artifact_facts(current_artifacts(segment, turn.turn_id)) if same else []
     announced = list(state.get("announced_turn_ids", [])) if same else []
     return _Answer(reply.text, "code" if code else "llm", "fallback" if code else "answer", facts,
                    announced)
@@ -315,168 +247,69 @@ def _log_failure(turn: _Turn, exc: Exception) -> None:
         logger.error("orchestrator_failed", extra=extra, exc_info=True)
 
 
-async def _reply_inputs(turn: _Turn, state: dict, facts: list[TurnFact],
-                        decision: Optional[PendingOutcome],
-                        question: str) -> tuple[TurnResults, ReplyPlan]:
-    """Dữ kiện + kế hoạch của câu mẫu từ state đã lưu + ledger, bối cảnh đọc lại
-    (DB có thể vừa đổi)."""
-    same = _same_turn(state, turn.turn_id)
-    turn.holder.mark_stale()
-    results = await build_turn_results(
-        turn.db, snapshot=await turn.holder.current(), turn_facts=facts, turn_id=turn.turn_id,
-        turn_kind=turn.kind,
-        pending_outcome=(read_pending_outcome(state) if same else None) or decision,
-        question=question, previous_replies=previous_replies(list(state.get("messages", []))),
-        pending_decided=bool(state.get("pending_decided")) if same else decision is not None,
-    )
-    return results, build_plan(results)
-
-
-async def _write_code_reply(turn: _Turn, messages: list[BaseMessage], opener: HumanMessage,
-                            text: str) -> None:
-    """MỘT `aupdate_state`: xoá tool call dở (và ToolMessage lẻ, lời nhắc guard,
-    câu chưa qua guard) của lượt này, thêm câu mẫu code. Message mở lượt chưa
-    kịp vào thread thì thêm nó trước."""
-    segment = _segment(messages, opener.id)
-    updates: list[BaseMessage] = []
-    if segment:
-        drop = set(broken_message_ids(segment))
-        drop |= {m.id for m in segment if isinstance(m, AIMessage) and not has_calls(m) and m.id}
-        updates += [RemoveMessage(id=m.id) for m in segment if m.id in drop]
-    else:
-        updates.append(opener)
-    updates.append(AIMessage(content=text, additional_kwargs=dict(CODE_SOURCE)))
-    await turn.agent.aupdate_state(turn.config, {"messages": updates}, as_node="model")
-
-
-async def _fallback(turn: _Turn, opener: HumanMessage, *, question: str,
-                    limit: bool) -> Optional[_Answer]:
-    """Câu mẫu code sau lỗi (spec §8). Lượt chưa làm được gì (không dữ kiện,
-    không quyết định, không chạm trần) → `None` = `TURN_ERROR_MESSAGE`."""
-    state = await _state(turn)
+async def _fallback(turn: _Turn, opener: HumanMessage, context: SalonContext, *, limit: bool) -> Optional[_Answer]:
+    # An interrupted compiled child owns the most recent tool exchanges until it
+    # returns to the parent. Only recover work from this exact customer turn.
+    snapshot = await turn.agent.aget_state(turn.config, subgraphs=True)
+    state = dict(snapshot.values or {})
+    for task in snapshot.tasks:
+        child = getattr(task.state, "values", None)
+        if task.name == "orchestrator" and isinstance(child, dict) and child.get("turn_id") == turn.turn_id:
+            state.update({key: value for key, value in child.items() if key in SalonGraphState.__annotations__})
     messages = list(state.get("messages", []))
-    facts = read_facts(state) if _same_turn(state, turn.turn_id) else []
-    record = await turn.ledger.record(turn.turn_id)
-    decision = record.decision if record is not None else None
-    if not (limit or facts or decision is not None):
+    segment = _segment(messages, opener.id)
+    if not segment:
+        messages.append(opener)
+    state["messages"] = messages
+    results, plan = await reply_inputs_for(turn.db, turn.holder, state, context)
+    if not (limit or results.turn_facts or results.pending_outcome or results.snapshot.pending or results.active_asks):
         return None
-    results, plan = await _reply_inputs(turn, state, facts, decision, question)
-    text = compose(plan, results.address)
-    await _close_sessions(turn.db, turn.ids, reason="fallback", keep=plan.asked_session)
-    await _shielded(_write_code_reply(turn, messages, opener, text))
-    return _Answer(text, "code", "limit" if limit else "fallback", facts,
-                   plan.announce_turn_ids())
+    text = grounded_fallback(results, plan)
+    drop = set(broken_message_ids(segment))
+    drop.update(m.id for m in clean_model_output(segment))
+    messages = [m for m in messages if m.id not in drop]
+    messages.append(AIMessage(text, id=f"reply-{turn.turn_id}", additional_kwargs=dict(CODE_SOURCE)))
+    state["messages"] = messages
+    await turn.agent.aupdate_state(turn.config, state, as_node="orchestrator")
+    await turn.agent.ainvoke({"prepare_only": True}, turn.config, context=context)
+    return _Answer(text, "code", "limit" if limit else "fallback", results.turn_facts, plan.announce_turn_ids())
 
 
-# ---------------------------------------------------------------------------
-# Hai nhánh của lượt
-# ---------------------------------------------------------------------------
-
-
-async def _typed_turn(turn: _Turn, text: str, box: _Box) -> AsyncIterator[AgentEvent]:
-    opener = HumanMessage(content=text, id=turn.opener_id)
+async def _graph_turn(turn: _Turn, text: str, button: ButtonReply | None, box: _Box) -> AsyncIterator[AgentEvent]:
+    context = turn.context(question=text)
+    snapshot = await turn.agent.aget_state(turn.config)
+    current = current_interrupt(snapshot)
+    if not current and (button or snapshot.next == ("orchestrator",)):
+        # An outstanding pre-cutover proposal, or a cancelled inquiry whose
+        # gate was consumed. Preparing it does not append history or invoke the model.
+        await turn.agent.ainvoke({"prepare_only": True}, turn.config, context=context)
+        current = current_interrupt(await turn.agent.aget_state(turn.config))
+    if button and (not current or current["value"]["proposal_id"] != button.proposal_id):
+        address = (await turn.holder.current()).customer.address_phrase
+        box.answer = _Answer(BUTTON_STALE_REPLY.format(address=address), "code", "stale_button")
+        return
+    graph_input = {"prepare_only": False}
+    if current:
+        request = {"client_message_id": turn.turn_id}
+        if button:
+            request["action"] = "approve" if button.decision == "yes" else "reject"
+        else:
+            request.update(action="message", message=text)
+        graph_input = Command(resume={current["id"]: request})
+    opener = HumanMessage(text, id=turn.opener_id)
     try:
-        async for event in _orchestrate(turn, opener, turn.context(question=text, preset=None)):
+        async for event in _orchestrate(turn, graph_input, context):
             yield event
         box.answer = await _final_answer(turn, opener)
+        if button:
+            state = await _state(turn)
+            status = (state.get("booking_control_result") or {}).get("status")
+            box.answer.ended_by = "stale_button" if status == "stale" else "button"
+            if status in {"approved", "failed"}:
+                box.answer.announced = [turn.turn_id]
     except Exception as exc:
         _log_failure(turn, exc)
-        box.answer = await _fallback(turn, opener, question=text,
-                                     limit=isinstance(exc, _LIMIT_ERRORS))
-
-
-async def _write_button_thread(turn: _Turn, note: str, reply: str, patch: dict | None = None) -> None:
-    """Lượt nút không gọi model: MỘT `aupdate_state` ghi việc bấm nút + câu báo,
-    để lượt gõ chữ sau Orchestrator biết chuyện đã xảy ra."""
-    await turn.agent.aupdate_state(turn.config, {**(patch or {}), "messages": [
-        HumanMessage(content=note, id=turn.opener_id, additional_kwargs={BUTTON_MARK: True}),
-        AIMessage(content=reply, additional_kwargs=dict(CODE_SOURCE)),
-    ]}, as_node="model")
-
-
-async def _has_next_request(holder: SnapshotHolder) -> bool:
-    session = (await holder.current()).sessions.get("appointment")
-    return bool(session is not None and session.memory.get("next_requests"))
-
-
-async def _continue_next(turn: _Turn, button: ButtonReply, outcome: PendingOutcome,
-                         reply: str, box: _Box) -> AsyncIterator[AgentEvent]:
-    """Ngoại lệ duy nhất của nút bấm (spec §3.2, §5.1): vừa duyệt mà phiên Đặt
-    lịch còn yêu cầu kế → Orchestrator đề xuất lịch kế. Câu tới khách = câu báo
-    của code + câu của Orchestrator; Orchestrator lỗi thì chỉ câu báo, phiên
-    vẫn chờ (không đóng)."""
-    # Câu báo của code đã nói giờ vừa đặt: đánh dấu ĐÃ BÁO trước khi chạy
-    # Orchestrator, để guard không bắt nó nhắc lại (khối Unannounced / R0).
-    # Bị huỷ trước `complete` → `run_turn` hoàn lại dấu này (Ruling R14).
-    turn.progress.premarked = True
-    await turn.ledger.mark_announced(turn.turn_id)
-    turn.holder.mark_stale()
-    opener = HumanMessage(
-        content=button_note(outcome, reply, pressed=button.decision, continue_next=True),
-        id=turn.opener_id, additional_kwargs={BUTTON_MARK: True})
-    try:
-        async for event in _orchestrate(turn, opener, turn.context(question="", preset=outcome)):
-            yield event
-        answer = await _final_answer(turn, opener)
-        box.answer = _Answer(f"{reply} {answer.text}", answer.source, "button", answer.facts,
-                             answer.announced)
-        return
-    except Exception as exc:
-        _log_failure(turn, exc)
-    state = await _state(turn)
-    facts = read_facts(state) if _same_turn(state, turn.turn_id) else []
-    text = reply
-    announced: list[str] = []
-    if any(isinstance(fact, ProposalFact) for fact in facts):
-        # Lượt đã tạo đề xuất mới (nút sẽ hiện) — câu phải hỏi khách về nó.
-        record = await turn.ledger.record(turn.turn_id)
-        decision = record.decision if record is not None else None
-        results, plan = await _reply_inputs(turn, state, facts, decision, "")
-        text = f"{reply} {compose(plan, results.address)}"
-        announced = plan.announce_turn_ids()
-    await _shielded(_write_code_reply(turn, list(state.get("messages", [])), opener, text))
-    box.answer = _Answer(text, "code", "button", facts, announced)
-
-
-async def _button_turn(turn: _Turn, button: ButtonReply, box: _Box) -> AsyncIterator[AgentEvent]:
-    """Nút bấm = API bằng code (chủ dự án 09/11): kiểm nút, `apply_decision`, câu
-    báo do code viết, không gọi model."""
-    snapshot = await turn.holder.current()
-    address = snapshot.customer.address_phrase
-    pending = snapshot.pending          # chỉ đề xuất CỦA KHÁCH, còn `pending`, còn hạn
-    if pending is None or pending.id != button.proposal_id:
-        reply = BUTTON_STALE_REPLY.format(address=address)
-        logger.info("button_stale", extra=turn.ids)
-        await _shielded(_write_button_thread(turn, _stale_note(button.decision, reply), reply))
-        box.answer = _Answer(reply, "code", "stale_button")
-        return
-
-    state = await _state(turn)
-    patch = await _shielded(decide_and_advance(
-        state, db=turn.db, user=turn.user, proposal_id=pending.id, holder=turn.holder,
-        label="approve" if button.decision == "yes" else "reject", change=None,
-        turn_id=turn.turn_id, asked_at=turn.asked_at, ledger=turn.ledger, thread_id=turn.thread_id,
-    ))
-    if "pending_outcome" not in patch:
-        reply = BUTTON_STALE_REPLY.format(address=address)
-        await _shielded(_write_button_thread(turn, _stale_note(button.decision, reply), reply, patch))
-        box.answer = _Answer(reply, "code", "stale_button")
-        return
-    outcome = PendingOutcome.model_validate(patch["pending_outcome"])
-    reply = button_reply(outcome, address=address, shop_phone=settings.shop_phone,
-                         today=snapshot.today)
-    logger.info("button_decided", extra={**turn.ids, "outcome": outcome.outcome})
-
-    if outcome.outcome == "approved" and not state.get("booking_intent") and await _has_next_request(turn.holder):
-        async for event in _continue_next(turn, button, outcome, reply, box):
-            yield event
-        return
-
-    note = button_note(outcome, reply, pressed=button.decision, continue_next=False)
-    await _shielded(_write_button_thread(turn, note, reply, patch))
-    # `button_reply` đã nêu quyết định duyệt / thất bại của chính lượt này (R0).
-    told = [turn.turn_id] if outcome.outcome in ("approved", "failed") else []
-    box.answer = _Answer(reply, "code", "button", announced=told)
+        box.answer = await _fallback(turn, opener, context, limit=isinstance(exc, _LIMIT_ERRORS))
 
 
 # ---------------------------------------------------------------------------
@@ -513,14 +346,6 @@ async def _mark_announced(turn: _Turn, answer: _Answer) -> None:
             await turn.ledger.mark_announced(turn_id)
     except Exception as exc:
         logger.warning("mark_announced_failed", extra={**turn.ids, "error_type": type(exc).__name__})
-
-
-async def _unmark_announced(db: AsyncIOMotorDatabase, ids: dict) -> None:
-    """Câu báo "đã đặt xong" của nút bấm không tới khách — R0 báo lại ở lượt sau."""
-    try:
-        await _shielded(TurnLedger(db).unmark_announced(ids["turn_id"]))
-    except Exception as exc:
-        logger.warning("unmark_announced_failed", extra={**ids, "error_type": type(exc).__name__})
 
 
 async def _end_with_error(turn: _Turn) -> None:
@@ -573,7 +398,7 @@ async def _consolidate(db: AsyncIOMotorDatabase, user: User, previous_thread_id:
 
 
 async def run_turn(db: AsyncIOMotorDatabase, user: User,
-                   question: "str | ButtonReply") -> AsyncIterator[AgentEvent]:
+                   question: str | ButtonReply) -> AsyncIterator[AgentEvent]:
     """Một lượt chat. Phát `turn_started`, `tool_started` / `tool_finished`, rồi
     ĐÚNG MỘT `complete {"answer", "proposal"}` hoặc `error {"message"}`. Không
     có `token`."""
@@ -590,8 +415,6 @@ async def run_turn(db: AsyncIOMotorDatabase, user: User,
     except (asyncio.CancelledError, GeneratorExit):
         if progress.turn_id is not None and not progress.completed:
             await _close_sessions(db, progress.ids(), reason="superseded")
-            if progress.premarked:
-                await _unmark_announced(db, progress.ids())
         superseded = _ACTIVE_TURNS.get(user_id) is not me
         logger.info("turn_superseded" if superseded else "turn_cancelled", extra=progress.ids())
         raise
@@ -600,7 +423,7 @@ async def run_turn(db: AsyncIOMotorDatabase, user: User,
             del _ACTIVE_TURNS[user_id]
 
 
-async def _run_turn(db: AsyncIOMotorDatabase, user: User, question: "str | ButtonReply",
+async def _run_turn(db: AsyncIOMotorDatabase, user: User, question: str | ButtonReply,
                     progress: _Progress) -> AsyncIterator[AgentEvent]:
     yield AgentEvent("turn_started")
     turn: Optional[_Turn] = None
@@ -611,6 +434,9 @@ async def _run_turn(db: AsyncIOMotorDatabase, user: User, question: "str | Butto
         if button is None and not isinstance(question, str):
             raise TypeError("bad_question_type")
         text = "" if button is not None else (single_line(question, CUSTOMER_TEXT_MAX_CHARS) or "")
+
+        if button is None and not text:
+            raise ValueError("empty_customer_message")
 
         asked_at = now_ms()
         turn_id = uuid.uuid4().hex
@@ -627,11 +453,10 @@ async def _run_turn(db: AsyncIOMotorDatabase, user: User, question: "str | Butto
                            asked_at=asked_at, kind=kind)
         holder = SnapshotHolder(db, user, asked_at=asked_at, thread_id=thread_id, services=ledger,
                                 turn_id=turn_id)
-        agent = build_orchestrator(db, user, holder)
+        agent = build_salon_graph(db, user, holder)
         turn = _Turn(
             db=db, user=user, turn_id=turn_id, thread_id=thread_id, asked_at=asked_at,
             kind=kind, ledger=ledger, holder=holder, agent=agent,
-            progress=progress,
             config={
                 "configurable": {"thread_id": thread_id},
                 # Khoá cấp cao nhất, không nằm trong `configurable` (docs LangGraph).
@@ -643,8 +468,7 @@ async def _run_turn(db: AsyncIOMotorDatabase, user: User, question: "str | Butto
         logger.info("turn_started", extra={**turn.ids, "kind": kind, "new_conversation": created})
 
         box = _Box()
-        branch = _button_turn(turn, button, box) if button is not None else _typed_turn(turn, text, box)
-        async for event in branch:
+        async for event in _graph_turn(turn, text, button, box):
             yield event
         answer = box.answer
 
@@ -655,11 +479,14 @@ async def _run_turn(db: AsyncIOMotorDatabase, user: User, question: "str | Butto
 
         customer_text = BUTTON_LABELS[button.decision] if button is not None else text
         await _shielded(_record(turn, answer, customer_text))
-        proposal = await _proposal_payload(db, user, turn.ids, thread_id=turn.thread_id)
+        current = current_interrupt(await turn.agent.aget_state(turn.config))
+        proposal = await _proposal_payload(db, user, turn.ids, thread_id=turn.thread_id) if current else None
+        if current and (not proposal or proposal["id"] != current["value"]["proposal_id"]):
+            current = proposal = None
         progress.completed = True
         logger.info("turn_finished", extra={**turn.ids, "ended_by": answer.ended_by,
                                             "answer_source": answer.source})
-        yield AgentEvent("complete", {"answer": answer.text, "proposal": proposal})
+        yield AgentEvent("complete", {"answer": answer.text, "proposal": proposal, "interrupt": current})
         await _shielded(_mark_announced(turn, answer))
     except Exception as exc:
         logger.error("agent_turn_failed", extra={**progress.ids(), "error_type": type(exc).__name__},
@@ -668,6 +495,4 @@ async def _run_turn(db: AsyncIOMotorDatabase, user: User, question: "str | Butto
             return
         if turn is not None:
             await _end_with_error(turn)
-        if progress.premarked:
-            await _unmark_announced(db, progress.ids())
         yield AgentEvent("error", {"message": TURN_ERROR_MESSAGE})

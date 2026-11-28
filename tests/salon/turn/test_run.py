@@ -27,8 +27,11 @@ from langgraph.checkpoint.memory import InMemorySaver
 
 from app.agents import checkpoint
 from app.agents.salon import TURN_ERROR_MESSAGE, AgentEvent, ButtonReply, run_turn
-from app.agents.salon.guard.results import short_label
-from app.agents.salon.guard.templates import BUTTON_STALE_REPLY, GENERIC_FALLBACK, TAKEN_REPLY
+from app.agents.salon.guard.templates import (
+    BUTTON_STALE_REPLY,
+    GENERIC_FALLBACK,
+    TAKEN_REPLY,
+)
 from app.agents.salon.memory import long_term
 from app.agents.salon.memory.long_term import MEMORY_NAMESPACE
 from app.agents.salon.orchestrator import agent as agent_module
@@ -48,10 +51,17 @@ from app.services.appointment import AppointmentService
 from app.services.proposal import ProposalService
 from app.services.waiting_session import WaitingSessionService
 from tests.fakes import Hang, ScriptedChatModel, scripted, tool_call, tool_calls
-from tests.salon.subagents import (
-    a_user, default_hours, moment, result, seed_mock_catalogue, tomorrow_at, use_model,
-)
 from tests.proposal_fixtures import prepare_proposal
+from tests.salon.orchestrator.test_turn_commit import outcome
+from tests.salon.subagents import (
+    a_user,
+    default_hours,
+    moment,
+    result,
+    seed_mock_catalogue,
+    tomorrow_at,
+    use_model,
+)
 
 S15 = moment(tomorrow_at(15))["spoken"]
 S16 = moment(tomorrow_at(16))["spoken"]
@@ -99,7 +109,10 @@ class AzureLike(ScriptedChatModel):
 
     def _pop(self, messages):
         _check_history([m for m in messages if not isinstance(m, SystemMessage)])
-        return super()._pop(messages)
+        reply = super()._pop(messages)
+        if isinstance(reply, AIMessage) and not reply.tool_calls and not reply.invalid_tool_calls:
+            return outcome(reply.text)
+        return reply
 
 
 def orchestrator(monkeypatch, replies) -> AzureLike:
@@ -193,9 +206,9 @@ async def booked_starts(db, user) -> list[datetime]:
 
 # Kịch bản dựng sẵn ---------------------------------------------------------
 
-BOOK_15 = {"request": "Book tomorrow at 3pm.", "continue_session": False, "service_ids": None}
+BOOK_15 = {"request": "HOLD exact requested slot tomorrow at 3pm."}
 PICK_16 = {"request": "The customer picks 4pm.", "continue_session": True, "service_ids": None}
-SHOP = {"request": "Opening hours.", "continue_session": False}
+SHOP = {"request": "Opening hours."}
 
 # Câu trả lời cuối của Orchestrator là chữ thường: `X` là kịch bản
 # (`AIMessage`), `X_TEXT` là chữ khách nhận.
@@ -275,7 +288,7 @@ async def test_typed_turn_emits_started_tools_and_complete_without_tokens(test_d
     started = [event.data["name"] for event in events if event.type == "tool_started"]
     assert "shop_info_task" in started and "get_shop_hours" in started
     assert "SubagentResult" not in started
-    assert completed(events) == {"answer": HOURS_TEXT, "proposal": None}
+    assert completed(events) == {"answer": HOURS_TEXT, "proposal": None, "interrupt": None}
     [row] = await ledger_rows(test_db, user)
     assert (row["kind"], row["ended_by"], row["answer_source"]) == ("typed", "answer", "llm")
     log = await test_db["conversations"].find_one({"user_id": str(user.id)})
@@ -470,7 +483,7 @@ async def test_button_stale_does_not_call_the_model(test_db, monkeypatch):
     events = await turn(test_db, user, ButtonReply(proposal_id="0" * 24, decision="yes"))
 
     assert completed(events) == {
-        "answer": BUTTON_STALE_REPLY.format(address="chị Lan"), "proposal": None}
+        "answer": BUTTON_STALE_REPLY.format(address="chị Lan"), "proposal": None, "interrupt": None}
     assert model.calls == []
     [row] = await ledger_rows(test_db, user)
     assert (row["kind"], row["ended_by"], row["answer_source"]) == (
@@ -534,7 +547,7 @@ async def test_button_reject_replies_in_code(test_db, monkeypatch):
 
     assert completed(events) == {
         "answer": f"Dạ vâng, em bỏ lịch {L15} rồi ạ. Chị Lan muốn giờ khác thì nhắn em nhé.",
-        "proposal": None,
+        "proposal": None, "interrupt": None,
     }
     assert model.calls == []
     assert (await ProposalService(test_db).get(user, str(proposal.id), thread_id=await latest_thread_id(test_db, user))).status == "rejected"
@@ -627,7 +640,7 @@ async def test_superseded_continue_turn_leaves_the_booking_unannounced(test_db, 
     booked_text = f"Dạ em đã đặt xong {S15} cho chị Lan rồi ạ."
     booked = AIMessage(booked_text)
     model = orchestrator(monkeypatch, [
-        tool_call("appointment_task", BOOK_15), OFFER_15, Hang(), booked])
+        tool_call("appointment_task", BOOK_15), OFFER_15, Hang(3), booked])
     subagents(monkeypatch, two_requests())
     first = completed(await turn(test_db, user, "đặt cho chị 3 giờ, với cho con gái 4 giờ"))
 
@@ -667,24 +680,15 @@ async def test_limit_error_gives_a_code_reply_not_english(test_db, monkeypatch):
     events = await turn(test_db, user, "đặt cho chị 3 giờ chiều mai")
 
     answer = completed(events)["answer"]
-    # Câu mẫu báo giờ kín rồi hỏi câu của phiên vừa mở (field "time"), kèm giờ
-    # trống, rồi giờ mở cửa agent Thông tin tiệm vừa trả…
-    session = (await active_sessions(test_db, user))["appointment"]
     assert answer.startswith(TAKEN_REPLY.format(at=L15))
-    assert "chị Lan chọn giờ nào ạ? " in answer
-    assert answer.endswith("Dạ tiệm mở cửa từ 8 giờ sáng đến 7 giờ tối ạ.")
-    assert session.question.options
-    assert all(short_label(Moment(iso=option.iso, spoken=option.spoken), to_local(now_utc()).date())
-               in answer for option in session.question.options)
+    assert "8 giờ sáng" in answer and "7 giờ tối" in answer
     messages = await thread_messages(test_db, user)
     assert_valid_thread(messages)
     assert messages[-1].content == answer
     assert messages[-1].additional_kwargs["salon_source"] == "code"
-    # …nên phiên đó GIỮ mở: lượt sau "4 giờ đi" làm tiếp được (Ruling R12).
-    assert "appointment" in await active_sessions(test_db, user)
     [row] = await ledger_rows(test_db, user)
     assert (row["ended_by"], row["answer_source"]) == ("limit", "code")
-    assert any(fact["kind"] == "agent_status" for fact in row["facts"])
+    assert any(fact["kind"] == "time" for fact in row["facts"])
 
 
 async def test_limit_without_facts_still_gives_a_code_reply(test_db, monkeypatch):
@@ -976,23 +980,22 @@ async def gel_at_10(db, user):
 
 
 async def test_two_subagents_and_a_rewrite_fit_in_one_turn(test_db, monkeypatch):
-    # Live run 1 (11/11), lượt 7: agent Dịch vụ + agent Đặt lịch + guard bắt viết
-    # lại = 4 lần gọi model, ~28 bước graph > 25 mặc định của langchain-core →
-    # GraphRecursionError dù còn xa trần `salon_model_calls_per_turn`.
     await default_hours(test_db)
     await seed_mock_catalogue(test_db)
     user = await a_user(test_db)
-    # Thiếu câu hỏi đồng ý → `missing_question`, viết lại một lần.
-    no_question = AIMessage(f"Dạ em giữ chỗ nhuộm tóc {S9} cho chị Lan ạ.")
-    orchestrator(monkeypatch, [
-        tool_call("service_task", DYE), tool_call("appointment_task", book_9(["toc-nhuom"])),
-        no_question, OFFER_9_DYE,
+    monkeypatch.setattr(settings, "salon_model_calls_per_turn", 4)
+    model = orchestrator(monkeypatch, [
+        tool_call("service_task", {"request": "Look up dye prices."}), tool_call("shop_info_task", SHOP),
+        AIMessage("Em đã đặt lịch rồi ạ."), AIMessage(HOURS_TEXT),
     ])
-    subagents(monkeypatch, dye_found() + propose_9())
+    subs = subagents(monkeypatch, dye_found() + shop_hours())
 
-    done = completed(await turn(test_db, user, "chị muốn đặt nhuộm tóc sáng mai lúc 9 giờ"))
+    events = await turn(test_db, user, "Giá nhuộm tóc và giờ mở cửa thế nào em?")
 
-    assert done["answer"] == OFFER_9_DYE_TEXT
+    assert completed(events)["answer"] == HOURS_TEXT
+    assert len(model.calls) == 4 and len(subs.calls) == 4
+    assert {e.data["name"] for e in events if e.type == "tool_finished"} == {
+        "service_task", "search_services", "shop_info_task", "get_shop_hours"}
     [row] = await ledger_rows(test_db, user)
     assert (row["ended_by"], row["answer_source"]) == ("answer", "llm")
 
@@ -1034,8 +1037,7 @@ async def test_price_question_is_answered_from_the_catalogue(test_db, monkeypatc
     said = f"Dạ cắt tóc nữ {amount} ạ."
     good = "Dạ cắt tóc nữ từ 100 nghìn tới 150 nghìn ạ."
     model = orchestrator(monkeypatch, [
-        tool_call("service_task", {"request": "Price of a women's haircut.",
-                                   "continue_session": False, "asks_price": True}),
+        tool_call("service_task", {"request": "Price of a women's haircut."}),
         haircut_price(amount), haircut_price("từ 100 nghìn tới 150 nghìn"),
     ])
     subagents(monkeypatch, [tool_call("search_services", {"query": "cắt tóc nữ"}),

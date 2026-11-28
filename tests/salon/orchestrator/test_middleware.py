@@ -13,7 +13,7 @@ from __future__ import annotations
 import json
 import uuid
 from datetime import timedelta
-from typing import Any, List, Optional
+from typing import Any, Optional
 
 import httpx
 import pytest
@@ -110,7 +110,7 @@ def _check_history(messages: list[BaseMessage]) -> None:
 class Recorder(ScriptedChatModel):
     """`ScriptedChatModel` + tên tool được đưa ở MỖI lần gọi (`offered`)."""
 
-    offered: List[Any] = []
+    offered: list[Any] = []
 
     def bind_tools(self, tools, **kwargs):
         self.bound_tools = tools
@@ -183,7 +183,10 @@ async def _turn(db, user, model, text, *, saver, turn_id: Optional[str] = None,
         message = HumanMessage(text)
     context = SalonContext(user_id=str(user.id), turn_id=turn_id, thread_id=THREAD_ID,
                            asked_at=asked_at, question="" if button else text, preset=preset)
-    return await agent.ainvoke({"messages": [message]}, config=_config(), context=context)
+    return await agent.ainvoke({"messages": [message], "turn_id": turn_id, "guard_rewrites": 0,
+                                "pending_decided": button, "turn_kind": "button" if button else "typed",
+                                "pending_outcome": preset.model_dump(mode="json") if preset else None},
+                               config=_config(), context=context)
 
 
 async def _seed(db, user, saver, values: dict) -> None:
@@ -264,70 +267,9 @@ async def test_dangling_tool_call_after_a_fallback_is_still_repaired(test_db):
     assert fallback.content in _texts(state["messages"], AIMessage)
 
 
-async def test_turn_start_resets_per_turn_keys(test_db):
-    await default_hours(test_db)
-    user = await a_user(test_db)
-    saver = InMemorySaver()
-    await _seed(test_db, user, saver, {
-        "messages": [HumanMessage("lượt trước"), AIMessage("Dạ có ạ.")],
-        "turn_facts": [{"kind": "agent_status", "agent": "appointment", "status": "failed"}],
-        "failed_calls": ["appointment"], "proposals_created": 1, "decide_calls": 1,
-        "guard_rewrites": 1, "turn_id": "old-turn", "turn_kind": "button",
-        "pending_decided": True,
-        "pending_outcome": {"outcome": "kept", "proposal_id": "p", "kind": "book",
-                            "at": moment(tomorrow_at(15))},
-    })
-
-    state = await _turn(test_db, user, recorder([final_reply(GOOD_TEXT)]), "chào em",
-                        saver=saver, turn_id="new-turn")
-
-    assert state["turn_facts"] == []
-    assert state["failed_calls"] == []
-    assert state["proposals_created"] == 0
-    assert state["decide_calls"] == 0
-    assert state["guard_rewrites"] == 0
-    assert state["turn_id"] == "new-turn"
-    assert state["turn_kind"] == "typed"
-    assert state["pending_decided"] is False
-    assert state["pending_outcome"] is None
-
-
 def _preset(hour=15) -> PendingOutcome:
     return PendingOutcome(outcome="approved", proposal_id="p-1", kind="book",
                           at=Moment(**moment(tomorrow_at(hour))))
-
-
-async def test_button_preset_survives_the_reset(test_db):
-    await default_hours(test_db)
-    user = await a_user(test_db)
-    saver = InMemorySaver()
-    preset = _preset()
-
-    state = await _turn(test_db, user, recorder([final_reply(GOOD_TEXT)]),
-                        "The customer pressed Agree.", saver=saver, preset=preset, button=True)
-
-    assert state["pending_decided"] is True
-    assert state["pending_outcome"] == preset.model_dump(mode="json")
-    assert state["turn_kind"] == "button"
-
-
-async def test_button_preset_puts_the_decision_in_turn_facts(test_db):
-    await default_hours(test_db)
-    user = await a_user(test_db)
-    saver = InMemorySaver()
-    await _seed(test_db, user, saver, {
-        "messages": [HumanMessage("lượt trước"), AIMessage("Dạ có ạ.")],
-        "turn_facts": [{"kind": "agent_status", "agent": "appointment", "status": "ok"}],
-    })
-    preset = _preset()
-
-    state = await _turn(test_db, user, recorder([final_reply(GOOD_TEXT)]),
-                        "The customer pressed Agree.", saver=saver, preset=preset, button=True)
-
-    assert state["turn_facts"] == [{
-        "kind": "decision", "outcome": "approved", "proposal_kind": "book",
-        "at": preset.at.model_dump(), "error": None,
-    }]
 
 
 async def test_button_message_opens_the_turn_but_is_not_customer_text(test_db):

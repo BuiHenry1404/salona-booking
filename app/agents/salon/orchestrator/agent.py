@@ -49,5 +49,6 @@ def recursion_limit(agent: CompiledStateGraph) -> int:
     `before_model` rồi mới bị chặn). Không đặt thì `astream_events` lấy mặc
     định 25 của langchain-core — live run 1 (11/11) nổ ở lượt 2 agent con +
     1 lần viết lại."""
-    nodes = sum(1 for name in agent.nodes if not name.startswith("__"))
+    graphs = [agent, *(child for name, child in agent.get_subgraphs() if name == "orchestrator")]
+    nodes = sum(1 for graph in graphs for name in graph.nodes if name not in {"__start__", "__end__"})
     return nodes * (settings.salon_model_calls_per_turn + 1)

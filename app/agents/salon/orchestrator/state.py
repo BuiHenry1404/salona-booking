@@ -108,3 +108,22 @@ class SalonContext:
     asked_at: datetime
     question: str                    # what the customer typed; "" on a button press
     preset: Optional[PendingOutcome]  # the button's decision; None when the customer typed
+
+
+class SalonGraphState(SalonState):
+    """The child returns its complete history, including summaries and removals.
+
+    The outer nodes run sequentially, so store its returned lists as snapshots.
+    Accumulating and merging parallel tool updates belongs to the child.
+    """
+
+    messages: list
+    turn_facts: NotRequired[list]
+    failed_calls: NotRequired[list]
+    proposals_created: NotRequired[int]
+    prepare_only: NotRequired[bool]
+    resume_turn_id: NotRequired[Optional[str]]
+    resume_request: NotRequired[Optional[dict]]
+    decision_action: NotRequired[Optional[str]]
+    decision_target: NotRequired[Optional[str]]
+    entry_route: NotRequired[str]

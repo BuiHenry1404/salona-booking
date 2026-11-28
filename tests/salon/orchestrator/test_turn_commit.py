@@ -58,7 +58,8 @@ async def run(test_db, monkeypatch):
                            asked_at=context.asked_at, kind="typed")
         holder = SnapshotHolder(test_db, user, asked_at=context.asked_at, thread_id=THREAD_ID, services=ledger)
         graph = agent.build_orchestrator(test_db, user, holder)
-        value = await graph.ainvoke({**(state or {}), "messages": [*history, HumanMessage(question)]},
+        value = await graph.ainvoke({"guard_rewrites": 0, "turn_id": context.turn_id, **(state or {}),
+                                     "messages": [*history, HumanMessage(question)]},
                                     {"configurable": {"thread_id": THREAD_ID},
                                      "recursion_limit": agent.recursion_limit(graph)}, context=context)
         _check_history(value["messages"])

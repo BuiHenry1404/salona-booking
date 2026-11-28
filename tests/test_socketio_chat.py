@@ -501,7 +501,7 @@ class TestCompleteProposalContract:
     ):
         from datetime import datetime
 
-        from langchain_core.messages import AIMessage
+        from langchain_core.messages import AIMessage, ToolMessage
 
         from app.agents.salon.memory import long_term
         from app.agents.salon.orchestrator import agent as agent_module
@@ -509,37 +509,35 @@ class TestCompleteProposalContract:
         from app.core.clock import now_utc, to_local
         from app.services.proposal import ProposalService
         from tests.fakes import scripted, tool_call
-        from tests.salon.subagents import (a_user, default_hours, moment, result,
-                                           tomorrow_at, use_model)
+        from tests.salon.orchestrator.test_turn_commit import booking, outcome
+        from tests.salon.subagents import (
+            a_user,
+            default_hours,
+            moment,
+            result,
+            tomorrow_at,
+            use_model,
+        )
 
         iso15, s15 = moment(tomorrow_at(15))["iso"], moment(tomorrow_at(15))["spoken"]
         # Nhãn ngắn do code dựng cho mốc "mai" (`results.short_label`, live run 5
         # fix) — khác `s15` (ngày đầy đủ), dùng riêng cho `when_spoken` dưới.
         s15_short = "3 giờ chiều mai"
-        # Câu trả lời cuối của Orchestrator là chữ thường.
-        offer_text = f"Dạ vâng, em giữ chỗ {s15_short} cho chị Lan, chị Lan đồng ý không ạ?"
-        offer = AIMessage(offer_text)
+        offer_text = f"Dạ em đã tạo đề xuất đặt lịch {s15_short} để chị Lan xác nhận ạ."
         hours_text = "Dạ tiệm mở cửa từ 8 giờ sáng tới 7 giờ tối ạ."
-        hours = AIMessage(hours_text)
+
+        def offer(messages):
+            held = next(m for m in messages if isinstance(m, ToolMessage) and m.name == "appointment_task")
+            ref = next(key for key in held.artifact["evidence"] if key.startswith("hold_"))
+            return outcome(offer_text, booking(ref))
+
         orchestrator = scripted([
-            # Lượt 1: giao agent Đặt lịch → đề xuất 15:00.
-            tool_call("appointment_task", {"request": "Book tomorrow at 3pm.",
-                                           "continue_session": False, "service_ids": None}),
-            offer,
-            # Lượt 2: hỏi giờ mở cửa — lượt gõ chữ khi có đề xuất chờ phải
-            # `decide_pending` trước (nhãn `none`: nói chuyện khác), đề xuất
-            # vẫn chờ, nút vẫn hiện.
-            tool_call("decide_pending", {"label": "none", "aside": None, "change": None,
-                                         "reason": "The customer asks about opening hours."}),
-            tool_call("shop_info_task", {"request": "Opening hours.", "continue_session": False}),
-            hours,
+            tool_call("appointment_task", {"request": "HOLD exact requested slot tomorrow at 3pm."}), offer,
+            tool_call("shop_info_task", {"request": "Opening hours."}), outcome(hours_text),
         ], tags=("orchestrate",))
         subagent = scripted([
-            tool_call("parse_time", {"day_offset": 1, "hour": 3, "part_of_day": "chieu"}),
-            tool_call("propose_appointment", {"start_at": iso15}),
-            result(status="ok"),
-            tool_call("get_shop_hours", {}),
-            result(status="ok"),
+            tool_call("hold_slot", {"iso": iso15}), result(status="ok"),
+            tool_call("get_shop_hours", {}), result(status="ok"),
         ], tags=("subagent",))
         monkeypatch.setattr(agent_module, "build_chat_model", lambda **kw: orchestrator)
         use_model(monkeypatch, subagent)
@@ -573,7 +571,10 @@ class TestCompleteProposalContract:
 
         # Lượt 2: hỏi chuyện khác → đề xuất vẫn chờ, nút vẫn hiện.
         await service.handle_message(sid="s1", user=user, message="tiệm mở cửa mấy giờ vậy em")
-        assert last_complete() == {"answer": hours_text, "proposal": proposal}
+        inquiry = last_complete()
+        assert inquiry["answer"] == hours_text and inquiry["proposal"] == proposal
+        assert inquiry["interrupt"]["value"] == first["interrupt"]["value"]
+        assert inquiry["interrupt"]["id"] != first["interrupt"]["id"]
 
         # Lượt 3: bấm nút → đề xuất đã duyệt/từ chối, nút biến mất.
         await service.handle_button(sid="s1", user=user,
@@ -590,7 +591,7 @@ class TestCompleteProposalContract:
         assert "token" not in events
         # Tool lên màn hình luôn kèm nhãn tiếng Việt, không bao giờ tên kỹ thuật.
         shown = [d for e, d, _ in service.sio.sent if e in ("tool_started", "tool_finished")]
-        assert "propose_appointment" in {d["name"] for d in shown}
+        assert "hold_slot" in {d["name"] for d in shown}
         for data in shown:
             assert data["label"] == TOOL_LABELS[data["name"]]
             assert "_" not in data["label"]

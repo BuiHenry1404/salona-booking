@@ -60,3 +60,11 @@ def tool_event(raw: dict[str, Any]) -> AgentEvent | None:
     if kind == "on_tool_error":
         return AgentEvent("tool_finished", {"name": name, "label": label, "ok": False})
     return None
+
+
+def current_interrupt(snapshot) -> dict | None:
+    """Public JSON projection of the single active approval gate."""
+    if not snapshot.interrupts:
+        return None
+    current, = snapshot.interrupts
+    return {"id": current.id, "value": current.value}
