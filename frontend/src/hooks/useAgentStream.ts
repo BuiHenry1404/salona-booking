@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { acquireSocket, releaseSocket } from "../lib/socket";
 import type { Socket } from "../lib/socket";
 import { newMessageId } from "../lib/id";
+import { vnDay } from "../lib/viDate";
 
 export type Phase = "idle" | "thinking" | "tool";
 export type ProposalAction = "approve" | "reject" | "change_time";
@@ -65,6 +66,13 @@ type Request =
 
 type QueuedText = { message: string; messageId: string };
 
+interface ThreadScope {
+  threadId: string;
+  day: string;
+  interrupt: BookingInterrupt | null;
+  needsReconciliation: boolean;
+}
+
 export function useAgentStream() {
   const [messages, setMessages] = useState<ChatMessage[]>([]);
   const [steps, setSteps] = useState<ToolStep[]>([]);
@@ -75,8 +83,8 @@ export function useAgentStream() {
   const [interrupt, setInterrupt] = useState<BookingInterrupt | null>(null);
   const [interruptStale, setInterruptStale] = useState(false);
   const socketRef = useRef<Socket | null>(null);
-  const scope = useRef<{ threadId: string; interrupt: BookingInterrupt | null } | null>(null);
-  const active = useRef<{ request: Request; ordered: boolean } | null>(null);
+  const scope = useRef<ThreadScope | null>(null);
+  const active = useRef<{ request: Request; ordered: boolean; firstSentDay: string } | null>(null);
   const processedTurns = useRef(new Set<string>());
   const queue = useRef<QueuedText[]>([]);
 
@@ -86,16 +94,24 @@ export function useAgentStream() {
     setPhase("thinking");
   }, []);
 
-  const startRequest = useCallback((socket: Socket, request: Request, ordered: boolean) => {
+  const startRequest = useCallback((
+    socket: Socket, request: Request, ordered: boolean, firstSentDay: string,
+  ) => {
     // Ghi vào ref trước khi emit để lần bấm thứ hai không chờ React render.
-    active.current = { request, ordered };
+    active.current = { request, ordered, firstSentDay };
     beginTurn();
     socket.emit(request.event, request.payload);
   }, [beginTurn]);
 
   const startText = useCallback((socket: Socket, { message, messageId }: QueuedText, queued: boolean) => {
-    const threadId = scope.current?.threadId;
-    const interruptId = scope.current?.interrupt?.id;
+    const day = vnDay(new Date());
+    const current = scope.current;
+    const interruptId = current?.interrupt?.id;
+    // Qua ngày mới, để server chọn tiếp cuộc cũ hay mở cuộc mới.
+    // Tin nhắn đang xử lý một đề xuất vẫn thuộc cuộc trò chuyện của đề xuất.
+    const threadId = current && (current.day === day || interruptId || current.needsReconciliation)
+      ? current.threadId
+      : undefined;
     startRequest(socket, {
       event: "send_message",
       payload: {
@@ -104,7 +120,7 @@ export function useAgentStream() {
         ...(threadId && { thread_id: threadId }),
         ...(interruptId && { interrupt_id: interruptId }),
       },
-    }, queued || Boolean(interruptId));
+    }, queued || Boolean(interruptId), day);
   }, [startRequest]);
 
   const sendNext = useCallback(() => {
@@ -176,13 +192,20 @@ export function useAgentStream() {
     };
 
     const onComplete = (data: CompleteEvent) => {
-      const request = active.current?.request;
-      if (!request || !data?.turn_id || !data.thread_id
-        || data.client_message_id !== request.payload.message_id
+      const turn = active.current;
+      if (!turn || !data?.turn_id || !data.thread_id
+        || data.client_message_id !== turn.request.payload.message_id
         || processedTurns.current.has(data.turn_id)) return;
       processedTurns.current.add(data.turn_id);
       active.current = null;
-      scope.current = { threadId: data.thread_id, interrupt: data.interrupt };
+      const previous = scope.current;
+      scope.current = {
+        threadId: data.thread_id,
+        // Giữ ngày của cuộc cũ nếu server cho tiếp tục qua nửa đêm.
+        day: previous?.threadId === data.thread_id ? previous.day : turn.firstSentDay,
+        interrupt: data.interrupt,
+        needsReconciliation: false,
+      };
       setInterrupt(data.interrupt);
       setInterruptStale(false);
 
@@ -203,7 +226,7 @@ export function useAgentStream() {
       const current = scope.current;
       if (data?.code === "stale" && current?.interrupt && current.interrupt.id === request.payload.interrupt_id) {
         // Giữ thẻ trên màn hình, ngừng dùng ID cũ cho tới khi server trả đề xuất mới.
-        scope.current = { ...current, interrupt: null };
+        scope.current = { ...current, interrupt: null, needsReconciliation: true };
         setInterruptStale(true);
       }
       setSteps([]);
@@ -267,7 +290,7 @@ export function useAgentStream() {
     startRequest(socket, {
       event: "confirm_proposal",
       payload: { action, interrupt_id: gate.id, thread_id: current.threadId, message_id: messageId },
-    }, true);
+    }, true, vnDay(new Date()));
   }, [startRequest]);
 
   return { messages, steps, phase, connected, offline, failed, interrupt, interruptStale, send, confirm };

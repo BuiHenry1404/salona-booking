@@ -1,5 +1,5 @@
 import { act, renderHook } from "@testing-library/react";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createElement } from "react";
 import { StrictMode } from "react";
 import type { ReactNode } from "react";
@@ -46,6 +46,8 @@ beforeEach(() => {
   socket = new FakeSocket();
   released = 0;
 });
+
+afterEach(() => vi.useRealTimers());
 
 function messageId(index = -1) {
   const sent = socket.emitted.at(index);
@@ -491,6 +493,90 @@ describe("useAgentStream", () => {
     expect(socket.emitted.at(-1)?.data).toMatchObject({ thread_id: "thread-1", interrupt_id: "I2" });
   });
 
+  it("ordinary text releases yesterday's thread without changing a reconnect retry", () => {
+    vi.useFakeTimers({ now: new Date("2026-11-28T16:40:00Z") }); // 23:40 in Vietnam
+    const { result } = renderHook(() => useAgentStream());
+    act(() => result.current.send("câu hỏi một"));
+    complete("câu trả lời một", { threadId: "yesterday" });
+
+    vi.setSystemTime(new Date("2026-11-28T16:48:00Z"));
+    act(() => result.current.send("câu hỏi hai"));
+    const preMidnight = socket.emitted.at(-1);
+    expect(preMidnight?.data).toEqual({
+      message: "câu hỏi hai", message_id: expect.any(String), thread_id: "yesterday",
+    });
+    disconnect();
+
+    vi.setSystemTime(new Date("2026-11-28T17:20:00Z")); // 00:20 in Vietnam
+    reconnect();
+    expect(socket.emitted.at(-1)).toEqual(preMidnight);
+    complete("câu trả lời hai", { threadId: "yesterday" });
+
+    act(() => result.current.send("câu hỏi ba"));
+    expect(socket.emitted.at(-1)?.data).toEqual({
+      message: "câu hỏi ba", message_id: expect.any(String),
+    });
+    complete("Dạ vâng ạ", { threadId: "today" });
+
+    act(() => result.current.send("câu hỏi bốn"));
+    expect(socket.emitted.at(-1)?.data).toMatchObject({ thread_id: "today" });
+  });
+
+  it("a first response replayed after midnight keeps its original request day", () => {
+    vi.useFakeTimers({ now: new Date("2026-11-28T16:40:00Z") });
+    const { result } = renderHook(() => useAgentStream());
+    act(() => result.current.send("câu hỏi đầu tiên"));
+    const original = socket.emitted.at(-1);
+    disconnect();
+
+    vi.setSystemTime(new Date("2026-11-28T17:20:00Z"));
+    reconnect();
+    expect(socket.emitted.at(-1)).toEqual(original);
+    complete("câu trả lời đầu tiên", { threadId: "yesterday" });
+
+    act(() => result.current.send("câu hỏi mới"));
+    expect(socket.emitted.at(-1)?.data).not.toHaveProperty("thread_id");
+  });
+
+  it("lets the server select again when a carry-over still returns yesterday's thread", () => {
+    vi.useFakeTimers({ now: new Date("2026-11-28T16:55:00Z") });
+    const { result } = renderHook(() => useAgentStream());
+    act(() => result.current.send("câu hỏi một"));
+    complete("câu trả lời một", { threadId: "yesterday" });
+
+    vi.setSystemTime(new Date("2026-11-28T17:05:00Z"));
+    act(() => result.current.send("câu hỏi hai"));
+    expect(socket.emitted.at(-1)?.data).not.toHaveProperty("thread_id");
+    complete("câu trả lời hai", { threadId: "yesterday" });
+
+    vi.setSystemTime(new Date("2026-11-28T17:45:00Z"));
+    act(() => result.current.send("câu hỏi ba"));
+    expect(socket.emitted.at(-1)?.data).not.toHaveProperty("thread_id");
+  });
+
+  it("preserves a native inquiry, button, and stale reconciliation across midnight", () => {
+    vi.useFakeTimers({ now: new Date("2026-11-28T16:55:00Z") });
+    const { result } = startApproval();
+    vi.setSystemTime(new Date("2026-11-28T17:30:00Z"));
+
+    act(() => result.current.send("hỏi chen"));
+    expect(socket.emitted.at(-1)?.data).toMatchObject({ thread_id: "thread-1", interrupt_id: "I1" });
+    complete("Dạ em trả lời rồi ạ", { interrupt: { id: "I2", value: booking } });
+
+    act(() => result.current.confirm("approve", "I2"));
+    expect(socket.emitted.at(-1)?.data).toMatchObject({ thread_id: "thread-1", interrupt_id: "I2" });
+    act(() => socket.fire("error", { code: "stale", client_message_id: messageId() }));
+
+    act(() => result.current.send("giờ còn lịch nào không?"));
+    expect(socket.emitted.at(-1)?.data).toEqual({
+      message: "giờ còn lịch nào không?", message_id: expect.any(String), thread_id: "thread-1",
+    });
+    complete("Dạ em trả lời rồi ạ");
+
+    act(() => result.current.send("câu hỏi mới"));
+    expect(socket.emitted.at(-1)?.data).not.toHaveProperty("thread_id");
+  });
+
   it("a second live ordinary question still supersedes the first", () => {
     const { result } = renderHook(() => useAgentStream());
     act(() => result.current.send("câu hỏi một"));
@@ -529,6 +615,29 @@ describe("useAgentStream", () => {
     complete("Dạ em trả lời câu hai ạ");
     expect(result.current.messages.filter((m) => m.role === "bot").map((m) => m.text))
       .toEqual(["Dạ em trả lời câu hai ạ"]);
+  });
+
+  it("an active superseded response releases queued text and ignores the late older complete", () => {
+    const { result } = renderHook(() => useAgentStream());
+    act(() => result.current.send("câu hỏi một"));
+    const older = messageId();
+    act(() => result.current.send("câu hỏi hai"));
+    const newer = messageId();
+    disconnect();
+    act(() => result.current.send("câu hỏi ba"));
+    reconnect();
+
+    act(() => socket.fire("error", {
+      code: "superseded", message: "Anh chị nhắn lại giúp em nhé.", client_message_id: newer,
+    }));
+    expect(socket.emitted.at(-1)?.data).toMatchObject({ message: "câu hỏi ba" });
+    complete("câu trả lời cũ", { clientId: older });
+    expect(result.current.phase).toBe("thinking");
+
+    complete("câu trả lời mới");
+    expect(result.current.phase).toBe("idle");
+    expect(result.current.messages.filter((m) => m.role === "bot").map((m) => m.text))
+      .toEqual(["Anh chị nhắn lại giúp em nhé.", "câu trả lời mới"]);
   });
 
   it("an unsolicited complete with no client message ID cannot open an approval", () => {

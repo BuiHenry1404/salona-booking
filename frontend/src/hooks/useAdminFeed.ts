@@ -2,6 +2,7 @@ import { useCallback, useEffect, useState } from "react";
 import { acquireSocket, releaseSocket } from "../lib/socket";
 import { useAuth } from "../auth/AuthContext";
 import { api } from "../lib/api";
+import { vnDay } from "../lib/viDate";
 import type { AppointmentResponse, ServiceRef } from "../lib/api";
 
 /** Payload THẬT của sự kiện socket `appointment_created` (SocketNotifier
@@ -14,14 +15,6 @@ export interface AdminFeedItem {
   phone: string | null;
   note: string | null;
   services: ServiceRef[];
-}
-
-/** "2026-08-21" theo giờ Việt Nam — khớp format `date` của route
- * /appointments/day/{day} và khớp lịch đang xem. */
-function vnDay(value: string | Date): string {
-  return new Intl.DateTimeFormat("en-CA", { timeZone: "Asia/Ho_Chi_Minh" }).format(
-    value instanceof Date ? value : new Date(value),
-  );
 }
 
 export function todayInVn(): string {

@@ -382,6 +382,90 @@ async def test_registered_chat_events_echo_their_request_id(test_db, monkeypatch
     ]
 
 
+@pytest.mark.parametrize("still_connected", [True, False])
+async def test_registered_chat_reports_reordered_supersession_to_live_sockets(test_db, monkeypatch, still_connected):
+    from app.services.rate_limit import RateLimitService
+    from tests.fakes import Hang
+    from tests.salon.orchestrator.test_turn_commit import outcome
+    from tests.salon.subagents import a_user, default_hours
+    from tests.salon.turn.test_run import orchestrator, wait_until
+
+    await default_hours(test_db)
+    user = await a_user(test_db)
+    model = orchestrator(monkeypatch, [outcome(), Hang(), outcome()])
+    service = SocketIOService(test_db)
+    handlers = service.sio.handlers["/"]
+    send = handlers["send_message"]
+    newer_sid = "s1" if still_connected else "s2"
+    service.sid_to_user["s1"] = service.sid_to_user[newer_sid] = str(user.id)
+    service.sio = Recorder()
+    await send("s1", {"message_id": "opening", "message": "Chào"})
+    thread_id = service.sio.sent[-1][1]["thread_id"]
+
+    blocked, release = asyncio.Event(), asyncio.Event()
+    admit = RateLimitService.check_and_hit
+
+    async def delayed_admission(quota, *args, **kwargs):
+        await admit(quota, *args, **kwargs)
+        if await test_db.salon_turns.find_one({"turn_id": kwargs["turn_id"], "client_message_id": "older"}):
+            blocked.set()
+            await release.wait()
+
+    monkeypatch.setattr(RateLimitService, "check_and_hit", delayed_admission)
+    older = asyncio.create_task(send("s1", {"message_id": "older", "message": "Tin một", "thread_id": thread_id}))
+    newer = None
+    try:
+        await asyncio.wait_for(blocked.wait(), 5)
+        newer = asyncio.create_task(
+            send(newer_sid, {"message_id": "newer", "message": "Tin hai", "thread_id": thread_id}))
+        await wait_until(lambda: len(model.calls) == 2)
+        if not still_connected:
+            await handlers["disconnect"](newer_sid)
+        release.set()
+        results = await asyncio.wait_for(asyncio.gather(older, newer, return_exceptions=True), 5)
+    finally:
+        release.set()
+        tasks = [task for task in (older, newer) if task is not None]
+        for task in tasks:
+            if not task.done():
+                task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+
+    terminal = [(event, data["client_message_id"], data.get("code"), room)
+                for event, data, room in service.sio.sent if event in {"complete", "error"}]
+    assert terminal[0] == ("complete", "opening", None, "s1")
+    expected = [("complete", "older", None, "s1")]
+    assert results[0] is None
+    if still_connected:
+        assert results[1] is None
+        expected.append(("error", "newer", "superseded", newer_sid))
+    else:
+        assert isinstance(results[1], asyncio.CancelledError)
+    assert sorted(terminal[1:]) == expected
+
+
+async def test_cancelling_a_registered_chat_handler_does_not_emit_a_superseded_error(test_db, monkeypatch):
+    from tests.fakes import Hang
+    from tests.salon.subagents import a_user, default_hours
+    from tests.salon.turn.test_run import orchestrator, wait_until
+
+    await default_hours(test_db)
+    user = await a_user(test_db)
+    model = orchestrator(monkeypatch, [Hang()])
+    service = SocketIOService(test_db)
+    handler = service.sio.handlers["/"]["send_message"]
+    service.sid_to_user["s1"] = str(user.id)
+    service.sio = Recorder()
+    task = asyncio.create_task(handler("s1", {"message_id": "request", "message": "Chào"}))
+    try:
+        await wait_until(lambda: len(model.calls) == 1)
+    finally:
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+    assert service.sio.sent == [("turn_started", {"client_message_id": "request"}, "s1")]
+
+
 async def test_duplicate_sockets_join_and_replay_one_turn(service, test_db, monkeypatch):
     from tests.fakes import Hang
     from tests.salon.orchestrator.test_turn_commit import outcome

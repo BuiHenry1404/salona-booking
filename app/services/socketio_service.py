@@ -1,3 +1,4 @@
+import asyncio
 from typing import Dict, Optional
 from uuid import uuid4
 
@@ -108,6 +109,16 @@ class SocketIOService:
                 # Complete already carries its durable identity and must replay unchanged.
                 data = event.data if event.type == "complete" else {**event.data, **scope}
                 await self.sio.emit(event.type, data, room=sid)
+        except asyncio.CancelledError:
+            # run_turn also propagates a replaced worker's cancellation to its still-live subscriber.
+            task = asyncio.current_task()
+            if not scope or sid not in self.sid_to_user or (task is not None and task.cancelling()):
+                raise
+            await self.sio.emit("error", {
+                "code": "superseded",
+                "message": "Tin nhắn này chưa được trả lời, anh chị nhắn lại giúp em nhé.",
+                **scope,
+            }, room=sid)
         except Exception:
             logger.exception("chat_turn_failed")
             await self.sio.emit("error", {"message": TURN_ERROR_MESSAGE, **scope}, room=sid)

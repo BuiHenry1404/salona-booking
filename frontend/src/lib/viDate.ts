@@ -1,5 +1,12 @@
 const WEEKDAYS = ["Chủ Nhật", "Thứ Hai", "Thứ Ba", "Thứ Tư", "Thứ Năm", "Thứ Sáu", "Thứ Bảy"];
 
+const vnCalendarDay = new Intl.DateTimeFormat("en-CA", { timeZone: "Asia/Ho_Chi_Minh" });
+
+/** Ngày của tiệm dùng cho route API và so sánh ngày của cuộc trò chuyện. */
+export function vnDay(value: Date | string): string {
+  return vnCalendarDay.format(value instanceof Date ? value : new Date(value));
+}
+
 /**
  * Ép về giờ Việt Nam thay vì dùng giờ máy: khách có thể đang ở nước ngoài gọi
  * về đặt lịch cho hôm sau, mà lịch thì luôn theo giờ tiệm.
