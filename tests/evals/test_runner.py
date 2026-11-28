@@ -2,6 +2,7 @@
 những gì `run_turn` thật sẽ để lại (đề xuất, lịch, ledger)."""
 from datetime import datetime, timedelta
 
+import pytest
 from bson import ObjectId
 
 from app.agents.salon.turn.events import AgentEvent
@@ -128,7 +129,6 @@ async def test_unknown_own_service_is_a_scenario_error(test_db):
         "id": "bad", "title": "t", "source": "s", "customer": {"full_name": "A"},
         "own": [{"day": {"offset": 1}, "time": "10:00", "service": "Không có"}],
         "turns": [{"say": "x"}]})
-    import pytest
     with pytest.raises(ValueError, match="không có trong danh mục"):
         await run_scenario(test_db, scenario, turn_fn=fake_turn, today=TODAY)
 
@@ -151,3 +151,23 @@ async def test_eval_uses_the_proposal_from_the_active_thread(test_db):
     assert run.turns[0].record.pending == 1
     assert len(run.turns[0].record.proposals_created) == 1
     assert run.passed
+
+
+@pytest.mark.parametrize("new_gate,target,thread,passed", [
+    ("i2", "p", "eval", True), ("i1", "p", "eval", False), ("i2", "other", "eval", False),
+    ("i2", "p", "foreign", False), (None, None, "eval", False)])
+async def test_side_inquiry_golden_requires_new_interrupt_on_same_thread_and_proposal(
+        test_db, new_gate, target, thread, passed):
+    scenario = _scenario(turns=[
+        {"say": "Đặt lịch"}, {"say": "Tiệm mấy giờ đóng?", "expect": {"renewed_interrupt": True}}])
+
+    async def simulate(db, user, question, **scope):
+        first = scope["interrupt_id"] is None
+        gate, proposal = ("i1", "p") if first else (new_gate, target)
+        yield AgentEvent("complete", {
+            "answer": "Dạ vâng ạ.", "turn_id": scope["client_message_id"],
+            "thread_id": "eval" if first else thread,
+            "interrupt": {"id": gate, "value": {"proposal_id": proposal}} if gate else None})
+
+    run = await run_scenario(test_db, scenario, turn_fn=simulate)
+    assert run.passed is passed

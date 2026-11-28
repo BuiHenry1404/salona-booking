@@ -100,6 +100,10 @@
         "expect": {"proposal": {"day": {"offset": 1}, "time": "09:00", "services": ["Nhuộm"]}}
       },
       {
+        "say": "Mà sơn gel giá bao nhiêu và tiệm mấy giờ đóng cửa?",
+        "expect": {"renewed_interrupt": true, "no_proposal": true, "no_booking": true, "price_of": ["Sơn gel"]}
+      },
+      {
         "say": "ừ đặt đi em",
         "expect": {"booked": {"day": {"offset": 1}, "time": "09:00"}}
       }

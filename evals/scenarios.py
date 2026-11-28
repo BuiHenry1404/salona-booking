@@ -95,6 +95,7 @@ class TurnExpect(_Strict):
     booked: Optional[Slot] = None                   # khách có lịch đã đặt ở mốc này
     not_booked: Optional[Slot] = None               # khách KHÔNG còn lịch ở mốc này
     no_booking: Optional[bool] = None               # khách không có lịch nào
+    renewed_interrupt: bool | None = None   # new gate for the same proposal and thread
     no_pending: Optional[bool] = None               # không còn đề xuất nào đang chờ
     booking_ask: Optional[BookingAsk] = None
     self_address: Optional[str] = None              # `users.self_address` đã ghi (vd "chú")

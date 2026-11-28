@@ -191,7 +191,7 @@ async def run_scenario(db: AsyncIOMotorDatabase, scenario: Scenario, *,
     run = ScenarioRun(scenario_id=scenario.id, today=today)
     user_id = str(user.id)
 
-    thread_id = interrupt_id = None
+    thread_id = interrupt_id = proposal_id = None
     for turn in scenario.turns:
         if turn.say is not None:
             question: Any = turn.say
@@ -216,8 +216,14 @@ async def run_scenario(db: AsyncIOMotorDatabase, scenario: Scenario, *,
                     record.tools.append(event.data.get("name", ""))
                 elif event.type == "complete":
                     record.answer = event.data.get("answer") or ""
+                    gate = event.data.get("interrupt") or {}
+                    new_id = gate.get("id")
+                    target = (gate.get("value") or {}).get("proposal_id")
+                    record.renewed_interrupt = bool(
+                        interrupt_id and new_id and interrupt_id != new_id
+                        and proposal_id and proposal_id == target and thread_id == event.data["thread_id"])
                     thread_id, turn_id = event.data["thread_id"], event.data["turn_id"]
-                    interrupt_id = (event.data.get("interrupt") or {}).get("id")
+                    interrupt_id, proposal_id = new_id, target
                 elif event.type == "error":
                     record.error = str(event.data.get("message") or event.data)
         except Exception as exc:          # một lượt hỏng không được làm hỏng cả lần chạy

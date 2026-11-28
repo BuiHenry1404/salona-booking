@@ -37,6 +37,7 @@ class TurnRecord:
     proposals_created: list[ProposalSeen] = field(default_factory=list)
     booked: list[str] = field(default_factory=list)      # "YYYY-MM-DDTHH:MM"
     booking_asks: list[str] = field(default_factory=list)     # missing fields on the current booking intent
+    renewed_interrupt: bool = False
     pending: int = 0                                     # số đề xuất đang chờ
     self_address: Optional[str] = None                   # `users.self_address`
 
@@ -114,6 +115,10 @@ def check_turn(record: TurnRecord, expect: TurnExpect, ctx: CheckContext) -> lis
         target = f"{day}T{time}"
         checks.append(Check("not_booked", target not in record.booked,
                             f"không được còn {target}; thấy {record.booked}"))
+
+    if expect.renewed_interrupt is not None:
+        checks.append(Check("renewed_interrupt", record.renewed_interrupt == expect.renewed_interrupt,
+                            f"renewed={record.renewed_interrupt}"))
 
     if expect.no_pending is not None:
         checks.append(Check("no_pending", (record.pending == 0) == expect.no_pending,

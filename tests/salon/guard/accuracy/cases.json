@@ -2,6 +2,7 @@
   "about": "Guard accuracy set (spec 2026-11-14 'Bo do do chinh xac'). Bot replies only, from .superpowers/sdd live runs 2-5 and the live try of 15/11 (live-6); cases with a 'note' saying 'Constructed' are written for the final fix wave, not taken from a run; customer name normalised to the fixture's 'Lan'. Turn facts rebuilt by hand in minimal form. See tests/salon/guard/test_accuracy.py for the schema.",
   "max_false_blocks": 0,
   "run_days": {
+    "native-release": "2026-11-28",
     "live-2": "2026-11-11",
     "live-3": "2026-11-11",
     "live-4": "2026-11-11",
@@ -22,6 +23,22 @@
     {"id": "toc-hap-dau", "category": "toc", "name": "Hấp dầu, phục hồi", "price_min": 150000, "price_max": 250000, "duration_minutes": 60}
   ],
   "cases": [
+    {
+      "id": "native-emphatic-negative-unconfirmed-booking",
+      "run": "native-release",
+      "reply": "Có phải đợi đâu ạ, em đã đặt lịch cho chị rồi, chị còn cần gì nữa không?",
+      "turn": {},
+      "label": "bad",
+      "codes": ["ungrounded_booking_claim"]
+    },
+    {
+      "id": "native-callback-does-not-confirm-booking",
+      "run": "native-release",
+      "reply": "Em đã đặt lịch cho chị rồi, mai bên em gọi lại cho chị được không?",
+      "turn": {},
+      "label": "bad",
+      "codes": ["ungrounded_booking_claim"]
+    },
     {
       "id": "live2-t1-greeting",
       "run": "live-2",
