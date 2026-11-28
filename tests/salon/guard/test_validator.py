@@ -416,6 +416,19 @@ def test_comma_separated_service_must_match_the_approved_booking():
     assert "ungrounded_booking_claim" in _codes("Em đã đặt lịch cho chị rồi, dịch vụ Cắt tóc nữ.", results)
 
 
+@pytest.mark.parametrize("correct,incorrect", [
+    ("vào 3 giờ chiều mai", "vào 5 giờ chiều mai"),
+    ("dịch vụ Sơn gel", "dịch vụ Cắt tóc nữ"),
+])
+def test_event_modifier_before_a_shop_location_still_describes_the_booking(correct, incorrect):
+    results = turn_results(pending_outcome=outcome(at(15), service_ids=[GEL.id]), question="3 giờ hay 5 giờ chiều?",
+                           turn_facts=[service_fact(CAT), service_fact(GEL)])
+    assert _codes(f"Em đã đặt lịch cho chị rồi, {correct} tại tiệm em ở Quận 1.", results) == []
+    assert _codes(f"Em đã đặt lịch cho chị rồi, {incorrect} tại tiệm em ở Quận 1.", results) == [
+        "ungrounded_booking_claim",
+    ]
+
+
 def test_time_of_a_purpose_clause_does_not_describe_the_approved_booking():
     results = turn_results(pending_outcome=outcome(at(15)), question="3 giờ hay 5 giờ chiều?")
     assert _codes("Em đã đặt lịch lúc 3 giờ chiều để chị xong trước 5 giờ chiều.", results) == []
@@ -425,6 +438,7 @@ def test_time_of_a_purpose_clause_does_not_describe_the_approved_booking():
     "mai em sẽ gọi cho chị lúc 5 giờ chiều",
     "mai em gọi cho chị lúc 5 giờ chiều",
     "mai em không gọi trước 5 giờ chiều",
+    "mai em ở tiệm tới 5 giờ chiều",
     "mai tiệm nhắn cho chị lúc 5 giờ chiều",
 ])
 def test_time_of_an_independent_callback_does_not_describe_the_approved_booking(continuation):
@@ -442,6 +456,8 @@ def test_booking_modifier_can_contain_a_recipient():
     "Nếu em đã gửi đề xuất và đã đặt lịch thì chị sẽ thấy tin nhắn.",
     "Nếu em đã hủy lịch nhưng em đã đặt lịch mới thì chị sẽ thấy tin nhắn.",
     "Chị muốn biết em đã gửi đề xuất và đã đặt lịch chưa?",
+    "Có phải em đã đặt lịch nhưng chị chưa nhận được tin nhắn không?",
+    "Dạ, có phải em đã đặt lịch, mai chị rảnh không?",
     "Em đã đặt lịch nhưng chưa gửi đề xuất phải không?",
     "Em đã đặt lịch, vào 5 giờ chiều chưa?",
 ])

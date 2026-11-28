@@ -334,7 +334,11 @@ def _has_subject_predicate(tokens: list[str]) -> bool:
 
 def _starts_event_detail(fragment: str) -> bool:
     tokens = words(fragment)
-    if _has_subject_predicate([strip_diacritics(token) for token in tokens]):
+    bare_tokens = [strip_diacritics(token) for token in tokens]
+    # A location can contain its own noun phrase, such as "tại tiệm em ở Quận 1".
+    # Include the location marker so it can also serve as a predicate in "mai em ở tiệm".
+    end = next((i + 1 for i, token in enumerate(bare_tokens) if token in {"tai", "o"}), len(tokens))
+    if _has_subject_predicate(bare_tokens[:end]):
         return False
     if tokens and strip_diacritics(tokens[0]) == "vao":
         tokens = tokens[1:]
@@ -390,7 +394,16 @@ def _claim_clauses(text: str):
     for punctuation in ".!?…":
         text = text.replace(punctuation, punctuation + "\n")
     for line in text.replace(";", "\n").splitlines():
-        clause, *fragments = normalize_for_match(line).split(",")
+        line = normalize_for_match(line)
+        if line.endswith("?"):
+            lead = words(strip_diacritics(line))
+            if lead[:1] == ["da"]:
+                lead = lead[1:]
+            if lead[:2] in (["co", "phai"], ["phai", "chang"]):
+                # A leading interrogative governs the entire question, including comma-separated clauses.
+                yield line
+                continue
+        clause, *fragments = line.split(",")
         for fragment in fragments:
             if _starts_event_detail(fragment):
                 clause += ", " + fragment.strip()
