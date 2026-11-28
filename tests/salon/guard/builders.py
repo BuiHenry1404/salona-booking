@@ -30,13 +30,11 @@ from app.agents.salon.shared.schemas import (
     ProposalFact,
     ServiceFact,
     TimeFact,
-    UnannouncedDecision,
 )
 from app.core.clock import TZ, now_utc
 from app.core.vi_format import format_vi_hhmm
 from app.models.service import Service
 from app.models.shop import ShopHours, ShopStatusView
-from app.models.waiting_session import SessionOption, SessionQuestion, WaitingSession
 from app.services.service_catalog import ServiceCatalogService
 
 TURN_ID = "turn-1"
@@ -107,28 +105,8 @@ def appointment_at(moment: Moment, appt_id: str = "a-1", *,
                            service_ids=[s.id for s in services])
 
 
-def r0(moment: Moment, *, outcome: str = "approved", kind: str = "book") -> UnannouncedDecision:
-    return UnannouncedDecision(turn_id="turn-0", outcome=outcome, proposal_kind=kind, at=moment)
-
-
-def a_session(*, agent: str = "appointment", fields: Sequence[str] = ("time",),
-              opened_turn_id: str = "turn-0", options: Sequence[Moment] = (),
-              service_ids: Sequence[str] = ()) -> WaitingSession:
-    asked = now_utc()
-    return WaitingSession(
-        user_id="u-1", agent=agent, task="Book", memory={"service_ids": list(service_ids)},
-        question=SessionQuestion(fields=list(fields),
-                                 options=[SessionOption(**m.model_dump()) for m in options],
-                                 text="?"),
-        asked_at=asked, expires_at=asked + timedelta(minutes=10), opened_turn_id=opened_turn_id,
-    )
-
-
 def a_snapshot(*, address: str = "chị Lan", pending: Optional[PendingView] = None,
-               unannounced: Optional[UnannouncedDecision] = None,
                upcoming: Sequence[AppointmentView] = (),
-               sessions: Optional[dict[str, WaitingSession]] = None,
-               known_services: Sequence[ServiceFact] = (),
                shop_hours: Optional[ShopHours] = None,
                shop_status: Optional[ShopStatusView] = None) -> TurnSnapshot:
     now = datetime(TODAY.year, TODAY.month, TODAY.day, 10, 0, tzinfo=TZ)
@@ -137,8 +115,7 @@ def a_snapshot(*, address: str = "chị Lan", pending: Optional[PendingView] = N
         customer=CustomerView(id="u-1", display_name="Lan", address_phrase=address),
         shop_hours=shop_hours or ShopHours(open_time="08:00", close_time="19:00", closed_days=[]),
         shop_status=shop_status or ShopStatusView(is_busy=False),
-        upcoming=list(upcoming), pending=pending, unannounced=unannounced,
-        sessions=sessions or {}, known_services=list(known_services),
+        upcoming=list(upcoming), pending=pending,
     )
 
 

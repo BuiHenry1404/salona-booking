@@ -1,24 +1,4 @@
-"""Kết nối Redis tuỳ chọn cho dedupe tin nhắn (Task 10).
-
-Khởi tạo LƯỜI: client chỉ được tạo lần đầu `get_redis()` được gọi, và chỉ khi
-`settings.redis_url` có giá trị. Không đặt (comment trong .env, hoặc rỗng —
-coi rỗng như tắt luôn cho an toàn, dù AGENTS.md chỉ nói comment mới là tắt) thì
-trả `None` mãi mãi — Mongo fallback (`app/services/dedupe.py`) là đường chạy
-mặc định ở dev, không phải một chế độ suy giảm.
-
-Hai tầng chịu lỗi KHÁC NHAU, đừng nhầm:
-- `ping_redis()` (lúc lifespan) thất bại → TẮT HẲN Redis cho suốt vòng đời
-  tiến trình (`get_redis()` trả `None` từ đó về sau, không thử lại) — review
-  fix: trước đây ping lỗi chỉ log warning rồi vẫn phát client hỏng đó cho mọi
-  lượt chat sau, mỗi lượt lại tự trả giá một lần timeout kết nối.
-- `MessageDedupe` (per-call) vẫn tự bắt lỗi của backend Redis ở MỖI lời gọi
-  và rơi xuống Mongo cho lời gọi đó — đây là tấm lưới cho một kết nối ĐANG
-  SỐNG rồi rớt giữa chừng sau khi ping lúc khởi động đã qua, không phải lý do
-  để bỏ việc tắt hẳn ở trên.
-
-KHÔNG fail-hard như Mongo trong cả hai trường hợp — mất Redis chỉ đáng một
-dòng warning, app chạy tiếp bằng Mongo.
-"""
+"""Optional Redis cache for shop hours and status. MongoDB supplies cache misses."""
 from typing import Any, Awaitable, Callable, Optional
 
 import redis.asyncio as redis_asyncio
@@ -102,8 +82,7 @@ async def cache_get_or_load(
 
     Redis `None` (tắt/chưa cấu hình) → gọi thẳng `loader()`, không set lại gì
     (set vào `None` cũng không làm được). Lỗi Redis ở BẤT KỲ bước nào (get hay
-    set) → warning rồi tiếp tục bằng `loader()`, cùng kiểu chịu lỗi với
-    `MessageDedupe` — không ghim tắt vĩnh viễn, lần gọi sau vẫn thử Redis lại.
+    set) → warning rồi tiếp tục bằng `loader()`, lần gọi sau vẫn thử Redis lại.
     """
     client = get_redis()
     if client is not None:

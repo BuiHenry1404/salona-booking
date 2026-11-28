@@ -22,7 +22,7 @@ import unicodedata
 from datetime import date
 from typing import Optional, Sequence
 
-from app.agents.salon.guard.planner import PlanAct, PlanAsk, ReplyPlan
+from app.agents.salon.guard.planner import PlanAct, ReplyFacts
 from app.agents.salon.guard.results import TurnResults, short_label
 from app.agents.salon.shared.schemas import PendingOutcome
 from app.agents.salon.shared.text_scan import digits_in, split_sentences
@@ -39,7 +39,6 @@ FAILED_NEAREST_LEAD = "Dạ {at} vừa có người đặt mất rồi ạ."
 NEAREST_OFFER = "Còn trống {nearest}, {address} nhắn em giờ muốn đặt nhé."
 FAILED_NEAREST_REPLY = f"{FAILED_NEAREST_LEAD} {NEAREST_OFFER}"
 # R0 thất bại khi lượt này CŨNG thất bại: câu trước đã có số điện thoại.
-ALSO_FAILED_REPLY = "Dạ lịch {at} em cũng chưa ghi được ạ."
 REJECTED_REPLY = "Dạ vâng, em bỏ lịch {at} rồi ạ. {address} muốn giờ khác thì nhắn em nhé."
 # Từ chối một đề xuất HUỶ = lịch vẫn còn nguyên — "em bỏ lịch …" sẽ làm khách
 # tưởng lịch đã mất.
@@ -67,8 +66,7 @@ APPOINTMENTS_REPLY = "Dạ {address} có lịch hẹn {times} ạ."
 HOURS_REPLY = "Dạ tiệm mở cửa từ {open} đến {close} ạ."
 BUSY_REPLY = "Dạ tiệm đang bận tới {at} ạ."
 
-# Câu hỏi của phiên chờ vừa mở, theo từng `QuestionField` riêng lẻ. Field lạ ->
-# `GENERIC_FALLBACK`.
+# Grounded fallback for the fields missing from the active intent.
 FIELD_QUESTION = {
     "day": "Dạ {address} muốn ngày nào ạ?",
     "time": "Dạ {address} muốn mấy giờ ạ?",
@@ -78,17 +76,6 @@ FIELD_QUESTION = {
     "week": "Dạ {address} muốn tuần này hay tuần sau ạ?",
     "confirm": "Dạ {address} xác nhận giúp em được không ạ?",
 }
-
-# Vế giữa câu khi hỏi gộp nhiều trường ("muốn {vế1}, {vế2} ạ?") — chỉ các
-# trường của agent Đặt lịch gộp được với nhau (spec "Hỏi gộp"); `service`,
-# `which_appointment`, `confirm` luôn đứng riêng (dùng `FIELD_QUESTION`).
-_FIELD_CORE = {
-    "day": "ngày nào",
-    "time": "mấy giờ",
-    "part_of_day": "buổi sáng, buổi chiều hay buổi tối",
-    "week": "tuần này hay tuần sau",
-}
-
 
 def _capitalized(text: str) -> str:
     """Viết hoa chữ đầu mỗi câu ("{address} ơi" -> "Chị Lan ơi")."""
@@ -153,7 +140,7 @@ def _failed(at: str, *, address: str, shop_phone: Optional[str]) -> str:
 # ---------------------------------------------------------------------------
 
 
-def taken_sentence(plan: ReplyPlan, address: str) -> str:
+def taken_sentence(plan: ReplyFacts, address: str) -> str:
     """Câu báo kín CODE tự biết ("3 giờ chiều mai đã có khách rồi ạ.") — mấy
     giờ kín gộp một câu bằng "và". `""` khi kế hoạch không báo giờ kín nào."""
     if not plan.taken:
@@ -181,7 +168,7 @@ def _without_lead(text: str) -> str:
     return rest[:1].upper() + rest[1:]
 
 
-def with_taken(plan: ReplyPlan, address: str, text: str) -> str:
+def with_taken(plan: ReplyFacts, address: str, text: str) -> str:
     """Câu gửi khách khi chữ model đạt: câu báo kín của code + chữ model. Có câu
     báo kín thì tiếng "Dạ" mở đầu chữ model bị bỏ, để không thành "Dạ … ạ.
     Dạ …" (review F9)."""
@@ -191,12 +178,10 @@ def with_taken(plan: ReplyPlan, address: str, text: str) -> str:
     return f"{taken} {_without_lead(text)}".strip()
 
 
-def _act_sentence(act: PlanAct, *, address: str, is_also_failed: bool) -> str:
+def _act_sentence(act: PlanAct, *, address: str) -> str:
     fields = act.fields
     if act.act == "failed":
         at, nearest, phone = fields["at"], fields["nearest"], fields.get("phone")
-        if is_also_failed:
-            return ALSO_FAILED_REPLY.format(at=at)
         if nearest:
             return FAILED_NEAREST_REPLY.format(at=at, nearest=_spoken_list(nearest, "hoặc"),
                                                address=address)
@@ -223,34 +208,12 @@ def _act_sentence(act: PlanAct, *, address: str, is_also_failed: bool) -> str:
     return GENERIC_FALLBACK.format(address=address)
 
 
-def _ask_sentence(ask: PlanAsk, *, address: str) -> str:
-    if len(ask.fields) == 1:
-        template = FIELD_QUESTION.get(ask.fields[0])
-        if template is not None:
-            return template.format(address=address)
-        return GENERIC_FALLBACK.format(address=address)
-    cores = [_FIELD_CORE[field] for field in ask.fields if field in _FIELD_CORE]
-    if not cores:
-        template = FIELD_QUESTION.get(ask.fields[0])
-        return (template or GENERIC_FALLBACK).format(address=address)
-    return f"Dạ {address} muốn {', '.join(cores)} ạ?"
+def body(plan: ReplyFacts, address: str) -> str:
+    """Render only the actions grounded in the current turn."""
+    return _capitalized(" ".join(_act_sentence(act, address=address) for act in plan.acts))
 
 
-def body(plan: ReplyPlan, address: str) -> str:
-    """Câu của từng hành động (theo đúng thứ tự `plan.acts`) + câu hỏi của
-    `ask` — không có câu báo kín (đó là `taken_sentence`)."""
-    parts: list[str] = []
-    failed_seen = 0
-    for act in plan.acts:
-        parts.append(_act_sentence(act, address=address, is_also_failed=failed_seen > 0))
-        if act.act == "failed":
-            failed_seen += 1
-    if plan.ask is not None:
-        parts.append(_ask_sentence(plan.ask, address=address))
-    return _capitalized(" ".join(parts))
-
-
-def compose(plan: ReplyPlan, address: str) -> str:
+def compose(plan: ReplyFacts, address: str) -> str:
     """Câu trả lời khi model thất bại hai lần: `taken_sentence` + `body`, hay
     `GENERIC_FALLBACK` khi kế hoạch rỗng (không có gì để nói)."""
     if plan.is_empty():
@@ -258,7 +221,7 @@ def compose(plan: ReplyPlan, address: str) -> str:
     return " ".join(part for part in (taken_sentence(plan, address), body(plan, address)) if part)
 
 
-def grounded_fallback(results: TurnResults, plan: ReplyPlan) -> str:
+def grounded_fallback(results: TurnResults, plan: ReplyFacts) -> str:
     if not plan.is_empty():
         return compose(plan, results.address)
     if pending := results.snapshot.pending:

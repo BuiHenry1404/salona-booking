@@ -1,23 +1,9 @@
-"""Bối cảnh của lượt (Task 7, spec §4 context engineering): `load_snapshot`
-đọc DB một lần, `render_context` biến thành chữ CHO ĐÚNG audience đang hỏi
-(Orchestrator thấy hết, mỗi agent con chỉ thấy phần mình cần — chủ dự án
-duyệt 08/11, xem task brief), `SnapshotHolder` giữ một bối cảnh cho cả lượt
-và đọc lại khi được báo DB vừa đổi (sau một `ProposalService.approve`, một
-`WaitingSessionService.open`...).
-
-Viết mới hoàn toàn — không dùng `context.py` của gói agent cũ (đã xoá ở Task
-16; chỉ đọc nó để biết cách render lịch/giờ tiệm của gói cũ).
-
-Nhãn render tiếng Anh; GIÁ TRỊ (spoken, tên dịch vụ...) vẫn tiếng Việt —
-không phải "câu mẫu tiếng Việt" trong prompt (CONTEXT.md bẫy 17-19), mà là dữ
-liệu cùng loại với mọi `Moment.spoken` khác trong gói. Mọi id/iso in ra PHẢI
-đến từ một trường của `TurnSnapshot` — không bịa chuỗi trông giống id.
-"""
+"""Thread-scoped factual context for the receptionist and read-only specialists."""
 from __future__ import annotations
 
 import asyncio
 from datetime import date, datetime, timedelta
-from typing import Literal, Optional, Protocol
+from typing import Literal, Optional
 
 from motor.motor_asyncio import AsyncIOMotorDatabase
 from pydantic import BaseModel
@@ -25,12 +11,10 @@ from pydantic import BaseModel
 from app.agents.salon.shared.schemas import (
     Moment,
     PendingView,
-    ServiceFact,
     TurnFact,
-    UnannouncedDecision,
 )
 from app.agents.salon.shared.text_scan import spoken_price
-from app.core.clock import now_utc, to_local
+from app.core.clock import to_local
 from app.core.errors import UnknownServiceError
 from app.core.text import single_line
 from app.core.vi_format import derive_address, format_vi_datetime, format_vi_hhmm
@@ -38,12 +22,10 @@ from app.models.appointment import NOTE_MAX, Appointment
 from app.models.proposal import Proposal
 from app.models.shop import ShopHours, ShopStatusView
 from app.models.user import FULL_NAME_MAX, STAFF_NOTE_MAX, User
-from app.models.waiting_session import WaitingSession
 from app.services.appointment import AppointmentService
 from app.services.proposal import ProposalService
 from app.services.service_catalog import ServiceCatalogService
 from app.services.shop import ShopService
-from app.services.waiting_session import WaitingSessionService
 
 # Nhãn DUY NHẤT bọc chữ khách / memory dài hạn trong mọi human message — sống
 # ở đây để mọi chỗ dựng prompt dùng chung MỘT hằng số (không gõ lại chuỗi).
@@ -121,28 +103,6 @@ class TurnSnapshot(BaseModel):
     shop_status: ShopStatusView
     upcoming: list[AppointmentView]
     pending: Optional[PendingView] = None
-    unannounced: Optional[UnannouncedDecision] = None
-    sessions: dict[str, WaitingSession]
-    known_services: list[ServiceFact]
-
-
-class LedgerReader(Protocol):
-    """Những gì `load_snapshot` cần từ `TurnLedger` (Task 6) — `shared/`
-    không được import `turn/` (quy tắc phụ thuộc của gói), nên đây là giao
-    diện trừu tượng; `TurnLedger` thoả nó mà không cần biết `context.py` tồn
-    tại. Đổi tên từ `ServiceFactSource` lúc thêm `unannounced`: tên cũ không
-    còn mô tả đúng nữa (đọc CẢ dữ kiện dịch vụ LẪN quyết định chưa báo)."""
-
-    async def service_facts(self, *, thread_id: str) -> list[ServiceFact]:
-        """Chỉ dịch vụ đã chốt (`ServiceFact.identified`)."""
-        ...
-
-    async def unannounced(
-        self, user_id: str, *, now: datetime, exclude_turn_id: Optional[str] = None,
-    ) -> Optional[UnannouncedDecision]:
-        """Quyết định chưa báo trong 24 giờ trước `now`, bỏ qua lượt
-        `exclude_turn_id` (lượt đang chạy)."""
-        ...
 
 
 Audience = Literal["orchestrator", "appointment", "shop_info", "service"]
@@ -247,15 +207,8 @@ def pending_view(proposal: Proposal) -> PendingView:
 
 async def load_snapshot(
     db: AsyncIOMotorDatabase, user: User, *, asked_at: datetime, thread_id: str,
-    services: LedgerReader, turn_id: Optional[str] = None,
 ) -> TurnSnapshot:
-    """Đọc mọi nguồn sự thật của một lượt: lịch, đề xuất, giờ/trạng thái
-    tiệm, phiên chờ, dịch vụ đã nhận ra ở lượt trước. Mỗi lần gọi là MỘT lần
-    đọc DB mới — không cache ở đây (xem `SnapshotHolder` cho khớp lệnh "đọc
-    một lần cho cả lượt, đọc lại khi được báo DB vừa đổi").
-
-    `turn_id` là lượt đang chạy: `unannounced` không bao giờ là quyết định của
-    chính lượt này (review F8)."""
+    """Load current business data for the authorized thread."""
     now_local = to_local(asked_at)
     today = now_local.date()
 
@@ -263,22 +216,15 @@ async def load_snapshot(
     appointments = AppointmentService(db)
     proposals = ProposalService(db)
     catalog = ServiceCatalogService(db)
-    waiting = WaitingSessionService(db)
 
     user_id = str(user.id)
     (
-        shop_hours, shop_status, upcoming_appts, proposal, sessions, known_services,
-        unannounced,
+        shop_hours, shop_status, upcoming_appts, proposal,
     ) = await asyncio.gather(
         shop.get_hours(),
         shop.get_status(),
         appointments.upcoming_for(user),
         proposals.latest(user, thread_id=thread_id),
-        # `now_utc()` thật, không phải `asked_at` của lượt: phiên chờ hết hạn
-        # theo đồng hồ hiện tại (task brief), không theo mốc câu hỏi đã cũ.
-        waiting.active(user_id, now=now_utc()),
-        services.service_facts(thread_id=thread_id),
-        services.unannounced(user_id, now=asked_at, exclude_turn_id=turn_id),
     )
 
     upcoming_appts = upcoming_appts[:_MAX_UPCOMING]
@@ -302,9 +248,6 @@ async def load_snapshot(
         shop_status=shop_status,
         upcoming=upcoming,
         pending=_pending_view(proposal, now=asked_at),
-        unannounced=unannounced,
-        sessions=sessions,
-        known_services=known_services,
     )
 
 
@@ -372,39 +315,6 @@ def _render_pending(snapshot: TurnSnapshot) -> str:
     )
 
 
-def _render_unannounced(snapshot: TurnSnapshot) -> str:
-    decision = snapshot.unannounced
-    if decision is None:
-        return "Unannounced: none"
-    error = f", error: {decision.error}" if decision.error else ""
-    return (
-        f"Unannounced: {decision.outcome} {decision.proposal_kind} at "
-        f"{decision.at.spoken} ({decision.at.iso}){error}"
-    )
-
-
-def _render_sessions(snapshot: TurnSnapshot) -> str:
-    if not snapshot.sessions:
-        return "Waiting sessions: none"
-    lines = ["Waiting sessions:"]
-    for agent, session in snapshot.sessions.items():
-        options = ", ".join(option.spoken for option in session.question.options) or "none"
-        lines.append(
-            f"- {agent}: fields={','.join(session.question.fields)}, options=[{options}], "
-            f"expires {to_local(session.expires_at).isoformat()}"
-        )
-    return "\n".join(lines)
-
-
-def _render_known_services(snapshot: TurnSnapshot) -> str:
-    if not snapshot.known_services:
-        return "Services identified in this conversation: none"
-    lines = ["Services identified in this conversation:"]
-    for fact in snapshot.known_services:
-        lines.append(f"- {fact.name} ({fact.service_id})")
-    return "\n".join(lines)
-
-
 def _render_fact(fact: TurnFact) -> str:
     if fact.kind == "time":
         return f"time {fact.role} {fact.moment.spoken} ({fact.moment.iso})"
@@ -459,7 +369,7 @@ def render_context(
 
     Chỉ đưa cho mỗi audience phần nó cần: Orchestrator thấy bối cảnh DB hiện tại + memory
     dài hạn; agent Đặt lịch thấy lịch/giờ tiệm/đề xuất nhưng không memory,
-    không Unannounced (đó là việc của Orchestrator báo); agent Thông tin tiệm
+    agent Thông tin tiệm
     chỉ cần ngày/giờ tiệm; agent Dịch vụ chỉ cần biết hôm nay là ngày nào.
     """
     parts = [_render_today(now)]
@@ -481,19 +391,16 @@ def render_context(
 class SnapshotHolder:
     """Một bối cảnh DB cho cả lượt — nhiều agent con/Orchestrator cùng lượt
     dùng chung một `TurnSnapshot` thay vì mỗi lần gọi lại tự đọc DB. Khi một
-    bước TRONG LƯỢT vừa đổi DB (duyệt đề xuất, mở phiên chờ...), caller gọi
+    bước TRONG LƯỢT vừa đổi DB (duyệt đề xuất), caller gọi
     `mark_stale()` rồi `current()` lần sau đọc lại."""
 
     def __init__(
         self, db: AsyncIOMotorDatabase, user: User, *, asked_at: datetime, thread_id: str,
-        services: LedgerReader, turn_id: Optional[str] = None,
     ) -> None:
         self._db = db
-        self._turn_id = turn_id
         self._user = user
         self._asked_at = asked_at
         self._thread_id = thread_id
-        self._services = services
         self._snapshot: Optional[TurnSnapshot] = None
         # Tăng mỗi lần `mark_stale()` (Task 13): một lần đọc bắt đầu TRƯỚC khi
         # DB đổi (vd hai tool cùng vòng, một cái vừa duyệt đề xuất) không được
@@ -505,7 +412,6 @@ class SnapshotHolder:
             generation = self._generation
             snapshot = await load_snapshot(
                 self._db, self._user, asked_at=self._asked_at, thread_id=self._thread_id,
-                services=self._services, turn_id=self._turn_id,
             )
             if generation == self._generation:
                 self._snapshot = snapshot

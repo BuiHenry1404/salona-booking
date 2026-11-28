@@ -14,7 +14,7 @@ from app.agents.salon.guard.clocks import (
     clocks_of_moment,
     is_known,
 )
-from app.agents.salon.guard.planner import ReplyPlan
+from app.agents.salon.guard.planner import ReplyFacts
 from app.agents.salon.guard.results import TurnResults
 from app.agents.salon.shared.schemas import Moment, ProposalFact
 from app.agents.salon.shared.text_scan import (
@@ -80,7 +80,7 @@ def _turn_names(results: TurnResults) -> list[str]:
             if sid in results.services]
 
 
-def _turn_prices(plan: ReplyPlan, results: TurnResults) -> list[tuple[int, int]]:
+def _turn_prices(plan: ReplyFacts, results: TurnResults) -> list[tuple[int, int]]:
     ranges = [(results.services[sid].price_min, results.services[sid].price_max)
               for sid in results.turn_service_ids if sid in results.services]
     return ranges + [price for act in plan.acts for price in act.prices]
@@ -470,7 +470,7 @@ def _unsupported_claim(text: str, results: TurnResults) -> bool:
     return False
 
 
-def validate(text: str, plan: ReplyPlan, results: TurnResults, *,
+def validate(text: str, plan: ReplyFacts, results: TurnResults, *,
              invalid_tool_call: bool = False) -> Verdict:
     """Use factual constraints only. An answer can cover any subset of verified results."""
     text = strip_tool_text(text or "")

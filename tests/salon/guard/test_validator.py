@@ -7,7 +7,7 @@ from __future__ import annotations
 import pytest
 
 from app.agents.salon.guard import templates, validator
-from app.agents.salon.guard.planner import ReplyPlan, build_plan
+from app.agents.salon.guard.planner import ReplyFacts, build_plan
 from app.agents.salon.guard.results import TurnResults
 from app.agents.salon.guard.validator import CODES, strip_tool_text, validate
 from tests.salon.guard.builders import (
@@ -27,12 +27,12 @@ from tests.salon.guard.builders import (
 from tests.salon.guard.plan_cases import PLAN_CASES, RESULTS, SHOP_PHONE
 
 
-def _codes(text: str, results: TurnResults, plan: ReplyPlan | None = None, **kwargs) -> list[str]:
+def _codes(text: str, results: TurnResults, plan: ReplyFacts | None = None, **kwargs) -> list[str]:
     return validate(text, plan or build_plan(results), results, **kwargs).codes
 
 
 def _taken_results() -> TurnResults:
-    return RESULTS["taken_with_session_offer"]
+    return RESULTS["taken_with_free_offer"]
 
 
 # -- offer / taken -------------------------------------------------------------
@@ -71,7 +71,7 @@ def test_verified_approval_may_omit_optional_details():
 
 
 def test_followup_does_not_require_question_punctuation():
-    assert _codes("Dạ chị muốn đặt lúc nào ạ.", RESULTS["ask_combined"]) == []
+    assert _codes("Dạ chị muốn đặt lúc nào ạ.", turn_results()) == []
 
 
 # -- unknown_time ----------------------------------------------------------------
@@ -83,8 +83,8 @@ def test_unknown_time():
 
 
 def test_customer_typed_time_is_valid():
-    snapshot = RESULTS["taken_with_session_offer"].snapshot
-    results = turn_results(snapshot=snapshot, turn_facts=[time_fact("taken", at(15))],
+    snapshot = RESULTS["taken_with_free_offer"].snapshot
+    results = turn_results(snapshot=snapshot, turn_facts=_taken_results().turn_facts,
                            question="8 giờ tối mai được không em")
     text = "Dạ 8 giờ tối thì chưa có, còn trống 4 giờ hoặc 5 giờ chiều mai, chị chọn giờ nào ạ?"
     assert _codes(text, results) == []
@@ -305,9 +305,7 @@ def test_template_body_passes_validator():
         text = (templates.body(plan, results.address) if not plan.is_empty()
                 else templates.compose(plan, results.address))
         verdict = validate(text, plan, results)
-        expected = ["ungrounded_booking_claim"] if results.snapshot.unannounced and (
-            results.snapshot.unannounced.outcome == "approved" and not results.pending_outcome) else []
-        assert verdict.codes == expected, f"{name}: {text!r} -> {verdict.codes}"
+        assert verdict.codes == [], f"{name}: {text!r} -> {verdict.codes}"
 
 
 # -- tool-name canary (moved from test_checks.py, Task 8) ----------------------

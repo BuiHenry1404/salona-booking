@@ -21,8 +21,8 @@ from app.agents.salon.orchestrator.decide import (
 )
 from app.agents.salon.orchestrator.middleware.budget import BudgetMiddleware
 from app.agents.salon.orchestrator.state import SalonContext, SalonState
-from app.agents.salon.shared.context import SnapshotHolder, TurnSnapshot
-from app.agents.salon.shared.schemas import DecisionFact, PendingOutcome
+from app.agents.salon.shared.context import SnapshotHolder
+from app.agents.salon.shared.schemas import PendingOutcome
 
 # `CONTROL_TOOLS` sống ở `shared/` (guard cần nó mà không được import
 # `orchestrator/`); re-export ở đây cho code/test cũ đọc nó từ tools.
@@ -44,16 +44,10 @@ _REQUEST_DESCRIPTION = (
 )
 
 
-def protected_moments(snapshot: TurnSnapshot, intent: dict | None = None) -> list[datetime]:
-    """Giờ đang GIỮ cho yêu cầu kế (`memory.next_requests` của phiên Đặt lịch,
-    spec §5.1): khách nhắc lại các giờ này khi đồng ý đề xuất đầu không phải
-    là đổi ý — `veto` không được hạ `approve` thành `change` vì chúng."""
-    if intent:
-        return [datetime.fromisoformat(item["held"]["iso"]) for item in intent["next_requests"] if item["held"]]
-    session = snapshot.sessions.get("appointment")
-    if session is None:
+def protected_moments(intent: dict | None) -> list[datetime]:
+    if intent is None:
         return []
-    return [datetime.fromisoformat(item["iso"]) for item in session.memory.get("next_requests", [])]
+    return [datetime.fromisoformat(item["held"]["iso"]) for item in intent["next_requests"] if item["held"]]
 
 
 def _error(runtime: ToolRuntime[SalonContext, SalonState], code: str, hint: str) -> ToolMessage:
@@ -129,7 +123,7 @@ def make_orchestrator_tools(
             return _error(runtime, "no_pending", "There is no pending proposal to decide.")
 
         checked = veto(label, aside, context.question, pending, context.asked_at,
-                       protected=protected_moments(snapshot, runtime.state.get("booking_intent")), change=change)
+                       protected=protected_moments(runtime.state.get("booking_intent")), change=change)
         if checked.reject_code is not None:
             return _error(runtime, checked.reject_code,
                           "The customer only repeated the proposed time; that is not a change. "
@@ -152,8 +146,6 @@ def make_orchestrator_tools(
             "outcome": outcome.outcome,
         })
 
-        fact = DecisionFact(outcome=outcome.outcome, proposal_kind=outcome.kind, at=outcome.at,
-                            error=outcome.error)
         summary = {
             "outcome": outcome.outcome,
             "applied_label": checked.label,
@@ -168,8 +160,6 @@ def make_orchestrator_tools(
                                      name="decide_pending", tool_call_id=runtime.tool_call_id)],
             "pending_decided": True,
             **patch,
-            "decide_calls": runtime.state.get("decide_calls", 0) + 1,
-            "turn_facts": [fact.model_dump(mode="json")],
         })
 
     @tool

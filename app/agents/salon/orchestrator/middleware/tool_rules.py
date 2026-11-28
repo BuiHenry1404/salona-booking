@@ -114,7 +114,7 @@ class ToolRulesMiddleware(AgentMiddleware[SalonState, Any]):
                        and message.status == "error" and isinstance(message.artifact, dict)
                        and message.artifact.get("turn_id") == request.runtime.context.turn_id
                        for message in state.get("messages", []))
-        if agent and max(failures, state.get("failed_calls", []).count(agent)) >= 2:
+        if agent and failures >= 2:
             return "retry_exhausted"
         if _earlier_in_round(request, state):
             return "same_agent_twice_in_round"

@@ -26,7 +26,12 @@ from pydantic import BaseModel, Field
 from app.agents.checkpoint import get_checkpointer
 from app.agents.llm import build_chat_model
 from app.agents.salon.memory.prompts import MEMORY_PROMPT
-from app.agents.salon.shared.text_scan import scan_money, scan_spoken_clocks, scan_times, words
+from app.agents.salon.shared.text_scan import (
+    scan_money,
+    scan_spoken_clocks,
+    scan_times,
+    words,
+)
 from app.agents.salon.shared.tool_names import CONTROL_TOOLS, SUBAGENT_TOOLS
 from app.core.clock import to_local
 from app.core.config import settings
@@ -47,7 +52,8 @@ _SUMMARY_SOURCE = "summarization"
 # model đang chép lại một lời gọi tool thay vì viết sự thật về khách. MỘT
 # nguồn duy nhất (`shared/tool_names.py`), không chép tay — review round 1:
 # một bản chép tay đã lạc hậu, thiếu `parse_time`.
-_TOOL_NAMES = CONTROL_TOOLS | SUBAGENT_TOOLS
+# Historical transcripts may contain tools removed from the live registry.
+_TOOL_NAMES = CONTROL_TOOLS | SUBAGENT_TOOLS | {"propose_appointment", "propose_cancel", "remember_next_request"}
 _HEX_DIGITS = frozenset("0123456789abcdef")
 
 

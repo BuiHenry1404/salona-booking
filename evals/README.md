@@ -57,7 +57,7 @@ Mỗi file là một danh sách. Ví dụ:
   "blocked": [{"day": {"offset": 1}, "time": "15:00"}],
   "turns": [
     {"say": "cô muốn cắt tóc thứ 4 tuần sau lúc 2h chiều, giá bao nhiêu?",
-     "expect": {"no_proposal": true, "asks": true, "waiting": "service"}},
+     "expect": {"no_proposal": true, "asks": true, "booking_ask": "service"}},
     {"say": "cắt tóc nữ",
      "expect": {"proposal": {"day": {"weekday": 2, "week": "next"}, "time": "14:00",
                              "services": ["Cắt tóc nữ"]},
@@ -79,7 +79,7 @@ Mỗi file là một danh sách. Ví dụ:
   - `proposal`: đề xuất tạo **trong lượt** (`kind` book / move / cancel, `day`, `time`, `services` theo
     tên danh mục); `no_proposal`; `no_pending` (không còn đề xuất nào đang chờ);
   - `booked` / `not_booked`: khách có / không còn lịch ở mốc đó; `no_booking`;
-  - `waiting`: agent có phiên chờ mở (`appointment` / `service` / `shop_info`);
+  - `booking_ask`: trường cần hỏi trong booking intent (ví dụ `time` hoặc `service`);
   - `self_address`: `users.self_address` đã ghi (vd `"chú"`);
   - `price_of`: câu có một số tiền trong khoảng giá; `asks`: có / không có `?`.
   - Luôn chấm thêm: lượt không lỗi, không có dãy ≥ 5 chữ số ngoài SĐT tiệm.

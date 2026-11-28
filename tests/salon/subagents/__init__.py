@@ -29,28 +29,17 @@ async def a_user(db, phone="0912345678", name="Chị Lan"):
     return await AuthService(db).create_user(phone, "matkhau123", name)
 
 
-class NoLedger:
-    """`LedgerReader` giả — không dịch vụ đã biết, không quyết định chưa báo."""
-
-    async def service_facts(self, *, thread_id: str):
-        return []
-
-    async def unannounced(self, user_id: str, *, now, exclude_turn_id=None):
-        return None
-
-
 def a_holder(db, user) -> SnapshotHolder:
-    return SnapshotHolder(db, user, asked_at=now_utc(), thread_id="thread-1", services=NoLedger())
+    return SnapshotHolder(db, user, asked_at=now_utc(), thread_id="thread-1")
 
 
-def a_runtime(user, *, question: str = "", proposals_created: int = 0,
-              turn_id: str = TURN_ID) -> ToolRuntime:
+def a_runtime(user, *, question: str = "", turn_id: str = TURN_ID) -> ToolRuntime:
     context = SalonContext(
         user_id=str(user.id), turn_id=turn_id, thread_id="thread-1", asked_at=now_utc(),
         question=question, preset=None,
     )
     return ToolRuntime(
-        state={"messages": [], "proposals_created": proposals_created},
+        state={"messages": []},
         context=context, config={}, stream_writer=lambda _: None,
         tool_call_id="call-parent", store=None,
     )

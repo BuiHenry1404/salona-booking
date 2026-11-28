@@ -1,5 +1,6 @@
-from typing import Literal, Union, Optional
-from pydantic import SecretStr, field_validator, model_validator, AnyUrl
+from typing import Literal, Optional, Union
+
+from pydantic import AnyUrl, SecretStr, field_validator, model_validator
 from pydantic_settings import BaseSettings, PydanticBaseSettingsSource
 
 # Chỉ tồn tại trong container (compose mount vào). Máy dev không có thì bỏ qua.
@@ -79,7 +80,6 @@ class Settings(BaseSettings):
     salon_model_calls_per_turn: int = 10
     salon_tool_calls_per_turn: int = 12
     salon_subagent_max_rounds: int = 4
-    salon_session_ttl_minutes: int = 10
     salon_summary_trigger_tokens: int = 6000
     salon_summary_keep_messages: int = 40
     salon_memory_max_chars: int = 1200
@@ -99,7 +99,7 @@ class Settings(BaseSettings):
     telegram_bot_token: Optional[SecretStr] = None
     telegram_admin_chat_ids: str
 
-    # Redis — dedupe tin nhắn (Task 10). Comment dòng thì tắt, dùng thẳng Mongo
+    # Redis cache giờ/trạng thái tiệm. Để trống thì đọc trực tiếp Mongo
     # fallback — đường mặc định, không phải chế độ suy giảm.
     redis_url: Optional[str] = None
 

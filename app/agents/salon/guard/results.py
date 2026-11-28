@@ -207,8 +207,7 @@ def _turn_service_ids(snapshot: TurnSnapshot, turn_facts: list[TurnFact],
                       pending_outcome: Optional[PendingOutcome]) -> list[str]:
     """Dịch vụ của lượt: `ServiceFact` của lượt; dịch vụ của đề xuất mới, đề
     xuất chờ, `pending_outcome`; dịch vụ của các lịch hẹn mà lượt kể (lịch
-    sắp tới trùng thời điểm một `TimeFact` "appointment" của lượt). KHÔNG có
-    `snapshot.known_services` của lượt trước, không có lịch lượt này không kể."""
+    sắp tới trùng thời điểm một `TimeFact` "appointment" của lượt)."""
     ids: list[str] = []
     for fact in turn_facts:
         if isinstance(fact, ServiceFact):
@@ -270,15 +269,9 @@ def _service_items(ids: list[str], db_services: dict[str, Service],
 
 def _valid_clocks(snapshot: TurnSnapshot, turn_facts: list[TurnFact],
                   pending_outcome: Optional[PendingOutcome], question: str) -> set[ClockKey]:
-    """Mọi giờ có thật của lượt: đề xuất chờ, lịch sắp tới, R0, giờ / đề xuất /
-    quyết định của lượt, `pending_outcome` (gồm `nearest` — tool `decide_pending`
-    đưa chúng cho model), lựa chọn của phiên chờ, giờ mở / đóng cửa, giờ khách
-    vừa nói, giờ tiệm hết bận (khối bối cảnh đưa nó khi tiệm đang bận), giờ
-    của dòng `Today: … HH:MM` và giờ `expires` của đề xuất chờ / phiên chờ
-    (review F7: khối bối cảnh đưa chúng cho model)."""
+    """Allowed clocks from this turn, the scoped proposal, appointments and shop context."""
     moments: list[Optional[Moment]] = [
         snapshot.pending.at if snapshot.pending else None,
-        snapshot.unannounced.at if snapshot.unannounced else None,
         *(appointment.at for appointment in snapshot.upcoming),
     ]
     for fact in turn_facts:
@@ -288,17 +281,13 @@ def _valid_clocks(snapshot: TurnSnapshot, turn_facts: list[TurnFact],
             moments.append(fact.at)
     if pending_outcome is not None:
         moments += [pending_outcome.at, *pending_outcome.nearest]
-    for session in snapshot.sessions.values():
-        moments += [Moment(iso=option.iso, spoken=option.spoken)
-                    for option in session.question.options]
     clocks: set[ClockKey] = set()
     for moment in moments:
         clocks |= clocks_of_moment(moment)
     clocks |= clocks_of_hhmm(snapshot.shop_hours.open_time)
     clocks |= clocks_of_hhmm(snapshot.shop_hours.close_time)
     clocks |= customer_clocks(question)
-    instants = [snapshot.now_local,
-                *(session.expires_at for session in snapshot.sessions.values())]
+    instants = [snapshot.now_local]
     if snapshot.pending is not None:
         instants.append(snapshot.pending.expires_at)
     status = snapshot.shop_status

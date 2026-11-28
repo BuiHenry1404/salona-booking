@@ -105,15 +105,3 @@ class PendingOutcome(BaseModel):
     # Dịch vụ của đề xuất được quyết định — sau khi duyệt, đề xuất hết
     # `pending` nên snapshot không còn nó; câu "đã đặt" đọc dịch vụ từ đây.
     service_ids: list[str] = []
-
-
-class UnannouncedDecision(BaseModel):
-    """Một quyết định (duyệt/thất bại) chưa được báo cho khách — đọc lại ở
-    lượt sau qua `TurnLedger.unannounced` (Task 6; định nghĩa ở đây vì
-    `shared/` không được import `turn/`, xem `shared/context.py::LedgerReader`)."""
-
-    turn_id: str
-    outcome: Literal["approved", "failed"]
-    proposal_kind: str
-    at: Moment
-    error: Optional[str] = None

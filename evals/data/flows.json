@@ -41,7 +41,7 @@
   {
     "id": "two-bookings-one-message",
     "title": "Một tin xin hai lịch: đồng ý lịch đầu thì bot đề xuất lịch kế",
-    "source": "CONTEXT quyết định 20 + R5 (remember_next_request)",
+    "source": "CONTEXT quyết định 20 + hàng đợi của booking intent",
     "tags": ["booking", "multi-booking", "button"],
     "customer": {"full_name": "Nguyễn Thị Lan"},
     "turns": [
@@ -103,12 +103,12 @@
     "id": "missing-time-asks",
     "title": "Có dịch vụ và ngày nhưng thiếu giờ: hỏi giờ, giữ phiên Đặt lịch",
     "source": "tự dựng (phiên chờ, question_fields)",
-    "tags": ["booking", "waiting-session"],
+    "tags": ["booking", "booking-intent"],
     "customer": {"full_name": "Nguyễn Thị Lan"},
     "turns": [
       {
         "say": "mai chị muốn sơn gel",
-        "expect": {"no_proposal": true, "asks": true, "waiting": "appointment"}
+        "expect": {"no_proposal": true, "asks": true, "booking_ask": "time"}
       }
     ]
   },

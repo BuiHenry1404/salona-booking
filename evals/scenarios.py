@@ -14,9 +14,9 @@ from typing import Literal, Optional
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
-DATA_DIR = Path(__file__).parent / "data"
+from app.agents.salon.booking.contracts import BookingAsk
 
-AgentName = Literal["appointment", "shop_info", "service"]
+DATA_DIR = Path(__file__).parent / "data"
 
 
 class _Strict(BaseModel):
@@ -96,7 +96,7 @@ class TurnExpect(_Strict):
     not_booked: Optional[Slot] = None               # khách KHÔNG còn lịch ở mốc này
     no_booking: Optional[bool] = None               # khách không có lịch nào
     no_pending: Optional[bool] = None               # không còn đề xuất nào đang chờ
-    waiting: Optional[AgentName] = None             # phiên chờ của agent này đang mở
+    booking_ask: Optional[BookingAsk] = None
     self_address: Optional[str] = None              # `users.self_address` đã ghi (vd "chú")
     price_of: Optional[list[str]] = None            # câu có một số tiền trong khoảng giá
     asks: Optional[bool] = None                     # câu có / không có dấu "?"

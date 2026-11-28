@@ -1,19 +1,8 @@
-"""`salon_turns` — một doc/lượt, ledger của bản thiết kế subagents mới.
-
-Collection mới hoàn toàn, không trộn với `turn_ledger` của gói agent cũ (đã
-xoá ở Task 16; ledger cũ chỉ được đọc để đối chiếu cách làm).
-Mỗi lượt có một bản ghi: `start()` tạo doc; `add_facts`/`set_decision`/
-`finish`/`mark_announced` cập nhật nó trong lúc lượt chạy; `record`/
-`unannounced`/`service_facts` là các cách đọc lại cho orchestrator và agent
-con dùng ở lượt sau.
-
-TTL theo `settings.orch_ledger_ttl_days` chỉ dọn rác định kỳ, không phải
-nguồn sự thật của hạn đề xuất (đó là `proposals.expires_at`).
-"""
+"""Durable scoped requests, replay envelopes and historical facts in salon_turns."""
 from __future__ import annotations
 
 import json
-from datetime import date, datetime, timedelta
+from datetime import date, datetime
 from hashlib import sha256
 from typing import Literal, Optional, Sequence
 
@@ -26,7 +15,6 @@ from app.agents.salon.shared.schemas import (
     PendingOutcome,
     ServiceFact,
     TurnFact,
-    UnannouncedDecision,
 )
 from app.core.clock import to_local
 from app.core.config import settings
@@ -39,9 +27,6 @@ LEDGER_COLLECTION = "salon_turns"
 EndedBy = Literal["answer", "fallback", "limit", "error", "stale_button", "button"]
 
 _FactAdapter = TypeAdapter(TurnFact)
-
-# R0 nhìn lại ngần này (review F8: thay cho "cùng ngày").
-_UNANNOUNCED_WINDOW = timedelta(hours=24)
 
 # Mỗi tiến trình chỉ tạo index một lần/DB (id(db) đủ phân biệt — test dùng
 # một kết nối Motor mới mỗi `test_db`, process thật chỉ có một db).
@@ -59,7 +44,6 @@ class TurnRecord(BaseModel):
     decision: Optional[PendingOutcome] = None
     ended_by: Optional[EndedBy] = None
     answer_source: Optional[Literal["llm", "code"]] = None
-    announced: bool = False
     client_message_id: str | None = None
     request: dict | None = None
     interrupt_id: str | None = None
@@ -103,7 +87,7 @@ class TurnLedger:
         return {"turn_id": turn_id, "user_id": user_id, "thread_id": thread_id,
                 "day": to_local(asked_at).date().isoformat(), "asked_at": asked_at, "kind": kind,
                 "facts": [], "decision": None, "ended_by": None, "answer_source": None,
-                "announced": False, "created_at": asked_at}
+                "created_at": asked_at}
 
     async def start(
         self, *, turn_id: str, user_id: str, thread_id: str, asked_at: datetime, kind: str
@@ -203,48 +187,6 @@ class TurnLedger:
             {"$set": {"ended_by": ended_by, "answer_source": answer_source}},
         )
         _warn_if_missing(result, turn_id, "finish")
-
-    async def mark_announced(self, turn_id: str) -> None:
-        result = await self._collection.update_one(
-            {"turn_id": turn_id}, {"$set": {"announced": True}}
-        )
-        _warn_if_missing(result, turn_id, "mark_announced")
-
-    async def unmark_announced(self, turn_id: str) -> None:
-        """Hoàn lại `mark_announced` khi câu báo chưa tới khách (lượt bị huỷ
-        trước `complete`) — để R0 báo lại ở lượt sau (Ruling R14)."""
-        result = await self._collection.update_one(
-            {"turn_id": turn_id}, {"$set": {"announced": False}}
-        )
-        _warn_if_missing(result, turn_id, "unmark_announced")
-
-    async def unannounced(
-        self, user_id: str, *, now: datetime, exclude_turn_id: Optional[str] = None,
-    ) -> UnannouncedDecision | None:
-        """Quyết định duyệt / thất bại mới nhất chưa báo khách (R0), trong 24 giờ
-        trước `now` — không theo "cùng ngày": lượt sau sang ngày khác vẫn phải
-        báo (review F8). `exclude_turn_id` (lượt đang chạy) bị bỏ qua: quyết
-        định của chính lượt này do câu của lượt báo, và nó không được che một
-        quyết định cũ hơn chưa báo."""
-        query: dict = {
-            "user_id": user_id,
-            "asked_at": {"$gte": now - _UNANNOUNCED_WINDOW},
-            "decision.outcome": {"$in": ["approved", "failed"]},
-            "announced": False,
-        }
-        if exclude_turn_id is not None:
-            query["turn_id"] = {"$ne": exclude_turn_id}
-        doc = await self._collection.find_one(query, sort=[("asked_at", -1)])
-        if doc is None:
-            return None
-        decision = PendingOutcome.model_validate(doc["decision"])
-        return UnannouncedDecision(
-            turn_id=doc["turn_id"],
-            outcome=decision.outcome,  # type: ignore[arg-type]  # đã lọc bằng query ở trên
-            proposal_kind=decision.kind,
-            at=decision.at,
-            error=decision.error,
-        )
 
     async def decision_for_turn(self, *, user_id: str, thread_id: str, turn_id: str) -> TurnRecord | None:
         doc = await self._collection.find_one({

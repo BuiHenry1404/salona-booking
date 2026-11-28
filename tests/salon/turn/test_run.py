@@ -11,7 +11,6 @@ Checkpointer / store là `InMemorySaver` / `InMemoryStore` của fixture autouse
 from __future__ import annotations
 
 import asyncio
-import json
 from datetime import datetime, time, timedelta
 from typing import Optional
 from uuid import uuid4
@@ -24,7 +23,6 @@ from langchain_core.messages import (
     SystemMessage,
     ToolMessage,
 )
-from langgraph.checkpoint.memory import InMemorySaver
 
 from app.agents import checkpoint
 from app.agents.salon import TURN_ERROR_MESSAGE, AgentEvent, ButtonReply, run_turn
@@ -50,7 +48,6 @@ from app.core.vi_format import format_vi_hhmm
 from app.repositories.user import UserRepository
 from app.services.appointment import AppointmentService
 from app.services.proposal import ProposalService
-from app.services.waiting_session import WaitingSessionService
 from tests.fakes import Hang, ScriptedChatModel, scripted, tool_call, tool_calls
 from tests.proposal_fixtures import prepare_proposal
 from tests.salon.orchestrator.test_turn_commit import booking, model_filter, outcome
@@ -182,10 +179,6 @@ async def ledger_rows(db, user) -> list[dict]:
     return [doc async for doc in db["salon_turns"].find({"user_id": str(user.id)}).sort("asked_at", 1)]
 
 
-async def active_sessions(db, user) -> dict:
-    return await WaitingSessionService(db).active(str(user.id), now=now_utc())
-
-
 async def block_15(db) -> None:
     """15:00 mai đã có khách khác đặt."""
     other = await a_user(db, phone="0987654321", name="Chú Ba")
@@ -208,7 +201,6 @@ async def booked_starts(db, user) -> list[datetime]:
 # Kịch bản dựng sẵn ---------------------------------------------------------
 
 BOOK_15 = {"request": "HOLD exact requested slot tomorrow at 3pm."}
-PICK_16 = {"request": "The customer picks 4pm.", "continue_session": True, "service_ids": None}
 SHOP = {"request": "Opening hours."}
 
 # Câu trả lời cuối của Orchestrator là chữ thường: `X` là kịch bản
@@ -220,11 +212,8 @@ ASK_OTHER_TIME = AIMessage(ASK_OTHER_TIME_TEXT)
 TAKEN_15_ANSWER = f"{TAKEN_REPLY.format(at=L15)} {ASK_OTHER_TIME_TEXT}"
 # Khác câu mẫu `PROPOSAL_REPLY` của code — để test phân biệt câu model với câu mẫu.
 OFFER_16_TEXT = f"Dạ vâng, em giữ chỗ {S16} cho chị Lan, chị Lan đồng ý không ạ?"
-OFFER_16 = AIMessage(OFFER_16_TEXT)
 HOURS_TEXT = "Dạ tiệm mở cửa từ 8 giờ sáng tới 7 giờ tối ạ."
 HOURS = AIMessage(HOURS_TEXT)
-# Giờ mở cửa + hỏi lại giờ của phiên chờ lượt trước (residual R4).
-HOURS_REASK_TEXT = f"{HOURS_TEXT} Chị Lan chọn 1 giờ, 2 giờ hay 4 giờ chiều mai ạ?"
 
 
 def need_info_15() -> list[AIMessage]:
@@ -234,14 +223,6 @@ def need_info_15() -> list[AIMessage]:
         tool_call("find_free_slots", {"day": DAY, "around": ISO15}),
         result(status="need_info", question_fields=["time"],
                question_text="3pm is taken; ask which free time the customer wants."),
-    ]
-
-
-def propose_16_from_session() -> list[AIMessage]:
-    return [
-        tool_call("parse_time", {"day_offset": 1, "hour": 4, "part_of_day": "chieu"}),
-        tool_call("propose_appointment", {"start_at": ISO16}),
-        result(status="ok"),
     ]
 
 
@@ -378,85 +359,6 @@ async def test_inner_tool_events_carry_vietnamese_labels(test_db, monkeypatch):
         assert data["name"] not in data["label"]
     assert "decide_pending" not in TOOL_LABELS
     assert completed(events)["answer"] == TAKEN_15_ANSWER
-
-
-async def test_session_continues_on_the_next_turn(test_db, monkeypatch):
-    await default_hours(test_db)
-    await block_15(test_db)
-    user = await a_user(test_db)
-    orchestrator(monkeypatch, [
-        tool_call("appointment_task", BOOK_15), ASK_OTHER_TIME,
-        tool_call("shop_info_task", SHOP), AIMessage(HOURS_REASK_TEXT),
-        tool_call("appointment_task", PICK_16), OFFER_16,
-    ])
-    sub = subagents(monkeypatch, need_info_15() + shop_hours() + propose_16_from_session())
-
-    first = await turn(test_db, user, "đặt cho chị 3 giờ chiều mai")
-    assert completed(first)["proposal"] is None
-    assert "appointment" in await active_sessions(test_db, user)
-
-    # The time session of turn 1 still waits: the reply asks its question again (R4).
-    second = await turn(test_db, user, "tiệm mở cửa mấy giờ vậy em")
-    assert completed(second)["answer"] == HOURS_REASK_TEXT
-    assert "appointment" in await active_sessions(test_db, user)
-
-    third = await turn(test_db, user, "4 giờ đi")
-    done = completed(third)
-    assert done["answer"] == OFFER_16_TEXT
-    assert done["proposal"] is not None and done["proposal"]["when_spoken"] == S16
-    call = next(c for c in sub.calls if any(
-        isinstance(m, HumanMessage) and "4 giờ đi" in m.content for m in c))
-    human = next(m for m in call if isinstance(m, HumanMessage))
-    assert "Session memory:" in human.content
-    proposal = await ProposalService(test_db).latest(user, thread_id=await latest_thread_id(test_db, user))
-    assert to_local(proposal.start_at) == tomorrow_at(16)
-    rows = await ledger_rows(test_db, user)
-    assert [(row["ended_by"], row["answer_source"]) for row in rows] == [("answer", "llm")] * 3
-    assert any(fact["kind"] == "proposal" for fact in rows[-1]["facts"])
-
-
-async def test_session_expires_after_ten_minutes(test_db, monkeypatch):
-    await default_hours(test_db)
-    await block_15(test_db)
-    user = await a_user(test_db)
-    model = orchestrator(monkeypatch, [
-        tool_call("appointment_task", BOOK_15), ASK_OTHER_TIME,
-        tool_call("appointment_task", PICK_16), AIMessage("Dạ chị Lan muốn đặt ngày nào ạ?"),
-    ])
-    subagents(monkeypatch, need_info_15())
-    await turn(test_db, user, "đặt cho chị 3 giờ chiều mai")
-
-    later = now_utc() + timedelta(minutes=settings.salon_session_ttl_minutes + 1)
-    monkeypatch.setattr(context_module, "now_utc", lambda: later)
-    events = await turn(test_db, user, "4 giờ đi")
-
-    assert completed(events)["answer"] == "Dạ chị Lan muốn đặt ngày nào ạ?"
-    block = model.calls[-2][1].content
-    assert "Waiting sessions: none" in block
-    refused = [m for m in await thread_messages(test_db, user)
-               if isinstance(m, ToolMessage) and m.name == "appointment_task"]
-    assert json.loads(refused[-1].content)["error_code"] == "no_session"
-    assert await ProposalService(test_db).latest(user, thread_id=await latest_thread_id(test_db, user)) is None
-
-
-async def test_waiting_session_survives_a_restart(test_db, monkeypatch):
-    await default_hours(test_db)
-    await block_15(test_db)
-    user = await a_user(test_db)
-    orchestrator(monkeypatch, [
-        tool_call("appointment_task", BOOK_15), ASK_OTHER_TIME,
-        tool_call("appointment_task", PICK_16), OFFER_16,
-    ])
-    subagents(monkeypatch, need_info_15() + propose_16_from_session())
-    await turn(test_db, user, "đặt cho chị 3 giờ chiều mai")
-
-    checkpoint.set_checkpointer(InMemorySaver())     # như khởi động lại server
-    events = await turn(test_db, user, "4 giờ đi")
-
-    done = completed(events)
-    assert done["answer"] == OFFER_16_TEXT
-    assert done["proposal"]["when_spoken"] == S16
-    assert (await ledger_rows(test_db, user))[-1]["answer_source"] == "llm"
 
 
 # ---------------------------------------------------------------------------
@@ -741,7 +643,7 @@ async def test_new_turn_supersedes_the_running_one(test_db, monkeypatch):
     assert run_module._ACTIVE_TURNS == {}
 
 
-async def test_superseded_turn_closes_the_session_it_opened(test_db, monkeypatch):
+async def test_superseded_uncommitted_specialist_cannot_open_an_intent(test_db, monkeypatch):
     await default_hours(test_db)
     await block_15(test_db)
     user = await a_user(test_db)
@@ -752,15 +654,15 @@ async def test_superseded_turn_closes_the_session_it_opened(test_db, monkeypatch
     first: list = []
     task = _consume(test_db, user, "đặt cho chị 3 giờ chiều mai", first)
     await wait_until(lambda: len(model.calls) >= 2)
-    assert "appointment" in await active_sessions(test_db, user)
     second = await turn(test_db, user, "thôi em")
 
     with pytest.raises(asyncio.CancelledError):
         await task
     assert completed(second)["answer"] == "Dạ vâng ạ."
-    assert "appointment" not in await active_sessions(test_db, user)
-    doc = await test_db["waiting_sessions"].find_one({"user_id": str(user.id)})
-    assert doc["closed_reason"] == "superseded"
+    assert not await test_db.proposals.count_documents({})
+    saved = await checkpoint.get_checkpointer().aget_tuple(
+        {"configurable": {"thread_id": await latest_thread_id(test_db, user)}})
+    assert saved.checkpoint["channel_values"].get("booking_intent") is None
 
 
 # ---------------------------------------------------------------------------
@@ -850,17 +752,13 @@ S9 = moment(tomorrow_at(9))["spoken"]
 ISO9 = moment(tomorrow_at(9))["iso"]
 S10 = moment(tomorrow_at(10))["spoken"]
 OFFER_9_TEXT = f"Dạ vâng, em giữ chỗ {S9} cho chị Lan, chị Lan đồng ý không ạ?"
-OFFER_9 = AIMessage(OFFER_9_TEXT)
 # Đề xuất nhuộm: kế hoạch bắt câu nêu tên dịch vụ của đề xuất.
 OFFER_9_DYE_TEXT = f"Dạ vâng, em giữ chỗ nhuộm tóc {S9} cho chị Lan, chị Lan đồng ý không ạ?"
-OFFER_9_DYE = AIMessage(OFFER_9_DYE_TEXT)
-DYE_PRICE = {"request": "Price of hair dyeing.", "continue_session": False, "asks_price": True}
-DYE = {"request": "Hair dyeing.", "continue_session": False, "asks_price": False}
-HAIR_LIST = {"request": "Hair price list.", "continue_session": False, "asks_price": True}
+DYE_PRICE = {"request": "Price of hair dyeing."}
+DYE = {"request": "Hair dyeing."}
+HAIR_LIST = {"request": "Hair price list."}
 CANCEL_10_TEXT = f"Dạ em sẽ huỷ lịch {S10} cho chị Lan, chị Lan đồng ý không ạ?"
-CANCEL_10 = AIMessage(CANCEL_10_TEXT)
 ASK_NAIL_TEXT = "Dạ chị Lan muốn sơn thường hay sơn gel ạ?"
-ASK_NAIL = AIMessage(ASK_NAIL_TEXT)
 LISTED_TEXT = "Dạ tiệm có gội sấy, cắt tóc, nhuộm, uốn và hấp dầu ạ."
 LISTED = AIMessage(LISTED_TEXT)
 DYE_PRICE_TEXT = "Dạ nhuộm tóc khoảng 350 nghìn tới 700 nghìn ạ."
@@ -875,42 +773,6 @@ def dye_found() -> list[AIMessage]:
 def hair_list() -> list[AIMessage]:
     """Agent Dịch vụ: bảng giá tóc — liệt kê, không chốt dịch vụ nào."""
     return [tool_call("list_services", {"category": "toc"}), result(status="ok")]
-
-
-def propose_9(**extra) -> list[AIMessage]:
-    return [
-        tool_call("parse_time", {"day_offset": 1, "hour": 9, "part_of_day": "sang"}),
-        tool_call("propose_appointment", {"start_at": ISO9, **extra}),
-        result(status="ok"),
-    ]
-
-
-def propose_9_refused(code: str) -> list[AIMessage]:
-    """Agent Đặt lịch: `propose_appointment` từ chối vì dịch vụ → `failed` với mã đó."""
-    return [
-        tool_call("parse_time", {"day_offset": 1, "hour": 9, "part_of_day": "sang"}),
-        tool_call("propose_appointment", {"start_at": ISO9}),
-        result(status="failed", error_code=code),
-    ]
-
-
-def book_9(service_ids: Optional[list[str]]) -> dict:
-    return {"request": "Book tomorrow at 9am.", "continue_session": False,
-            "service_ids": service_ids}
-
-
-def task(request: str) -> dict:
-    return {"request": request, "continue_session": False, "service_ids": None}
-
-
-def sub_results(sub: ScriptedChatModel, name: str) -> list[dict]:
-    """JSON mọi ToolMessage `name` agent con nhận được, qua mọi lần chạy."""
-    seen: dict[str, dict] = {}
-    for call in sub.calls:
-        for message in call:
-            if isinstance(message, ToolMessage) and message.name == name:
-                seen[message.tool_call_id] = json.loads(message.content)
-    return list(seen.values())
 
 
 async def gel_at_10(db, user):
@@ -940,28 +802,55 @@ async def test_two_subagents_and_a_rewrite_fit_in_one_turn(test_db, monkeypatch)
     assert (row["ended_by"], row["answer_source"]) == ("answer", "llm")
 
 
-async def test_service_known_earlier_is_reusable(test_db, monkeypatch):
+def commit_reply(text, *, kind="book", transition="open", service_action="clear", use_services=False):
+    """Model selects real refs from the current turn's returned specialist results."""
+    def reply(messages):
+        artifacts = [m.artifact for m in messages if isinstance(m, ToolMessage)
+                     and isinstance(m.artifact, dict) and "evidence" in m.artifact]
+        turn_id = artifacts[-1]["turn_id"]
+        refs = [ref for a in artifacts if a["turn_id"] == turn_id for ref in a["evidence"]]
+        batch = booking(*(ref for ref in refs if not ref.startswith("svc_")))
+        batch["mutations"][0].update(kind=kind, transition=transition, service_action=service_action,
+            service_wanted=kind == "book" and service_action != "clear",
+            service_refs=[r for r in refs if r.startswith("svc_")] if use_services else [])
+        return outcome(text, batch)
+    return reply
+
+
+async def current_intent(db, user):
+    saved = await checkpoint.get_checkpointer().aget_tuple(
+        {"configurable": {"thread_id": await latest_thread_id(db, user)}})
+    return saved.checkpoint["channel_values"].get("booking_intent")
+
+
+@pytest.mark.parametrize("expired", [False, True])
+async def test_collecting_day_survives_an_inquiry_until_expiry(test_db, monkeypatch, expired):
     await default_hours(test_db)
-    await seed_mock_catalogue(test_db)
+    await block_15(test_db)
     user = await a_user(test_db)
+    reply = "Dạ chị muốn đặt ngày nào ạ?" if expired else OFFER_16_TEXT
     orchestrator(monkeypatch, [
-        tool_call("service_task", DYE_PRICE), DYE_PRICE_REPLY,
-        # Lượt 2: quên mang dịch vụ đã chốt → agent Đặt lịch `failed` service_required,
-        # Orchestrator gọi lại kèm id.
-        tool_call("appointment_task", book_9(None)),
-        tool_call("appointment_task", book_9(["toc-nhuom"])), OFFER_9_DYE,
+        tool_call("appointment_task", BOOK_15), commit_reply(ASK_OTHER_TIME_TEXT),
+        tool_call("shop_info_task", SHOP), HOURS,
+        tool_call("appointment_task", {"request": "HOLD exact requested slot at 4pm."}),
+        (outcome(reply) if expired else commit_reply(reply, transition="continue")),
     ])
-    sub = subagents(monkeypatch, dye_found() + propose_9_refused("service_required") + propose_9())
-
-    assert completed(await turn(test_db, user, "nhuộm tóc giá bao nhiêu em"))["answer"] == DYE_PRICE_TEXT
-    done = completed(await turn(test_db, user, "đặt cho chị 9 giờ sáng mai"))
-
-    assert done["answer"] == OFFER_9_DYE_TEXT
-    assert done["proposal"]["when_spoken"] == S9
-    refused, made = sub_results(sub, "propose_appointment")
-    assert refused["error"] == "service_required" and "proposal_id" in made
-    proposal = await ProposalService(test_db).latest(user, thread_id=await latest_thread_id(test_db, user))
-    assert (proposal.service_ids, proposal.duration_minutes) == (["toc-nhuom"], 120)
+    subagents(monkeypatch, need_info_15() + shop_hours() + [
+        tool_call("hold_slot", {"iso": ISO16}), result(status="ok")])
+    assert not completed(await turn(test_db, user, "đặt cho chị 3 giờ chiều mai"))["proposal"]
+    intent = await current_intent(test_db, user)
+    assert intent["asks"] == ["time"] and intent["day"]["iso"] == DAY
+    assert completed(await turn(test_db, user, "tiệm mở cửa mấy giờ vậy em"))["answer"] == HOURS_TEXT
+    assert (await current_intent(test_db, user))["intent_id"] == intent["intent_id"]
+    if expired:
+        later = now_utc() + timedelta(minutes=31)
+        monkeypatch.setattr(run_module, "now_ms", lambda: later)
+    done = completed(await turn(test_db, user, "4 giờ chiều đi"))
+    assert done["answer"] == reply
+    if expired:
+        assert done["proposal"] is None and await current_intent(test_db, user) is None
+    else:
+        assert done["proposal"]["when_spoken"] == S16 and done["interrupt"]
 
 
 def haircut_price(amount: str) -> AIMessage:
@@ -992,27 +881,27 @@ async def test_price_question_is_answered_from_the_catalogue(test_db, monkeypatc
     assert [f["service_id"] for f in row["facts"] if f["kind"] == "service"] == ["toc-cat-nu"]
 
 
-async def test_dye_booking_proposes_a_two_hour_slot(test_db, monkeypatch):
+@pytest.mark.parametrize("price_first", [False, True])
+async def test_dye_booking_uses_current_service_evidence(test_db, monkeypatch, price_first):
     await default_hours(test_db)
     await seed_mock_catalogue(test_db)
     user = await a_user(test_db)
-    orchestrator(monkeypatch, [
-        tool_call("service_task", DYE),
-        tool_call("appointment_task", book_9(["toc-nhuom"])), OFFER_9_DYE,
-    ])
-    subagents(monkeypatch, dye_found() + propose_9())
-
-    events = await turn(test_db, user, "nhuộm tóc cho chị 9 giờ sáng mai")
-
+    replies = [tool_call("service_task", DYE_PRICE), DYE_PRICE_REPLY] if price_first else []
+    orchestrator(monkeypatch, replies + [tool_call("service_task", DYE),
+        tool_call("appointment_task", {"request": "HOLD exact requested slot tomorrow at 9am."}),
+        commit_reply(OFFER_9_DYE_TEXT, service_action="set", use_services=True)])
+    subagents(monkeypatch, dye_found() * (2 if price_first else 1) + [
+        tool_call("hold_slot", {"iso": ISO9}), result(status="ok")])
+    if price_first:
+        assert completed(await turn(test_db, user, "nhuộm tóc giá bao nhiêu em"))["answer"] == DYE_PRICE_TEXT
+    request = "đặt dịch vụ đó cho chị 9 giờ sáng mai" if price_first else "đặt nhuộm tóc cho chị 9 giờ sáng mai"
+    events = await turn(test_db, user, request)
     done = completed(events)
-    assert done["answer"] == OFFER_9_DYE_TEXT
-    assert done["proposal"]["when_spoken"] == S9
-    proposal = await ProposalService(test_db).latest(user, thread_id=await latest_thread_id(test_db, user))
+    assert done["proposal"]["when_spoken"] == S9 and done["answer"] == OFFER_9_DYE_TEXT
+    proposal = await ProposalService(test_db).latest(user, thread_id=done["thread_id"])
     assert (proposal.service_ids, proposal.duration_minutes) == (["toc-nhuom"], 120)
-    started = [event.data for event in events if event.type == "tool_started"]
-    labels = {data["name"]: data["label"] for data in started}
-    assert labels["service_task"] == TOOL_LABELS["service_task"]
-    assert labels["search_services"] == TOOL_LABELS["search_services"]
+    assert {event.data["name"] for event in events if event.type == "tool_started"} >= {
+        "service_task", "search_services", "hold_slot"}
 
 
 async def test_named_but_unclear_service_is_asked_not_proposed(test_db, monkeypatch):
@@ -1020,25 +909,18 @@ async def test_named_but_unclear_service_is_asked_not_proposed(test_db, monkeypa
     await seed_mock_catalogue(test_db)
     user = await a_user(test_db)
     orchestrator(monkeypatch, [
-        tool_call("service_task", {"request": "Nail service.", "continue_session": False,
-                                   "asks_price": False}),
-        tool_call("appointment_task", book_9(None)),
-        ASK_NAIL,
+        tool_call("service_task", {"request": "Find the nail service."}),
+        tool_call("appointment_task", {"request": "HOLD exact requested slot tomorrow at 9am."}),
+        commit_reply(ASK_NAIL_TEXT, service_action="keep"),
     ])
-    sub = subagents(monkeypatch, [
-        tool_call("search_services", {"query": "sơn móng"}),
-        result(status="need_info", question_fields=["service"],
-               question_text="Ask whether the customer wants regular polish or gel polish."),
-        *propose_9_refused("service_unclear"),
-    ])
-
+    subagents(monkeypatch, [tool_call("search_services", {"query": "sơn móng"}),
+        result(status="need_info", question_fields=["service"], question_text="Regular or gel?"),
+        tool_call("hold_slot", {"iso": ISO9}), result(status="ok")])
     done = completed(await turn(test_db, user, "làm móng cho chị 9 giờ sáng mai"))
-
-    assert done == {"answer": ASK_NAIL_TEXT, "proposal": None}
-    assert [r["error"] for r in sub_results(sub, "propose_appointment")] == ["service_unclear"]
-    assert await ProposalService(test_db).latest(user, thread_id=await latest_thread_id(test_db, user)) is None
-    session = (await active_sessions(test_db, user))["service"]
-    assert session.memory["candidates"] == ["nail-son-thuong", "nail-son-gel"]
+    assert done["answer"] == ASK_NAIL_TEXT and done["proposal"] is None
+    assert not await test_db.proposals.count_documents({})
+    intent = await current_intent(test_db, user)
+    assert intent["asks"] == ["service"] and not intent["service_ids"]
 
 
 async def test_move_after_a_price_question_keeps_its_length(test_db, monkeypatch):
@@ -1049,20 +931,18 @@ async def test_move_after_a_price_question_keeps_its_length(test_db, monkeypatch
     appt = await gel_at_10(test_db, user)
     # Kế hoạch kể cả lịch đang dời (10:00) lẫn giờ đề xuất mới (9:00).
     move_text = f"Dạ vâng, em dời lịch 10 giờ sáng mai sang {S9} cho chị Lan, chị Lan đồng ý không ạ?"
-    model = orchestrator(monkeypatch, [
+    orchestrator(monkeypatch, [
         tool_call("service_task", DYE_PRICE), DYE_PRICE_REPLY,
-        tool_call("appointment_task", task("Move the 10am appointment to 9am tomorrow.")),
-        AIMessage(move_text),
+        tool_call("appointment_task", {"request": "HOLD exact requested slot for a move tomorrow at 9am."}),
+        commit_reply(move_text, kind="move", service_action="keep"),
     ])
-    subagents(monkeypatch, dye_found() + propose_9(replaces_appointment_id=str(appt.id)))
+    subagents(monkeypatch, dye_found() + [tool_call("resolve_target", {}),
+        tool_call("hold_slot", {"iso": ISO9, "replaces_appointment_id": str(appt.id)}), result(status="ok")])
 
     completed(await turn(test_db, user, "nhuộm tóc giá bao nhiêu em"))
-    done = completed(await turn(test_db, user, "dời lịch mai sang 9 giờ sáng giúp chị"))
+    done = completed(await turn(test_db, user, "dời lịch 10 giờ sáng mai sang 9 giờ sáng giúp chị"))
 
     assert done["answer"] == move_text
-    # Bối cảnh đưa id dịch vụ của lịch (dời THÊM dịch vụ thì truyền đủ id cũ + mới).
-    assert f"- {appt.id}: {S10} " in model.calls[2][1].content
-    assert "services=[nail-son-gel]" in model.calls[2][1].content
     proposal = await ProposalService(test_db).latest(user, thread_id=await latest_thread_id(test_db, user))
     assert (proposal.kind, proposal.duration_minutes, proposal.service_ids) == ("move", 45, None)
 
@@ -1076,18 +956,18 @@ async def test_list_and_cancel_after_a_price_list_are_allowed(test_db, monkeypat
     await default_hours(test_db)
     await seed_mock_catalogue(test_db)
     user = await a_user(test_db)
-    appt = await gel_at_10(test_db, user)
+    await gel_at_10(test_db, user)
     listed_text = f"Dạ chị Lan có lịch {S10} ạ."
     listed = AIMessage(listed_text)
     orchestrator(monkeypatch, [
         tool_call("service_task", HAIR_LIST), LISTED,
-        tool_call("appointment_task", task("List the customer's appointments.")), listed,
-        tool_call("appointment_task", task("Cancel the 10am appointment tomorrow.")),
-        CANCEL_10,
+        tool_call("appointment_task", {"request": "List the customer's appointments."}), listed,
+        tool_call("appointment_task", {"request": "Cancel the 10am appointment tomorrow."}),
+        commit_reply(CANCEL_10_TEXT, kind="cancel"),
     ])
     subagents(monkeypatch, hair_list() + [
         tool_call("list_my_appointments", {}), result(status="ok"),
-        tool_call("propose_cancel", {"appointment_id": str(appt.id)}), result(status="ok"),
+        tool_call("resolve_target", {}), result(status="ok"),
     ])
 
     assert completed(await turn(test_db, user, "bảng giá làm tóc"))["answer"] == LISTED_TEXT
@@ -1104,9 +984,10 @@ async def test_booking_after_a_price_list_uses_the_default_length(test_db, monke
     user = await a_user(test_db)
     orchestrator(monkeypatch, [
         tool_call("service_task", HAIR_LIST), LISTED,
-        tool_call("appointment_task", book_9(None)), OFFER_9,
+        tool_call("appointment_task", {"request": "HOLD exact requested slot tomorrow at 9am."}),
+        commit_reply(OFFER_9_TEXT),
     ])
-    subagents(monkeypatch, hair_list() + propose_9())
+    subagents(monkeypatch, hair_list() + [tool_call("hold_slot", {"iso": ISO9}), result(status="ok")])
 
     completed(await turn(test_db, user, "bảng giá làm tóc"))
     done = completed(await turn(test_db, user, "đặt cho chị 9 giờ sáng mai"))
@@ -1116,26 +997,25 @@ async def test_booking_after_a_price_list_uses_the_default_length(test_db, monke
     assert (proposal.duration_minutes, proposal.service_ids) == (settings.booking_slot_minutes, [])
 
 
-async def test_cancel_while_a_service_session_waits(test_db, monkeypatch):
+async def test_cancel_replaces_incomplete_service_request(test_db, monkeypatch):
     await default_hours(test_db)
     await seed_mock_catalogue(test_db)
     user = await a_user(test_db)
-    appt = await gel_at_10(test_db, user)
+    await gel_at_10(test_db, user)
     orchestrator(monkeypatch, [
-        tool_call("service_task", {"request": "Nail service.", "continue_session": False,
-                                   "asks_price": False}),
-        ASK_NAIL,
-        tool_call("appointment_task", task("Cancel the 10am appointment tomorrow.")),
-        CANCEL_10,
+        tool_call("service_task", {"request": "Nail service."}),
+        commit_reply(ASK_NAIL_TEXT, service_action="keep"),
+        tool_call("appointment_task", {"request": "Cancel the 10am appointment tomorrow."}),
+        commit_reply(CANCEL_10_TEXT, kind="cancel", transition="replace"),
     ])
     subagents(monkeypatch, [
         tool_call("search_services", {"query": "sơn móng"}),
         result(status="need_info", question_fields=["service"], question_text="Regular or gel?"),
-        tool_call("propose_cancel", {"appointment_id": str(appt.id)}), result(status="ok"),
+        tool_call("resolve_target", {}), result(status="ok"),
     ])
 
     completed(await turn(test_db, user, "làm móng cho chị"))
-    assert "service" in await active_sessions(test_db, user)
+    assert "service" in (await current_intent(test_db, user))["asks"]
     done = completed(await turn(test_db, user, "thôi huỷ lịch 10 giờ mai giúp chị"))
 
     assert done["answer"] == CANCEL_10_TEXT
@@ -1772,3 +1652,104 @@ async def test_late_retry_cannot_cancel_writer_that_started_during_quota(test_db
     history = (await test_db.conversations.find_one({}))["messages"]
     assert [m["content"] for m in history if m["role"] == "user"] == ["Chào", "Tin mới"]
     assert await test_db.rate_limits.count_documents({"key": f"chat:user:{user.id}"}) == 3
+
+
+@pytest.mark.parametrize("question", ["Chào em", "legacy-button"])
+async def test_migrated_proposal_first_request_binds_gate_from_legacy_checkpoint(
+    test_db, monkeypatch, question,
+):
+    from langgraph.graph import END, START, StateGraph
+    from typing_extensions import TypedDict
+
+    from scripts.migrate_booking_proposals import migrate
+
+    class Historical(TypedDict):
+        messages: list
+        turn_facts: list
+        booking_folded: dict
+        announced_turn_ids: list
+
+    await default_hours(test_db)
+    user = await a_user(test_db)
+    proposal = await a_proposal(test_db, user)
+    thread_id = proposal.thread_id
+    await test_db.proposals.update_one({"_id": proposal.id}, {"$unset": {
+        "thread_id": "", "assembly_key": "", "recovery": "", "intent_id": ""}})
+    await test_db.salon_turns.insert_one({"user_id": str(user.id), "thread_id": thread_id,
+        "facts": [{"kind": "proposal", "proposal_id": str(proposal.id)}]})
+    graph = StateGraph(Historical)
+    graph.add_node("legacy", lambda _: {})
+    graph.add_edge(START, "legacy")
+    graph.add_edge("legacy", END)
+    config = {"configurable": {"thread_id": thread_id}}
+    old = graph.compile(checkpointer=checkpoint.get_checkpointer())
+    await old.ainvoke({"messages": [HumanMessage("Chào tiệm", id="historical"),
+                                    AIMessage("Dạ chào chị", id="old-reply")],
+                       "turn_facts": [{"kind": "obsolete"}], "booking_folded": {"held": "bad"},
+                       "announced_turn_ids": ["other-thread"]}, config)
+    await migrate(test_db, apply=True)
+    button = question == "legacy-button"
+    model = orchestrator(monkeypatch, [] if button else [outcome("Dạ em chào chị.")])
+    request = ButtonReply(str(proposal.id), "no") if button else question
+    done = completed(await keyed(test_db, user, request, "first", thread_id=thread_id))
+    record = await test_db.salon_turns.find_one({"turn_id": done["turn_id"]})
+    assert record["dispatch_mode"] == "resume"
+    assert record["execution_proposal_id"] == str(proposal.id) and record["bound_interrupt_id"]
+    assert len(model.calls) == (0 if button else 1)
+    assert (await test_db.proposals.find_one({"_id": proposal.id}))["status"] == (
+        "rejected" if button else "pending")
+    assert not await test_db.appointments.count_documents({})
+    messages = await thread_messages(test_db, user)
+    assert [m.content for m in messages if isinstance(m, HumanMessage)] == [
+        "Chào tiệm", "Từ chối" if button else question]
+    assert await keyed(test_db, user, request, "first", thread_id=thread_id) == [AgentEvent("complete", done)]
+
+
+async def test_replay_decision_stays_in_original_thread_after_different_thread_reply(test_db, monkeypatch):
+    from app.repositories.conversation_thread import ConversationThreadRepository
+
+    await default_hours(test_db)
+    user = await a_user(test_db)
+    proposal = await a_proposal(test_db, user)
+    model = orchestrator(monkeypatch, [outcome("Dạ em chào chị Lan.")])
+    press = ButtonReply(str(proposal.id), "yes")
+    scope = {"thread_id": proposal.thread_id}
+    receipt = completed(await keyed(test_db, user, press, "confirmed", **scope))
+    assert "đặt xong" in receipt["answer"]
+    await test_db.salon_turns.update_one({"turn_id": receipt["turn_id"]}, {"$set": {"announced": False}})
+    now = now_utc()
+    other = await ConversationThreadRepository(test_db).create(
+        user_id=str(user.id), day=to_local(now).date(), started_at=now, previous_id=None)
+    separate = completed(await keyed(test_db, user, "Chào", "other", thread_id=str(other.id)))
+    assert separate["answer"] == "Dạ em chào chị Lan."
+    assert separate["proposal"] is separate["interrupt"] is None
+    assert await keyed(test_db, user, press, "confirmed", **scope) == [AgentEvent("complete", receipt)]
+    assert len(model.calls) == 1
+    assert await test_db.salon_turns.count_documents({"decision.outcome": "approved"}) == 1
+    assert await test_db.appointments.count_documents({"status": "booked"}) == 1
+
+
+async def test_collecting_intent_survives_a_mongo_saver_restart(test_db, monkeypatch):
+    from langgraph.checkpoint.mongodb import MongoDBSaver
+    from pymongo import MongoClient
+
+    from tests.conftest import TEST_DB_NAME, TEST_MONGO_URI
+
+    await default_hours(test_db)
+    await block_15(test_db)
+    user = await a_user(test_db)
+    orchestrator(monkeypatch, [
+        tool_call("appointment_task", BOOK_15), commit_reply(ASK_OTHER_TIME_TEXT),
+        tool_call("appointment_task", {"request": "HOLD exact requested slot at 4pm."}),
+        commit_reply(OFFER_16_TEXT, transition="continue")])
+    subagents(monkeypatch, need_info_15() + [tool_call("hold_slot", {"iso": ISO16}), result(status="ok")])
+    with MongoClient(TEST_MONGO_URI) as first:
+        checkpoint.set_checkpointer(MongoDBSaver(first, db_name=TEST_DB_NAME, serde=checkpoint.make_serde()))
+        assert completed(await turn(test_db, user, "đặt cho chị 3 giờ chiều mai"))["proposal"] is None
+        original = await current_intent(test_db, user)
+    with MongoClient(TEST_MONGO_URI) as restarted:
+        checkpoint.set_checkpointer(MongoDBSaver(restarted, db_name=TEST_DB_NAME, serde=checkpoint.make_serde()))
+        assert (await current_intent(test_db, user))["intent_id"] == original["intent_id"]
+        done = completed(await turn(test_db, user, "4 giờ chiều đi em"))
+        assert done["proposal"]["when_spoken"] == S16
+        assert done["interrupt"]["value"]["proposal_id"] == done["proposal"]["id"]

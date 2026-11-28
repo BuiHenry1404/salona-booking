@@ -36,7 +36,7 @@ class TurnRecord:
     seconds: float = 0.0
     proposals_created: list[ProposalSeen] = field(default_factory=list)
     booked: list[str] = field(default_factory=list)      # "YYYY-MM-DDTHH:MM"
-    waiting: list[str] = field(default_factory=list)     # agent có phiên chờ mở
+    booking_asks: list[str] = field(default_factory=list)     # missing fields on the current booking intent
     pending: int = 0                                     # số đề xuất đang chờ
     self_address: Optional[str] = None                   # `users.self_address`
 
@@ -127,9 +127,9 @@ def check_turn(record: TurnRecord, expect: TurnExpect, ctx: CheckContext) -> lis
         none = not record.booked
         checks.append(Check("no_booking", none == expect.no_booking, f"thấy {record.booked}"))
 
-    if expect.waiting is not None:
-        checks.append(Check("waiting", expect.waiting in record.waiting,
-                            f"cần phiên {expect.waiting}; thấy {record.waiting}"))
+    if expect.booking_ask is not None:
+        checks.append(Check("booking_ask", expect.booking_ask in record.booking_asks,
+                            f"cần trường {expect.booking_ask}; thấy {record.booking_asks}"))
 
     if expect.price_of is not None:
         amounts = scan_money(record.answer)

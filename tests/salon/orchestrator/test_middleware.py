@@ -61,7 +61,6 @@ from app.services.rate_limit import RateLimitService
 from tests.fakes import ScriptedChatModel, scripted, tool_call
 from tests.proposal_fixtures import prepare_proposal
 from tests.salon.subagents import (
-    NoLedger,
     a_user,
     default_hours,
     moment,
@@ -166,16 +165,13 @@ def _agent(db, user, holder, model, saver, store=None):
 
 
 async def _turn(db, user, model, text, *, saver, turn_id: Optional[str] = None,
-                preset: Optional[PendingOutcome] = None, button: bool = False, store=None,
-                ledger: bool = False):
-    """`ledger=True`: bối cảnh đọc sổ lượt thật (R0 / Unannounced) thay vì `NoLedger`."""
+                preset: Optional[PendingOutcome] = None, button: bool = False, store=None):
     # +5 giây: đề xuất tạo lúc dựng test phải là của lượt TRƯỚC (`approve` kiểm).
     asked_at = now_utc() + timedelta(seconds=5)
     turn_id = turn_id or uuid.uuid4().hex
     await TurnLedger(db).start(turn_id=turn_id, user_id=str(user.id), thread_id=THREAD_ID,
                                asked_at=asked_at, kind="button" if button else "typed")
-    holder = SnapshotHolder(db, user, asked_at=asked_at, thread_id=THREAD_ID,
-                            services=TurnLedger(db) if ledger else NoLedger())
+    holder = SnapshotHolder(db, user, asked_at=asked_at, thread_id=THREAD_ID)
     agent = _agent(db, user, holder, model, saver, store=store)
     if button:
         message = HumanMessage(text, additional_kwargs={"salon_button": True})
@@ -191,13 +187,13 @@ async def _turn(db, user, model, text, *, saver, turn_id: Optional[str] = None,
 
 async def _seed(db, user, saver, values: dict) -> None:
     """Ghi thẳng state của thread (giả lượt trước bị cắt / câu mẫu)."""
-    holder = SnapshotHolder(db, user, asked_at=now_utc(), thread_id=THREAD_ID, services=NoLedger())
+    holder = SnapshotHolder(db, user, asked_at=now_utc(), thread_id=THREAD_ID)
     agent = _agent(db, user, holder, recorder([]), saver)
     await agent.aupdate_state(_config(), values, as_node="model")
 
 
 async def _state(db, user, saver) -> dict:
-    holder = SnapshotHolder(db, user, asked_at=now_utc(), thread_id=THREAD_ID, services=NoLedger())
+    holder = SnapshotHolder(db, user, asked_at=now_utc(), thread_id=THREAD_ID)
     return (await _agent(db, user, holder, recorder([]), saver).aget_state(_config())).values
 
 
@@ -674,7 +670,7 @@ async def test_historical_unannounced_approval_cannot_ground_a_new_claim(test_db
     user = await a_user(test_db)
     await _seed_r0(test_db, user)
     model = recorder([final_reply(CLAIM_TEXT), final_reply(GOOD_TEXT)])
-    state = await _turn(test_db, user, model, "alo em", saver=InMemorySaver(), ledger=True)
+    state = await _turn(test_db, user, model, "alo em", saver=InMemorySaver())
     assert state["messages"][-1].text == GOOD_TEXT
     assert not state.get("announced_turn_ids")
     assert R0_TURN not in model.calls[0][1].text

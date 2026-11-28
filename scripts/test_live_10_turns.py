@@ -11,7 +11,7 @@ Kịch bản B (`--keep-db`, chủ dự án 11/11): KHÔNG xoá gì, tạo một
 Trước khi gọi Azure, script tự đọc hai lịch đã đặt sớm nhất của KHÁCH KHÁC vào
 ngày mai (`pick_taken_starts`) để hỏi đúng giờ đang bận, và dừng — không gọi
 Azure — nếu DB chưa có đủ hai lịch đó. Hai lượt "chốt giờ" (4 và 8) đọc lựa
-chọn đầu tiên của phiên chờ Đặt lịch đang mở (`pick_session_option`) và dừng
+chọn đầu tiên từ kết quả tra giờ trống của đúng lượt (`offered_slot`) và dừng
 nếu phiên không còn lựa chọn nào.
 
 Trình tự: xoá sạch dữ liệu hội thoại/lịch, seed lại user dev + danh mục dịch
@@ -39,12 +39,12 @@ import asyncio
 import json
 import time
 from datetime import datetime, timedelta, timezone
-from typing import Any, Dict, List, Optional
+from typing import Any, Optional
 from uuid import uuid4
 
 from motor.motor_asyncio import AsyncIOMotorClient
 
-from app.agents.salon import ButtonReply, run_turn
+from app.agents.salon import ResumeAction, run_turn
 from app.agents.salon.turn.ledger import LEDGER_COLLECTION
 from app.core.clock import TZ, local_day_bounds, now_utc, to_local
 from app.core.config import settings
@@ -57,7 +57,6 @@ from app.services.appointment import AppointmentService
 from app.services.auth import AuthService
 from app.services.proposal import ProposalService
 from app.services.service_catalog import ServiceCatalogService
-from app.services.waiting_session import WaitingSessionService
 from scripts.seed_dev_users import DEV_USERS
 from scripts.seed_services import DATA_PATH
 
@@ -72,7 +71,6 @@ async def clear_database(db) -> None:
         "checkpoints",
         "conversation_threads",
         "conversations",
-        "message_inbox",
         "proposals",
         "rate_limits",
         "refresh_tokens",
@@ -80,7 +78,6 @@ async def clear_database(db) -> None:
         LEDGER_COLLECTION,
         "services",
         "users",
-        "waiting_sessions",
     ]
     print("\n" + "=" * 60)
     print("BƯỚC 1: XOÁ SẠCH DỮ LIỆU CŨ")
@@ -143,26 +140,13 @@ async def create_blocking_appointment(db) -> datetime:
     return blocked_at
 
 
-async def dump_state(db, user: User) -> Dict[str, Any]:
-    """Trạng thái nghiệp vụ đọc lại từ Mongo — gói salon không giữ phiên /
-    đề xuất / lịch trong state của graph (docs/architech-agent.md luật 7, 8)."""
-    sessions = await WaitingSessionService(db).active(str(user.id), now=now_utc())
-    turn = await db["salon_turns"].find_one({"user_id": str(user.id)}, sort=[("asked_at", -1)])
-    latest_proposal = await ProposalService(db).latest(user, thread_id=turn["thread_id"]) if turn else None
+async def dump_state(db, user: User, thread_id: str | None) -> dict[str, Any]:
+    latest_proposal = await ProposalService(db).latest(user, thread_id=thread_id) if thread_id else None
     appointments = await AppointmentService(db).upcoming_for(user)
-    return {"sessions": sessions, "proposal": latest_proposal, "appointments": appointments}
+    return {"proposal": latest_proposal, "appointments": appointments}
 
 
-def print_state(state: Dict[str, Any]) -> None:
-    sessions = state["sessions"]
-    if sessions:
-        for agent, session in sessions.items():
-            print(f"     - phiên chờ [{agent}]: việc={session.task!r} "
-                  f"thiếu trường={session.question.fields!r} "
-                  f"hết hạn={to_local(session.expires_at).isoformat()}")
-    else:
-        print("     - phiên chờ      : không có")
-
+def print_state(state: dict[str, Any]) -> None:
     proposal = state["proposal"]
     if proposal is not None:
         print(f"     - đề xuất gần nhất: id={proposal.id} kind={proposal.kind} "
@@ -180,29 +164,21 @@ def print_state(state: Dict[str, Any]) -> None:
         print("     - lịch sắp tới   : chưa có")
 
 
-async def answer_source_of_latest_turn(db, user: User) -> Optional[str]:
-    """Nguồn của câu đáp lượt vừa chạy — đọc `salon_turns` (ledger mới,
-    `TurnLedger`), không suy đoán từ sự kiện Socket.IO."""
-    doc = await db[LEDGER_COLLECTION].find_one(
-        {"user_id": str(user.id)}, sort=[("asked_at", -1)]
-    )
-    return doc.get("answer_source") if doc else None
-
-
 async def execute_turn(turn_idx: int, db, user: User, description: str,
-                       question: "str | ButtonReply") -> Dict[str, Any]:
-    label = question.decision if isinstance(question, ButtonReply) else question
+                       question: "str | ResumeAction", *, thread_id=None, interrupt_id=None) -> dict[str, Any]:
+    label = question.action if isinstance(question, ResumeAction) else question
     print("\n" + "#" * 70)
     print(f"LƯỢT {turn_idx}: {description}")
     print(f"Khách: {label!r}")
     print("-" * 70)
 
-    tools_called: List[Dict[str, Any]] = []
-    final_complete: Dict[str, Any] = {}
-    error_event: Optional[Dict[str, Any]] = None
+    tools_called: list[dict[str, Any]] = []
+    final_complete: dict[str, Any] = {}
+    error_event: Optional[dict[str, Any]] = None
 
     started = time.monotonic()
-    async for event in run_turn(db, user, question, client_message_id=uuid4().hex):
+    async for event in run_turn(db, user, question, client_message_id=uuid4().hex,
+                                thread_id=thread_id, interrupt_id=interrupt_id):
         if event.type == "tool_started":
             print(f"  [TOOL BẮT ĐẦU] {event.data.get('name')} — {event.data.get('label')}")
             tools_called.append({"name": event.data.get("name")})
@@ -215,8 +191,11 @@ async def execute_turn(turn_idx: int, db, user: User, description: str,
             print(f"  [LỖI] {event.data}")
     elapsed = time.monotonic() - started
 
-    source = await answer_source_of_latest_turn(db, user)
-    state = await dump_state(db, user)
+    thread_id = final_complete.get("thread_id", thread_id)
+    turn_id = final_complete.get("turn_id")
+    row = await db.salon_turns.find_one({"user_id": str(user.id), "thread_id": thread_id, "turn_id": turn_id})
+    source = (row or {}).get("answer_source")
+    state = await dump_state(db, user, thread_id)
 
     answer = final_complete.get("answer", "")
     proposal_payload = final_complete.get("proposal")
@@ -229,6 +208,7 @@ async def execute_turn(turn_idx: int, db, user: User, description: str,
 
     return {
         "turn": turn_idx, "tools": tools_called, "answer": answer, "source": source,
+        "thread_id": thread_id, "turn_id": turn_id, "interrupt": final_complete.get("interrupt"),
         "elapsed": elapsed, "proposal": proposal_payload, "error": error_event,
     }
 
@@ -237,7 +217,7 @@ async def execute_turn(turn_idx: int, db, user: User, description: str,
 # Kịch bản B — giữ DB, khách mới
 # ---------------------------------------------------------------------------
 
-PICK_OPTION = "<pick an option of the open booking session>"  # sentinel for turns 4, 8
+PICK_OPTION = "<pick a verified free slot>"  # sentinel for turns 4, 8
 
 
 def _as_utc(dt: datetime) -> datetime:
@@ -268,7 +248,7 @@ async def pick_taken_starts(db, *, exclude_user_id: str) -> Optional[tuple[datet
         },
         sort=[("start_at", 1)],
     )
-    distinct: List[datetime] = []
+    distinct: list[datetime] = []
     async for doc in cursor:
         start = _as_utc(doc["start_at"])
         if start not in distinct:
@@ -280,14 +260,13 @@ async def pick_taken_starts(db, *, exclude_user_id: str) -> Optional[tuple[datet
     return distinct[0], distinct[1]
 
 
-async def pick_session_option(db, *, user_id: str) -> Optional[datetime]:
-    """Lựa chọn đầu tiên của phiên chờ Đặt lịch đang mở của khách; `None` nếu
-    không có phiên hoặc phiên không còn lựa chọn nào."""
-    sessions = await WaitingSessionService(db).active(user_id, now=now_utc())
-    session = sessions.get("appointment")
-    if session is None or not session.question.options:
-        return None
-    return _as_utc(datetime.fromisoformat(session.question.options[0].iso))
+async def offered_slot(db, *, user_id: str, thread_id: str, turn_id: str) -> Optional[datetime]:
+    """First verified free slot observed in this scenario's original availability turn."""
+    row = await db.salon_turns.find_one({"user_id": user_id, "thread_id": thread_id, "turn_id": turn_id})
+    for fact in (row or {}).get("facts", []):
+        if fact.get("kind") == "time" and fact.get("role") == "free":
+            return _as_utc(datetime.fromisoformat(fact["moment"]["iso"]))
+    return None
 
 
 def keep_db_turns(first_taken: datetime, second_taken: datetime) -> list[tuple]:
@@ -356,27 +335,32 @@ async def main(keep_db: bool = False) -> None:
         turns = scenario_a_turns(blocked_at)
     print(f"\nBắt đầu {len(turns)} lượt với khách: {user.full_name} ({user.phone})")
 
-    results: List[Dict[str, Any]] = []
-    proposal_id: Optional[str] = None
+    results: list[dict[str, Any]] = []
+    thread_id = interrupt_id = None
 
     for turn_idx, description, text in turns:
         if text is None:
-            if proposal_id is None:
+            if interrupt_id is None:
                 print(f"\n  [BỎ QUA] lượt {turn_idx}: chưa có đề xuất đang chờ để bấm Đồng ý.")
                 continue
-            question: "str | ButtonReply" = ButtonReply(proposal_id=proposal_id, decision="yes")
+            question: str | ResumeAction = ResumeAction("approve")
         elif text == PICK_OPTION:
-            option = await pick_session_option(db, user_id=str(user.id))
+            availability = next(r for r in results if r["turn"] == (2 if turn_idx == 4 else 7))
+            option = await offered_slot(db, user_id=str(user.id), thread_id=thread_id,
+                                        turn_id=availability["turn_id"])
             if option is None:
                 print(f"\n  [DỪNG] lượt {turn_idx}: phiên chờ không có lựa chọn.")
                 break
             question = f"{customer_clock_phrase(option)} đi em"
         else:
             question = text
-        result = await execute_turn(turn_idx, db, user, description, question)
+        result = await execute_turn(turn_idx, db, user, description, question,
+                                    thread_id=thread_id, interrupt_id=interrupt_id)
         results.append(result)
-        if result["proposal"]:
-            proposal_id = result["proposal"]["id"]
+        if result["error"]:
+            break
+        thread_id = result["thread_id"]
+        interrupt_id = (result["interrupt"] or {}).get("id")
         await asyncio.sleep(1)  # giãn nhẹ giữa các lượt (tránh dồn trace Langfuse)
 
     client.close()
@@ -397,7 +381,7 @@ async def main(keep_db: bool = False) -> None:
         print("\nKhông lượt nào trả về error.")
 
 
-def scenario_a_turns(blocked_at: datetime) -> List[tuple]:
+def scenario_a_turns(blocked_at: datetime) -> list[tuple]:
     """Kịch bản A (xoá DB): 10 lượt của Cô Lan. `None` = bấm nút Đồng ý."""
     return [
         (1, "Chào hỏi mở đầu.", "Chào em, chị mới qua tiệm lần đầu nè"),

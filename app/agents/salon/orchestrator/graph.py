@@ -96,8 +96,7 @@ def build_salon_graph(db: AsyncIOMotorDatabase, user: User, holder: SnapshotHold
             "approve": "Đồng ý", "reject": "Từ chối", "change_time": "Chọn giờ khác"}[action]
         opener = HumanMessage(message, id=f"turn-{ctx.turn_id}",
                               additional_kwargs={BUTTON_MARK: True} if button else {})
-        return {"turn_facts": [], "failed_calls": [], "proposals_created": 0, "decide_calls": 0,
-                "guard_rewrites": 0, "announced_turn_ids": [], "booking_commit_result": None,
+        return {"guard_rewrites": 0, "booking_commit_result": None,
                 "booking_control_result": None, "booking_committed_turn_id": None, "pending_outcome": None,
                 **restored, "booking_intent": BookingIntentController.start_turn(intent, ctx.asked_at),
                 "pending_decided": bool((restored.get("booking_control_result") or {}).get("decision")),

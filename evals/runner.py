@@ -11,12 +11,14 @@ import time
 from dataclasses import dataclass, field
 from datetime import date, datetime
 from typing import Any, AsyncIterator, Callable, Optional
+from uuid import uuid4
 
 from bson import ObjectId
 from motor.motor_asyncio import AsyncIOMotorDatabase
 
+from app.agents.checkpoint import get_checkpointer
+from app.agents.salon import ResumeAction, run_turn
 from app.agents.salon.turn.ledger import LEDGER_COLLECTION
-from app.agents.salon.turn.run import ButtonReply
 from app.core.clock import TZ, now_utc, to_local
 from app.core.config import settings
 from app.infrastructure.database import ensure_indexes
@@ -34,14 +36,14 @@ from scripts.seed_services import DATA_PATH
 # tiệm phục vụ từng khách một, lịch của kịch bản trước sẽ chặn giờ kịch bản sau.
 EVAL_COLLECTIONS = (
     "appointments", "checkpoint_writes", "checkpoints", "conversation_threads",
-    "conversations", "message_inbox", "proposals", "rate_limits", "refresh_tokens",
-    "salon_memories", LEDGER_COLLECTION, "services", "users", "waiting_sessions",
+    "conversations", "proposals", "rate_limits", "refresh_tokens",
+    "salon_memories", LEDGER_COLLECTION, "services", "users",
 )
 CUSTOMER_PHONE = "0911000001"
 OTHER_PHONE = "0911000002"
 EVAL_PASSWORD = "eval-Password-1"
 
-TurnFn = Callable[[AsyncIOMotorDatabase, User, Any], AsyncIterator[Any]]
+TurnFn = Callable[..., AsyncIterator[Any]]
 
 
 @dataclass
@@ -153,9 +155,9 @@ def _hhmm(moment: datetime) -> str:
 
 
 async def _snapshot(db: AsyncIOMotorDatabase, user_id: str, since: datetime,
-                    record: TurnRecord) -> None:
+                    record: TurnRecord, *, thread_id: str | None, turn_id: str | None) -> None:
     ledger = await db[LEDGER_COLLECTION].find_one(
-        {"user_id": user_id, "asked_at": {"$gte": since}}, sort=[("asked_at", -1)])
+        {"user_id": user_id, "thread_id": thread_id, "turn_id": turn_id})
     if ledger and ledger.get("thread_id"):
         scope = {"user_id": user_id, "thread_id": ledger["thread_id"]}
         names = await _service_names(db)
@@ -168,10 +170,12 @@ async def _snapshot(db: AsyncIOMotorDatabase, user_id: str, since: datetime,
     async for doc in db["appointments"].find({"user_id": user_id, "status": "booked"},
                                              sort=[("start_at", 1)]):
         record.booked.append(_hhmm(doc["start_at"]))
-    now = now_utc()
-    async for doc in db["waiting_sessions"].find(
-            {"user_id": user_id, "status": "waiting", "expires_at": {"$gt": now}}):
-        record.waiting.append(doc["agent"])
+    if ledger:
+        checkpoint = await get_checkpointer().aget_tuple({"configurable": {"thread_id": thread_id}})
+        values = checkpoint.checkpoint["channel_values"] if checkpoint else {}
+        intent = values.get("booking_intent") or {}
+        if values.get("turn_id") == turn_id:
+            record.booking_asks = list(intent.get("asks", []))
     user_doc = await db["users"].find_one({"_id": ObjectId(user_id)}, {"self_address": 1})
     record.self_address = (user_doc or {}).get("self_address")
     record.source = ledger.get("answer_source") if ledger else None
@@ -180,49 +184,45 @@ async def _snapshot(db: AsyncIOMotorDatabase, user_id: str, since: datetime,
 async def run_scenario(db: AsyncIOMotorDatabase, scenario: Scenario, *,
                        turn_fn: Optional[TurnFn] = None,
                        today: Optional[date] = None) -> ScenarioRun:
-    if turn_fn is None:
-        from uuid import uuid4
-
-        from app.agents.salon import run_turn
-
-        def turn_fn(db, user, question):
-            return run_turn(db, user, question, client_message_id=uuid4().hex)
+    turn_fn = turn_fn or run_turn
     today = today or to_local(now_utc()).date()
     user = await prepare(db, scenario, today)
     ctx = await check_context(db, today)
     run = ScenarioRun(scenario_id=scenario.id, today=today)
     user_id = str(user.id)
 
-    proposal_id = None
+    thread_id = interrupt_id = None
     for turn in scenario.turns:
         if turn.say is not None:
             question: Any = turn.say
             action = turn.say
         else:
             action = f"[nút {turn.press}]"
-            if proposal_id is None:
+            if interrupt_id is None:
                 record = TurnRecord(action=action, error="không có đề xuất chờ để bấm nút")
                 run.turns.append(TurnResult(record, check_turn(record, turn.expect, ctx)))
                 continue
-            question = ButtonReply(proposal_id=proposal_id, decision=turn.press)
+            question = ResumeAction("approve" if turn.press == "yes" else "reject")
 
         record = TurnRecord(action=action)
-        proposal_id = None
+        turn_id = None
         since = now_utc()
         since = since.replace(microsecond=since.microsecond // 1000 * 1000)  # Mongo lưu tới ms
         started = time.monotonic()
         try:
-            async for event in turn_fn(db, user, question):
+            async for event in turn_fn(db, user, question, client_message_id=uuid4().hex,
+                                       thread_id=thread_id, interrupt_id=interrupt_id):
                 if event.type == "tool_started":
                     record.tools.append(event.data.get("name", ""))
                 elif event.type == "complete":
                     record.answer = event.data.get("answer") or ""
-                    proposal_id = (event.data.get("proposal") or {}).get("id")
+                    thread_id, turn_id = event.data["thread_id"], event.data["turn_id"]
+                    interrupt_id = (event.data.get("interrupt") or {}).get("id")
                 elif event.type == "error":
                     record.error = str(event.data.get("message") or event.data)
         except Exception as exc:          # một lượt hỏng không được làm hỏng cả lần chạy
             record.error = f"{type(exc).__name__}: {exc}"
         record.seconds = time.monotonic() - started
-        await _snapshot(db, user_id, since, record)
+        await _snapshot(db, user_id, since, record, thread_id=thread_id, turn_id=turn_id)
         run.turns.append(TurnResult(record, check_turn(record, turn.expect, ctx)))
     return run

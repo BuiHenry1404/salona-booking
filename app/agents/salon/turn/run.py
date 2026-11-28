@@ -34,11 +34,7 @@ from app.agents.salon.orchestrator.middleware.turns import (
     clean_model_output,
     has_calls,
 )
-from app.agents.salon.orchestrator.state import (
-    SalonContext,
-    SalonGraphState,
-    read_facts,
-)
+from app.agents.salon.orchestrator.state import SalonContext, SalonGraphState
 from app.agents.salon.shared.context import SnapshotHolder
 from app.agents.salon.shared.schemas import PendingOutcome, TurnFact
 from app.agents.salon.turn.events import AgentEvent, current_interrupt, tool_event
@@ -189,7 +185,7 @@ def _final_answer(turn: _Turn, state: dict, opener: HumanMessage) -> _Answer | N
         return None
     code = reply.additional_kwargs.get("salon_source") == "code"
     same = _same_turn(state, turn.turn_id)
-    facts = read_facts(state) + artifact_facts(current_artifacts(segment, turn.turn_id)) if same else []
+    facts = artifact_facts(current_artifacts(segment, turn.turn_id)) if same else []
     ended_by: EndedBy = "fallback" if code else "answer"
     if turn.kind == "button":
         status = (state.get("booking_control_result") or {}).get("status")
@@ -273,10 +269,16 @@ async def _current_input(turn: _Turn, record: dict, context: SalonContext):
         target = (prior or {}).get("execution_proposal_id")
         own_execution = prior_id == turn.turn_id and lost_gate == record.get("execution_interrupt_id")
         recover = text and lost_gate and (expected is None or expected == lost_gate or own_execution)
-        bootstrap = legacy and not expected and not snapshot.next and not snapshot.values
-        if bootstrap:
-            named = await ProposalService(turn.db).get(turn.user, legacy, thread_id=turn.thread_id)
-            bootstrap = named and named.status == "pending"
+        bootstrap = False
+        if not current and not expected and not lost_gate and (text or legacy):
+            candidate = await ProposalService(turn.db).repo.outstanding(
+                str(turn.user.id), thread_id=turn.thread_id)
+            # Old checkpoints may contain visible history. Only the scoped DB row
+            # can establish an unbound legacy gate for a fresh typed request.
+            if candidate and candidate.status == "pending":
+                bootstrap = (str(candidate.id) == legacy if legacy else candidate.assembly_key is None)
+                if bootstrap:
+                    target = str(candidate.id)
         if recover or bootstrap:
             if recover:
                 expected = lost_gate
@@ -284,7 +286,7 @@ async def _current_input(turn: _Turn, record: dict, context: SalonContext):
                 await turn.agent.ainvoke({"prepare_only": True}, turn.config, context=context)
                 snapshot = await turn.agent.aget_state(turn.config)
                 current = current_interrupt(snapshot)
-            if recover and current and current["value"]["proposal_id"] != target:
+            if current and current["value"]["proposal_id"] != target:
                 raise _Rejected("stale")
         elif expected and not (current and current["id"] == record.get("execution_interrupt_id")
                                and current["value"]["proposal_id"] == record.get("execution_proposal_id")):
@@ -496,7 +498,7 @@ async def _supersede(thread_id: str, running: _Running, *, recovery: bool):
 
 def _build_turn(db, user, ledger, record):
     turn_id, thread_id, asked_at = record["turn_id"], record["thread_id"], record["asked_at"]
-    holder = SnapshotHolder(db, user, asked_at=asked_at, thread_id=thread_id, services=ledger, turn_id=turn_id)
+    holder = SnapshotHolder(db, user, asked_at=asked_at, thread_id=thread_id)
     agent = build_salon_graph(db, user, holder)
     metadata = get_trace_metadata(user_id=str(user.id), conversation_id=thread_id)
     return _Turn(db, user, turn_id, thread_id, asked_at, record["kind"], ledger, holder, agent, {

@@ -38,7 +38,7 @@ async def harness(test_db, monkeypatch):
         at = now_utc() + timedelta(seconds=1)
         ctx = SalonContext(str(user.id), turn_id, THREAD_ID, at, question, None)
         await ledger.start(turn_id=turn_id, user_id=ctx.user_id, thread_id=THREAD_ID, asked_at=at, kind=kind)
-        holder = SnapshotHolder(test_db, user, asked_at=at, thread_id=THREAD_ID, services=ledger, turn_id=turn_id)
+        holder = SnapshotHolder(test_db, user, asked_at=at, thread_id=THREAD_ID)
         graph = build_salon_graph(test_db, user, holder)
         return graph, ctx
 
@@ -266,7 +266,7 @@ async def test_exact_button_retry_renders_committed_receipt_after_lost_checkpoin
     gate = await prepare(build)
     graph, ctx = await build("decision-retry", kind="button")
     ledger = TurnLedger(test_db)
-    holder = SnapshotHolder(test_db, user, asked_at=ctx.asked_at, thread_id=THREAD_ID, services=ledger)
+    holder = SnapshotHolder(test_db, user, asked_at=ctx.asked_at, thread_id=THREAD_ID)
     await decide_and_advance({}, proposal_id=str(row.id), label="approve", change=None, db=test_db,
                              user=user, thread_id=THREAD_ID, holder=holder, asked_at=ctx.asked_at,
                              ledger=ledger, turn_id=ctx.turn_id)
@@ -316,7 +316,7 @@ async def test_blocked_queue_expires_or_advances_at_the_gate(test_db, harness, a
     user, model, build = harness
     await seed_services(test_db)
     graph, ctx = await build("seed-queue")
-    holder = SnapshotHolder(test_db, user, asked_at=ctx.asked_at, thread_id=THREAD_ID, services=TurnLedger(test_db))
+    holder = SnapshotHolder(test_db, user, asked_at=ctx.asked_at, thread_id=THREAD_ID)
     intent = active(request("first", 10), request("second", 14))
     patch = await prepare_proposal(intent, db=test_db, user=user, thread_id=THREAD_ID, holder=holder, asked_at=ctx.asked_at)
     await graph.aupdate_state(CONFIG, patch, as_node="orchestrator")
@@ -368,8 +368,8 @@ async def test_entry_resets_prior_turn(harness):
     await graph.aupdate_state(CONFIG, stale, as_node="orchestrator")
     model.replies.append(outcome())
     value = await graph.ainvoke({}, CONFIG, context=ctx)
-    assert value["turn_facts"] == value["failed_calls"] == []
-    assert value["proposals_created"] == value["guard_rewrites"] == value["decide_calls"] == 0
+    assert {"turn_facts", "failed_calls", "proposals_created", "decide_calls"}.isdisjoint(value)
+    assert value["guard_rewrites"] == 0
     assert value["booking_control_result"] is value["pending_outcome"] is None
     assert value["pending_decided"] is False and value["turn_kind"] == "typed"
     assert value["booking_committed_turn_id"] == value["turn_id"] == ctx.turn_id
@@ -417,7 +417,7 @@ async def test_old_decision_receipt_cannot_decide_a_different_live_proposal(test
     first = await _pending(test_db, user)
     graph, ctx = await build("existing-decision", kind="button")
     ledger = TurnLedger(test_db)
-    holder = SnapshotHolder(test_db, user, asked_at=ctx.asked_at, thread_id=THREAD_ID, services=ledger)
+    holder = SnapshotHolder(test_db, user, asked_at=ctx.asked_at, thread_id=THREAD_ID)
     await decide_and_advance({}, proposal_id=str(first.id), label="reject", change=None, db=test_db,
                              user=user, thread_id=THREAD_ID, holder=holder, asked_at=ctx.asked_at,
                              ledger=ledger, turn_id=ctx.turn_id)
@@ -518,7 +518,7 @@ async def test_fresh_button_on_closed_proposal_ends_without_adopting_replacement
     user, model, build = harness
     await seed_services(test_db)
     graph, ctx = await build("park-queue")
-    holder = SnapshotHolder(test_db, user, asked_at=ctx.asked_at, thread_id=THREAD_ID, services=TurnLedger(test_db))
+    holder = SnapshotHolder(test_db, user, asked_at=ctx.asked_at, thread_id=THREAD_ID)
     first = await prepare_proposal(active(request("first", 10), request("queued", 14)), db=test_db, user=user,
                                    thread_id=THREAD_ID, holder=holder, asked_at=ctx.asked_at)
     await graph.aupdate_state(CONFIG, first, as_node="orchestrator")

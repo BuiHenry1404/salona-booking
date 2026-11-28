@@ -25,49 +25,23 @@ from app.agents.salon.orchestrator.middleware.tool_rules import ToolRulesMiddlew
 from app.agents.salon.orchestrator.state import SalonContext, SalonState
 from app.agents.salon.orchestrator.tools import CONTROL_TOOLS, make_orchestrator_tools
 from app.agents.salon.shared.context import SnapshotHolder
-from app.agents.salon.shared.schemas import AgentStatusFact, ServiceFact
 from app.agents.salon.turn.ledger import TurnLedger
 from app.core.clock import now_utc
-from app.models.waiting_session import SessionOption, SessionQuestion, WaitingSession
 from app.repositories.user import UserRepository
 from app.services.appointment import AppointmentService
 from app.services.proposal import ProposalService
-from app.services.waiting_session import WaitingSessionService
 from tests.fakes import scripted, tool_call
+from tests.proposal_fixtures import prepare_proposal
 from tests.salon.subagents import (
     a_user,
     default_hours,
-    moment,
     result,
     seed_services,
     tomorrow_at,
     use_model,
 )
-from tests.proposal_fixtures import prepare_proposal
 
 THREAD_ID = "thread-1"
-
-
-class Ledger:
-    """`LedgerReader` giả: dịch vụ đã nhận ra ở lượt trước tuỳ test."""
-
-    def __init__(self, known: list[ServiceFact] | None = None) -> None:
-        self.known = known or []
-
-    async def service_facts(self, *, thread_id: str):
-        return list(self.known)
-
-    async def unannounced(self, user_id: str, *, now, exclude_turn_id=None):
-        return None
-
-
-def _service_fact(service_id: str = "toc-nhuom") -> ServiceFact:
-    return ServiceFact(service_id=service_id, name="Nhuộm", price_min=350000, price_max=700000,
-                       duration_minutes=120, identified=True)
-
-
-def _status(status: str) -> dict:
-    return AgentStatusFact(agent="service", status=status).model_dump(mode="json")
 
 
 def _context(user, *, asked_at, turn_id="turn-1", question="") -> SalonContext:
@@ -75,16 +49,6 @@ def _context(user, *, asked_at, turn_id="turn-1", question="") -> SalonContext:
                         asked_at=asked_at, question=question, preset=None)
 
 
-async def _open_session(db, user, *, agent="appointment", asked_minutes_ago=0, memory=None):
-    asked = now_utc() - timedelta(minutes=asked_minutes_ago)
-    await WaitingSessionService(db).open(WaitingSession(
-        user_id=str(user.id), agent=agent, task="Book tomorrow",
-        memory=memory if memory is not None else {},
-        question=SessionQuestion(field="time", options=[
-            SessionOption(**moment(tomorrow_at(16))),
-        ], text="16:00?"),
-        asked_at=asked, expires_at=asked + timedelta(minutes=10), opened_turn_id="turn-0",
-    ))
 
 
 async def _pending(db, user, *, hour=15, service_ids=None):
@@ -117,12 +81,10 @@ async def test_orchestrator_tool_schemas_do_not_change_between_turns(test_db):
     busy = await a_user(test_db)
     await AppointmentService(test_db).create(busy, tomorrow_at(10), None, service_ids=["blk-60"])
     await _pending(test_db, busy, service_ids=["toc-nhuom"])
-    holder_a = SnapshotHolder(test_db, busy, asked_at=now_utc(), thread_id=THREAD_ID,
-                              services=Ledger([_service_fact()]))
+    holder_a = SnapshotHolder(test_db, busy, asked_at=now_utc(), thread_id=THREAD_ID)
     # Lượt B: khách khác, không lịch, không đề xuất.
     quiet = await a_user(test_db, phone="0987654321", name="Chú Ba")
-    holder_b = SnapshotHolder(test_db, quiet, asked_at=now_utc(), thread_id=THREAD_ID,
-                              services=Ledger())
+    holder_b = SnapshotHolder(test_db, quiet, asked_at=now_utc(), thread_id=THREAD_ID)
     snap_a, snap_b = await holder_a.current(), await holder_b.current()
     assert snap_a.pending is not None and snap_b.pending is None
     assert snap_a.upcoming and not snap_b.upcoming
@@ -176,12 +138,12 @@ _RULES = [
     ("decide_twice_in_round", "decide_pending", _DECIDE,
      {"pending": True, "round": (["decide_pending", "decide_pending"], 1)}, "already_decided"),
     # 6 — gọi lại agent đã failed tối đa một lần
-    ("retry_once_allowed", "shop_info_task", _SHOP, {"state": {"failed_calls": ["shop_info"]}},
+    ("retry_once_allowed", "shop_info_task", _SHOP, {"failures": ["shop_info"]},
      None),
     ("retry_exhausted", "shop_info_task", _SHOP,
-     {"state": {"failed_calls": ["shop_info", "shop_info"]}}, "retry_exhausted"),
+     {"failures": ["shop_info", "shop_info"]}, "retry_exhausted"),
     ("other_agent_failed_twice", "appointment_task", _APPT,
-     {"state": {"failed_calls": ["shop_info", "shop_info"]}}, None),
+     {"failures": ["shop_info", "shop_info"]}, None),
     # 7 — hai call cùng một agent con trong một vòng
     ("same_agent_twice_in_round", "shop_info_task", _SHOP,
      {"round": (["shop_info_task", "shop_info_task"], 1)}, "same_agent_twice_in_round"),
@@ -201,12 +163,8 @@ async def _request(db, user, tool_name, args, setup) -> tuple[ToolCallRequest, S
     if "upcoming_services" in setup:
         await AppointmentService(db).create(user, tomorrow_at(10), None,
                                             service_ids=setup["upcoming_services"])
-    if "session" in setup:
-        agent, minutes_ago, memory = setup["session"]
-        await _open_session(db, user, agent=agent, asked_minutes_ago=minutes_ago, memory=memory)
     asked_at = now_utc() + timedelta(seconds=5)
-    holder = SnapshotHolder(db, user, asked_at=asked_at, thread_id=THREAD_ID,
-                            services=Ledger(setup.get("known")))
+    holder = SnapshotHolder(db, user, asked_at=asked_at, thread_id=THREAD_ID)
     tools = {tool.name: tool for tool in make_orchestrator_tools(db, user, holder)}
 
     call_id = uuid.uuid4().hex
@@ -218,6 +176,9 @@ async def _request(db, user, tool_name, args, setup) -> tuple[ToolCallRequest, S
                       "type": "tool_call"})
     state = {"messages": [HumanMessage("x"), AIMessage(content="", tool_calls=calls)],
              **setup.get("state", {})}
+    for name in setup.get("failures", []):
+        state["messages"].insert(0, ToolMessage("failed", name=f"{name}_task", status="error",
+            tool_call_id=uuid.uuid4().hex, artifact={"turn_id": "turn-1"}))
     runtime = ToolRuntime(state=state, context=_context(user, asked_at=asked_at), config={},
                           stream_writer=lambda _: None, tool_call_id=call_id, store=None)
     request = ToolCallRequest(tool_call=calls[index], tool=tools[tool_name], state=state,
@@ -260,8 +221,7 @@ async def test_tool_rules_table(test_db, tool_name, args, setup, expected):
 
 async def test_unknown_tool_name_is_left_to_the_tool_node(test_db):
     user = await a_user(test_db)
-    holder = SnapshotHolder(test_db, user, asked_at=now_utc(), thread_id=THREAD_ID,
-                            services=Ledger())
+    holder = SnapshotHolder(test_db, user, asked_at=now_utc(), thread_id=THREAD_ID)
     call = {"name": "create_appointment", "args": {"x": 1}, "id": "c1", "type": "tool_call"}
     state = {"messages": [AIMessage(content="", tool_calls=[call])]}
     runtime = ToolRuntime(state=state, context=_context(user, asked_at=now_utc()), config={},
@@ -281,14 +241,14 @@ async def test_unknown_tool_name_is_left_to_the_tool_node(test_db):
 # ---------------------------------------------------------------------------
 
 
-async def _orchestrator_turn(db, user, model, *, question, known=None, initial_state=None, holder=None):
+async def _orchestrator_turn(db, user, model, *, question, initial_state=None, holder=None):
     """Một lượt Orchestrator tối giản: tool thật + ToolRulesMiddleware."""
     asked_at = now_utc() + timedelta(seconds=5)
     turn_id = uuid.uuid4().hex
     ledger = TurnLedger(db)
     await ledger.start(turn_id=turn_id, user_id=str(user.id), thread_id=THREAD_ID,
                        asked_at=asked_at, kind="typed")
-    holder = holder or SnapshotHolder(db, user, asked_at=asked_at, thread_id=THREAD_ID, services=Ledger(known))
+    holder = holder or SnapshotHolder(db, user, asked_at=asked_at, thread_id=THREAD_ID)
     before = await holder.current()
     agent = create_agent(
         model=model, tools=make_orchestrator_tools(db, user, holder),
@@ -325,11 +285,6 @@ async def test_decide_pending_records_decision_and_blocks_a_second_call(test_db)
     assert state["pending_decided"] is True
     assert state["pending_outcome"]["outcome"] == "approved"
     assert state["pending_outcome"]["proposal_id"] == before.pending.id
-    assert state["decide_calls"] == 1
-    assert state["turn_facts"] == [{
-        "kind": "decision", "outcome": "approved", "proposal_kind": "book",
-        "at": before.pending.at.model_dump(), "error": None,
-    }]
     record = await ledger.record(turn_id)
     assert record.decision is not None and record.decision.outcome == "approved"
     # Bối cảnh đọc lại sau khi DB đổi — không còn đề xuất chờ.
@@ -346,16 +301,17 @@ async def test_decide_pending_runs_veto_with_next_requests_protected(
         test_db, question, next_requests, outcome):
     await default_hours(test_db)
     user = await a_user(test_db)
-    await _pending(test_db, user, hour=15)
-    await _open_session(test_db, user, memory={
-        "next_requests": [moment(tomorrow_at(hour)) for hour in next_requests],
-    })
+    from tests.salon.booking.test_lifecycle import active, prepare, request
+
+    await seed_services(test_db)
+    holder = SnapshotHolder(test_db, user, thread_id=THREAD_ID, asked_at=now_utc())
+    intent = active(request("first", 15), *(request(f"queued-{h}", h) for h in next_requests))
+    patch = await prepare(intent, {"db": test_db, "user": user, "thread_id": THREAD_ID,
+                                   "asked_at": now_utc(), "holder": holder})
     model = scripted([tool_call("decide_pending", _DECIDE), AIMessage(content="Dạ")])
 
-    state, *_ = await _orchestrator_turn(test_db, user, model, question=question)
-
+    state, *_ = await _orchestrator_turn(test_db, user, model, question=question, initial_state=patch)
     assert state["pending_outcome"]["outcome"] == outcome
-    assert [fact["outcome"] for fact in state["turn_facts"]] == [outcome]
 
 
 async def test_decide_pending_refused_by_veto_records_nothing(test_db):
@@ -456,7 +412,7 @@ async def test_typed_stale_and_conflict_persist_error_state(test_db, stale):
     user = await a_user(test_db)
     proposal = await _pending(test_db, user)
     holder = SnapshotHolder(test_db, user, asked_at=now_utc() + timedelta(seconds=5),
-                            thread_id=THREAD_ID, services=Ledger())
+                            thread_id=THREAD_ID)
     assert (await holder.current()).pending.id == str(proposal.id)
     initial = {}
     if stale:

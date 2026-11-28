@@ -59,7 +59,7 @@ async def reply_inputs_for(db, holder, state, context):
     snapshot = await holder.current()
     live = await ProposalRepository(db).outstanding(context.user_id, thread_id=context.thread_id)
     pending = pending_view(live) if live and live.status == "pending" and live.expires_at > now_utc() else None
-    snapshot = snapshot.model_copy(update={"pending": pending, "unannounced": None, "sessions": {}})
+    snapshot = snapshot.model_copy(update={"pending": pending})
     facts = artifact_facts(current_artifacts(messages, turn_id))
     commit = state.get("booking_commit_result") or {}
     if pending and pending.id == commit.get("proposal_id"):

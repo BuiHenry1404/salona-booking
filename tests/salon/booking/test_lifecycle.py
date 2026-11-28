@@ -31,7 +31,7 @@ async def scope(test_db):
     await seed_services(test_db)
     user = await a_user(test_db)
     asked_at = now_utc() + timedelta(seconds=2)
-    holder = SnapshotHolder(test_db, user, thread_id="main", asked_at=asked_at, services=TurnLedger(test_db))
+    holder = SnapshotHolder(test_db, user, thread_id="main", asked_at=asked_at)
     return {"db": test_db, "user": user, "thread_id": "main", "asked_at": asked_at, "holder": holder}
 
 

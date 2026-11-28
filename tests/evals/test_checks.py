@@ -46,10 +46,10 @@ def test_proposal_matches_day_time_and_services():
 
 def test_no_proposal_booked_waiting_and_asks():
     record = TurnRecord(action="a", answer="Dạ anh chị muốn mấy giờ ạ?",
-                        booked=["2026-11-22T16:00"], waiting=["appointment"])
+                        booked=["2026-11-22T16:00"], booking_asks=["time"])
     expect = TurnExpect.model_validate({
         "no_proposal": True, "booked": {"day": {"offset": 1}, "time": "16:00"},
-        "waiting": "appointment", "asks": True})
+        "booking_ask": "time", "asks": True})
     checks = check_turn(record, expect, CTX)
     assert all(c.passed for c in checks), [c for c in checks if not c.passed]
 

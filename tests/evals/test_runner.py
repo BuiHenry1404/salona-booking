@@ -6,7 +6,7 @@ from bson import ObjectId
 
 from app.agents.salon.turn.events import AgentEvent
 from app.agents.salon.turn.ledger import LEDGER_COLLECTION
-from app.agents.salon.turn.run import ButtonReply
+from app.agents.salon.turn.run import ResumeAction
 from app.core.clock import TZ, now_utc, to_local
 from evals.runner import run_scenario
 from evals.scenarios import Scenario
@@ -23,14 +23,14 @@ def _scenario(turns, blocked=None):
         "blocked": blocked or [], "turns": turns})
 
 
-async def fake_turn(db, user, question):
+async def fake_turn(db, user, question, **scope):
     user_id = str(user.id)
     yield AgentEvent("turn_started")
     payload = None
-    if isinstance(question, ButtonReply):
+    if isinstance(question, ResumeAction):
         proposal = await db["proposals"].find_one(
-            {"_id": ObjectId(question.proposal_id), "user_id": user_id, "thread_id": "eval"})
-        if question.decision == "yes":
+            {"_id": ObjectId(scope["interrupt_id"]), "user_id": user_id, "thread_id": "eval"})
+        if question.action == "approve":
             await db["appointments"].insert_one({
                 "user_id": user_id, "start_at": proposal["start_at"], "duration_minutes": 45,
                 "status": "booked", "slot_keys": [], "created_at": now_utc()})
@@ -45,8 +45,9 @@ async def fake_turn(db, user, question):
         payload = {"id": str(inserted.inserted_id)}
         answer, source = "Dạ em đề xuất sơn gel 4 giờ chiều mai, anh chị đồng ý không ạ?", "llm"
     await db[LEDGER_COLLECTION].insert_one(
-        {"user_id": user_id, "thread_id": "eval", "asked_at": now_utc(), "answer_source": source})
-    yield AgentEvent("complete", {"answer": answer, "proposal": payload})
+        {"user_id": user_id, "thread_id": "eval", "turn_id": scope["client_message_id"], "asked_at": now_utc(), "answer_source": source})
+    yield AgentEvent("complete", {"answer": answer, "proposal": payload, "interrupt": payload,
+                                  "thread_id": "eval", "turn_id": scope["client_message_id"]})
 
 
 async def test_run_scenario_records_turns_and_passes(test_db):
@@ -88,7 +89,7 @@ async def test_button_without_pending_proposal_is_an_error_not_a_crash(test_db):
 
 
 async def test_turn_exception_is_recorded(test_db):
-    async def broken(db, user, question):
+    async def broken(db, user, question, **scope):
         raise RuntimeError("azure down")
         yield  # pragma: no cover
 
@@ -102,8 +103,9 @@ CLOSED = (TODAY.weekday() + 3) % 7
 
 
 async def test_prepare_builds_own_appointments_closed_days_and_reads_state(test_db):
-    async def quiet(db, user, question):
-        yield AgentEvent("complete", {"answer": "Dạ chào anh chị ạ.", "proposal": None})
+    async def quiet(db, user, question, **scope):
+        yield AgentEvent("complete", {"answer": "Dạ chào anh chị ạ.", "proposal": None,
+                                     "thread_id": "eval", "turn_id": scope["client_message_id"]})
 
     scenario = Scenario.model_validate({
         "id": "own", "title": "t", "source": "s", "customer": {"full_name": "Trần Văn Hùng"},
@@ -132,8 +134,8 @@ async def test_unknown_own_service_is_a_scenario_error(test_db):
 
 
 async def test_eval_uses_the_proposal_from_the_active_thread(test_db):
-    async def with_other_thread(db, user, question):
-        async for event in fake_turn(db, user, question):
+    async def with_other_thread(db, user, question, **scope):
+        async for event in fake_turn(db, user, question, **scope):
             if event.type == "complete" and isinstance(question, str):
                 doc = await db.proposals.find_one({"user_id": str(user.id)})
                 doc.pop("_id")

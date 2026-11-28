@@ -23,18 +23,15 @@ from app.agents.salon.shared.schemas import (
     Moment,
     ServiceFact,
     TimeFact,
-    UnannouncedDecision,
 )
 from app.core.clock import TZ, now_utc, to_local
 from app.models.service import Service
 from app.models.user import User
-from app.models.waiting_session import SessionOption, SessionQuestion, WaitingSession
 from app.repositories.user import UserRepository
 from app.services.appointment import AppointmentService
 from app.services.proposal import ProposalService
 from app.services.service_catalog import ServiceCatalogService
 from app.services.shop import ShopService
-from app.services.waiting_session import WaitingSessionService
 from tests.proposal_fixtures import prepare_proposal
 
 HAIR = Service(id="toc-cat", category="toc", name="Cắt tóc", price_min=50000,
@@ -84,27 +81,11 @@ def _tomorrow_at(hour: int, minute: int = 0):
     return datetime(day.year, day.month, day.day, hour, minute, tzinfo=TZ)
 
 
-class _Ledger:
-    """`LedgerReader` giả — chỉ hai hàm `load_snapshot` cần, không chạm DB."""
-
-    def __init__(self, facts=None, unannounced=None):
-        self._facts = facts or []
-        self._unannounced = unannounced
-
-    async def service_facts(self, *, thread_id: str):
-        return self._facts
-
-    async def unannounced(self, user_id: str, *, now, exclude_turn_id=None):
-        return self._unannounced
-
-
-async def _snapshot(db, user, *, thread_id=None, services=None, asked_at=None):
+async def _snapshot(db, user, *, thread_id=None, asked_at=None):
     return await load_snapshot(
         db, user,
         asked_at=asked_at or now_utc(),
-        thread_id=thread_id or "context",
-        services=services or _Ledger(),
-    )
+        thread_id=thread_id or "context")
 
 
 # ---------------------------------------------------------------------------
@@ -312,14 +293,6 @@ async def test_times_in_context_block_use_vn_local_offset(test_db):
     appts = AppointmentService(test_db)
     await appts.create(user, _tomorrow_at(10), None, service_ids=[HAIR.id])
     await prepare_proposal(test_db, user, "book", _tomorrow_at(15), thread_id="context", service_ids=[HAIR.id])
-    waiting = WaitingSessionService(test_db)
-    now = now_utc()
-    question = SessionQuestion(field="time", options=[], text="Mấy giờ ạ?")
-    await waiting.open(WaitingSession(
-        user_id=str(user.id), agent="service", task="pick", memory={}, question=question,
-        asked_at=now, expires_at=now + timedelta(minutes=10), opened_turn_id="t1",
-    ))
-
     snapshot = await _snapshot(test_db, user)
     text = render_context(
         snapshot, audience="orchestrator", turn_facts=[], memory_text=None,
@@ -333,55 +306,17 @@ async def test_times_in_context_block_use_vn_local_offset(test_db):
     assert "Waiting sessions:" not in text
 
 
-def test_old_session_document_reads_as_one_field():
-    assert SessionQuestion.model_validate({"field": "time", "text": "x"}).fields == ["time"]
-
-
 async def test_context_omits_legacy_waiting_questions(test_db):
     user = await _make_user(test_db)
-    waiting = WaitingSessionService(test_db)
-    now = now_utc()
-    question = SessionQuestion(fields=["day", "time"], options=[], text="Ngày nào, mấy giờ ạ?")
-    await waiting.open(WaitingSession(
-        user_id=str(user.id), agent="appointment", task="book", memory={}, question=question,
-        asked_at=now, expires_at=now + timedelta(minutes=10), opened_turn_id="t1",
-    ))
-
+    # A malformed retired document must never be read as booking evidence.
+    await test_db.waiting_sessions.insert_one({"user_id": str(user.id), "status": "waiting",
+                                               "expires_at": now_utc() + timedelta(hours=1)})
     snapshot = await _snapshot(test_db, user)
     text = render_context(
         snapshot, audience="orchestrator", turn_facts=[], memory_text=None, now=now_utc(),
     )
 
     assert "fields=day,time" not in text
-    assert "Waiting sessions:" not in text
-
-
-async def test_snapshot_lists_only_active_sessions(test_db):
-    user = await _make_user(test_db)
-    waiting = WaitingSessionService(test_db)
-    now = now_utc()
-    question = SessionQuestion(field="time", options=[SessionOption(iso="x", spoken="3 giờ chiều")],
-                                text="Mấy giờ ạ?")
-    active = WaitingSession(
-        user_id=str(user.id), agent="appointment", task="book", memory={},
-        question=question, asked_at=now, expires_at=now + timedelta(minutes=10),
-        opened_turn_id="t1",
-    )
-    expired = WaitingSession(
-        user_id=str(user.id), agent="shop_info", task="hours", memory={},
-        question=question, asked_at=now - timedelta(minutes=20),
-        expires_at=now - timedelta(minutes=10), opened_turn_id="t2",
-    )
-    await waiting.open(active)
-    await waiting.open(expired)
-
-    snapshot = await _snapshot(test_db, user)
-
-    assert set(snapshot.sessions) == {"appointment"}
-    text = render_context(
-        snapshot, audience="orchestrator", turn_facts=[], memory_text=None,
-        now=now_utc(),
-    )
     assert "Waiting sessions:" not in text
 
 
@@ -392,8 +327,7 @@ async def test_holder_reloads_after_mark_stale(test_db):
     asked_at = now_utc()
 
     holder = SnapshotHolder(
-        test_db, user, asked_at=asked_at, thread_id="context", services=_Ledger(),
-    )
+        test_db, user, asked_at=asked_at, thread_id="context")
     before = await holder.current()
     assert before.pending is not None
     assert before.pending.id == str(proposal.id)
@@ -414,14 +348,12 @@ async def test_context_keeps_turn_facts_and_omits_historical_decisions_and_servi
     user = await _make_user(test_db)
     asked_at = now_utc()
     moment = Moment(iso=asked_at.isoformat(), spoken="9 giờ sáng")
-    ledger = _Ledger(
-        facts=[ServiceFact(service_id=NAIL.id, name=NAIL.name, price_min=NAIL.price_min,
-                            price_max=NAIL.price_max, duration_minutes=NAIL.duration_minutes)],
-        unannounced=UnannouncedDecision(
-            turn_id="t0", outcome="approved", proposal_kind="book", at=moment,
-        ),
-    )
-    snapshot = await _snapshot(test_db, user, services=ledger, asked_at=asked_at)
+    await test_db.salon_turns.insert_one({
+        "user_id": str(user.id), "thread_id": "context",
+        "facts": [ServiceFact(service_id=NAIL.id, name=NAIL.name, price_min=NAIL.price_min,
+                              price_max=NAIL.price_max, duration_minutes=NAIL.duration_minutes,
+                              identified=True).model_dump()]})
+    snapshot = await _snapshot(test_db, user, asked_at=asked_at)
 
     text = render_context(
         snapshot, audience="orchestrator",
@@ -444,34 +376,12 @@ def test_render_fact_service_includes_spoken_price():
     assert "price=100 đến 150 nghìn" in line
 
 
-async def test_holder_sees_a_session_opened_after_mark_stale(test_db):
-    user = await _make_user(test_db)
-    holder = SnapshotHolder(
-        test_db, user, asked_at=now_utc(), thread_id=str(uuid.uuid4()), services=_Ledger(),
-    )
-    before = await holder.current()
-    assert before.sessions == {}
-
-    waiting = WaitingSessionService(test_db)
-    now = now_utc()
-    question = SessionQuestion(field="service", options=[], text="Dịch vụ gì ạ?")
-    await waiting.open(WaitingSession(
-        user_id=str(user.id), agent="service", task="pick", memory={}, question=question,
-        asked_at=now, expires_at=now + timedelta(minutes=10), opened_turn_id="t1",
-    ))
-
-    holder.mark_stale()
-    after = await holder.current()
-
-    assert set(after.sessions) == {"service"}
-
-
 async def test_holder_never_caches_a_load_started_before_mark_stale(monkeypatch):
     """Task 13: một lần đọc bắt đầu TRƯỚC `mark_stale()` (DB đổi giữa chừng,
     vd hai tool cùng vòng) không được thành bối cảnh của cả lượt."""
     from app.agents.salon.shared import context as context_module
 
-    holder = SnapshotHolder(None, None, asked_at=now_utc(), thread_id="t", services=_Ledger())
+    holder = SnapshotHolder(None, None, asked_at=now_utc(), thread_id="t")
     loads: list[str] = []
 
     async def fake_load(db, user, **kwargs):

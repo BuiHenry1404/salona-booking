@@ -11,13 +11,11 @@ from motor.motor_asyncio import AsyncIOMotorClient
 
 from app.core.clock import TZ, now_utc, to_local
 from app.core.slots import slot_keys_for
-from app.models.waiting_session import SessionOption, SessionQuestion, WaitingSession
-from app.services.waiting_session import WaitingSessionService
 from scripts.test_live_10_turns import (
     PICK_OPTION,
     customer_clock_phrase,
     keep_db_turns,
-    pick_session_option,
+    offered_slot,
     pick_taken_starts,
 )
 from tests.conftest import TEST_DB_NAME, TEST_MONGO_URI
@@ -95,29 +93,14 @@ async def test_pick_taken_starts_treats_a_naive_start_at_as_utc(test_db):
 
 
 @pytest.mark.asyncio
-async def test_pick_session_option_reads_the_open_session(test_db):
-    user_id = "waiting-user"
-    assert await pick_session_option(test_db, user_id=user_id) is None
-
-    option_dt = _tomorrow_at(17)
-    session = WaitingSession(
-        user_id=user_id,
-        agent="appointment",
-        task="book",
-        memory={},
-        question=SessionQuestion(
-            field="at",
-            options=[SessionOption(iso=to_local(option_dt).isoformat(), spoken="5 giờ chiều")],
-            text="Giờ nào vậy em?",
-        ),
-        asked_at=now_utc(),
-        expires_at=now_utc() + timedelta(minutes=10),
-        opened_turn_id="turn-1",
-    )
-    await WaitingSessionService(test_db).open(session)
-
-    result = await pick_session_option(test_db, user_id=user_id)
-    assert result == option_dt
+async def test_offered_slot_reads_only_the_original_customer_turn(test_db):
+    slot = _tomorrow_at(17)
+    scope = {"user_id": "owner", "thread_id": "thread", "turn_id": "availability"}
+    await test_db.salon_turns.insert_one({**scope, "facts": [
+        {"kind": "time", "role": "free", "moment": {"iso": slot.isoformat()}}]})
+    assert await offered_slot(test_db, **scope) == slot
+    for key in scope:
+        assert await offered_slot(test_db, **{**scope, key: "another"}) is None
 
 
 def test_keep_db_turns_shape():

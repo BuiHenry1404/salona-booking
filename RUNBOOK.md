@@ -151,23 +151,13 @@ say("ừ")                                 // giờ mới ghi lịch
 say("chị bán bảo hiểm không")            // bị từ chối lịch sự
 ```
 
-Đúng thì lượt 1 phát `turn_started` → `tool_started`/`tool_finished` (mỗi sự
-kiện kèm `name` kỹ thuật + `label` tiếng Việt cho khách, vd
-`{"name": "appointment_task", "label": "Đang xem lịch hẹn…"}`) → đúng MỘT
-`complete {"answer", "proposal"}` (`proposal` khác `None` khi có đề xuất đang
-chờ: `{"id", "kind", "expires_at", "when_spoken"}` để frontend hiện nút Đồng
-ý/Không) — mà `GET /api/v1/appointments/mine` vẫn rỗng. Đề xuất nằm ở
-collection `proposals` (`status` pending → approved/rejected/expired/
-superseded/failed); `salon/` không dùng `interrupt()` — hai lượt chat vẫn là
-hai turn độc lập, phiên chờ nằm ở Mongo (`waiting_sessions`), không ở state
-graph (docs/architech-agent.md luật 7).
-
-Lượt 2 (gõ "ừ") không có tool nào: Decision Gate (`veto`) đọc nhãn
-`decide_pending` của Orchestrator, `apply_decision` ghi lịch qua
-`ProposalService.approve`, Orchestrator viết câu chốt — qua guard rồi mới tới
-khách. Bấm nút Đồng ý/Không trên frontend đi bằng sự kiện `confirm_proposal`
-(không phải `send_message`): đường này là API bằng code, KHÔNG gọi model
-(docs/architech-agent.md luật 3) — nhanh và không tốn lời gọi LLM.
+Lượt đầu có thể tra cứu hoặc tạo đề xuất. Khi có đề xuất, cùng một `complete`
+chứa `thread_id`, `turn_id`, `client_message_id`, `answer`, `interrupt` và
+`proposal` tương thích với client cũ. `proposals.status` vẫn là `pending`.
+Nút trên client mới gửi `confirm_proposal` với `thread_id`, `interrupt_id`,
+`action` và ID tin nhắn ổn định. Tin nhắn khi đang chờ cũng resume interrupt;
+Orchestrator dùng `decide_pending` khi khách quyết định bằng chữ. Nút chạy
+quyết định trong graph và ghi kết quả Mongo mà không gọi model.
 
 ## 7. Test
 
@@ -198,7 +188,7 @@ PYTHONPATH=. .venv/bin/python scripts/chat_scenarios.py
 
 Kịch bản 10 lượt riêng cho gói `app/agents/salon/` (Task 18–19 của đợt dựng lại
 agent) — tự xoá sạch dữ liệu, seed user + danh mục dịch vụ, tạo sẵn một lịch
-chặn 15:00 ngày mai rồi gọi thẳng `run_turn`/`ButtonReply` (không qua HTTP),
+chặn 15:00 ngày mai rồi gọi thẳng `run_turn`/`ResumeAction` (không qua HTTP),
 in câu bot, nguồn câu (llm/code, đọc từ `salon_turns`), thời gian chạy và
 trạng thái Mongo sau mỗi lượt. Gọi Azure thật — **hỏi chủ dự án trước khi
 chạy** (CONTEXT.md quyết định 7):
@@ -231,24 +221,79 @@ docker compose -f docker-compose.langfuse.yml up -d
 Tắt: `docker compose -f docker-compose.langfuse.yml down` (stack này nặng: Postgres
 + ClickHouse + Redis + MinIO + web + worker).
 
-## 8b. Kiểm phiên chờ và cuộc trò chuyện (gói `salon/`)
+## 8b. Chuyển sang booking graph và kiểm tra vận hành
 
-Gói mới không còn `ConversationState` (`summary`/`slots` nén theo ngưỡng
-token) — việc dở của agent con qua lượt nằm ở collection Mongo
-`waiting_sessions` (qua `WaitingSessionService`), KHÔNG trong state của
-graph; lịch sử chat dài được nén bằng `SummarizationMiddleware` của
-LangChain (ngắn hạn, trong checkpointer theo thread), không phải một bước
-nén riêng của dự án.
+Chỉ rollout sau các release gate backend, frontend, migration và smoke Azure
+trên DB kiểm thử riêng. Sao lưu DB nghiệp vụ và checkpoint cùng một mốc,
+ghi nhận phiên bản backend/frontend đang chạy và tên DB từ cấu hình triển khai.
 
-Xem phiên chờ đang mở của một khách (mỗi khách tối đa một phiên mỗi agent
-con — Đặt lịch / Thông tin tiệm / Dịch vụ & giá — hết hạn
-`salon_session_ttl_minutes` phút tính từ câu hỏi gần nhất, kiểm bằng code lúc
-đọc, không phải TTL Mongo):
+1. Drain toàn bộ worker cũ, cả worker nền và socket, chờ các lượt đang ghi hoàn tất.
+   Tạm ngừng nhận yêu cầu trong bước migration. Xác nhận không còn tiến trình
+   ghi session. Operator ghi giờ UTC từ lần ghi cuối.
+2. Dùng shell trong môi trường triển khai và gán `BOOKING_DB` đúng tên DB nghiệp
+   vụ vừa xác minh. Script yêu cầu tên DB rõ ràng và mặc định chỉ đọc. Từ host
+   nối Mongo replica set một node của Compose, dùng
+   `MONGO_URI='mongodb://localhost:27017/?directConnection=true'`; ở môi trường
+   có xác thực dùng URI đã cấp của môi trường đó.
 
-```bash
-docker compose exec -T mongo mongosh salon_booking --quiet --eval \
-  'var u=db.users.findOne({phone:"<SĐT>"}); db.waiting_sessions.find({user_id:String(u._id), status:"waiting"}).forEach(printjson)'
-```
+   ```bash
+   PYTHONPATH=. .venv/bin/python scripts/migrate_booking_proposals.py --db "${BOOKING_DB:?}"
+   ```
+
+   Kiểm từng namespace in ra, số backfill/expire/conflict/skip và định nghĩa
+   index. Mỗi Proposal pending thiếu thread phải có đúng **một bản ghi** trong
+   `salon_turns` cùng user và cùng phần tử `facts` mang `kind=proposal` và
+   `proposal_id` khớp. Đối chiếu `thread_id` với ObjectId trong
+   `conversation_threads` cùng user. Không có origin, nhiều origin, sai chủ,
+   thread không tồn tại, hoặc đã quá hạn thì expire.
+   Nếu nhiều legacy pending cùng đích, tất cả legacy trong nhóm expire cùng
+   transaction. Khách có thể tạo yêu cầu mới. Khi nhóm có một Proposal native,
+   giữ nguyên nó; nhiều native cạnh tranh thì dừng rollout để kiểm tra. Script
+   không ghi Appointment hay quyết định của khách.
+3. Khi dry-run đúng target, operator chạy lại với `--apply`. Script kiểm
+   `_id`, chủ sở hữu, trạng thái, scope, hạn và assembly key còn khớp lúc ghi;
+   nếu có thay đổi, dừng, xác nhận worker đã drain rồi chạy lại. Sau normalize,
+   tạo và kiểm key order, uniqueness và partial filters của index Proposal
+   (legacy thiếu `assembly_key` nằm ngoài unique assembly index). Chạy dry-run
+   lần nữa, yêu cầu backfill/expire/conflict bằng 0 và các index Proposal khớp.
+4. Bật backend mới với **cả** `complete.interrupt`, `complete.proposal` và
+   adapter nút cũ. Trên client phiên bản cũ, tạo đề xuất, kiểm có nút và bấm
+   Đồng ý. Đối chiếu đúng một Appointment và replay đúng kết quả. Với
+   Proposal backfill chưa có interrupt, lần mở qua lượt chat đầu chuẩn bị gate
+   trong cùng thread; nút hoặc tin nhắn sau đó đi qua resume.
+5. Phát frontend mới sau phép thử client cũ. Nếu rollback frontend, giữ
+   backend phát cả hai projection. Giữ adapter và projection đến hết cửa sổ
+   rollback **và** khi không còn client cũ được hỗ trợ. Nếu cần rollback
+   backend, dừng writer mới và kiểm các quyết định đã ghi sau cutover trước
+   khi mở lại phiên bản cũ; tránh phục hồi snapshot đè lên lịch mới đã xác nhận.
+6. Giữ đúng **`<business-db>.waiting_sessions` read-only ít nhất 30 phút**
+   sau khi worker cũ cuối cùng dừng ghi. Khi đã hết cửa sổ rollback backend,
+   operator đối chiếu lại DB và collection rồi mới drop đúng collection bằng
+   mongosh. Migration/test không drop collection. Với
+   `<business-db>.message_inbox`, chỉ dọn index vật lý sau khi worker cũ dừng
+   và hết cửa sổ rollback. Cho TTL `expires_at_1` chạy tới khi
+   `countDocuments({}) == 0`, kiểm `getIndexes()` rồi mới bỏ index unique
+   `user_id_1_message_id_1` và index TTL. Giữ toàn bộ index dedupe của
+   `<business-db>.salon_turns`, đặc biệt `uniq_salon_turn_id` và
+   `uniq_implicit_message`. Đối chiếu target trong mongosh trước cleanup:
+
+   ```javascript
+   const business = db.getSiblingDB("<business-db đã xác minh>");
+   print(business.getName(), business.waiting_sessions.getFullName(), business.message_inbox.getFullName());
+   printjson(business.message_inbox.getIndexes());
+   print(business.message_inbox.countDocuments({}));
+   ```
+
+   Sau thời gian giữ và sau khi xác nhận tên collection/index ở trên, operator
+   có thể chạy trong cùng phiên mongosh, với biến `business` vẫn trỏ đúng DB:
+
+   ```javascript
+   business.waiting_sessions.drop()
+   if (business.message_inbox.countDocuments({}) === 0) {
+     business.message_inbox.dropIndex("user_id_1_message_id_1")
+     business.message_inbox.dropIndex("expires_at_1")
+   }
+   ```
 
 Xem cuộc trò chuyện hiện tại (`conversation_threads`, một cuộc mỗi ngày VN —
 mục Chốt cứng "Phiên hội thoại" ở `CONTEXT.md`):
@@ -285,9 +330,7 @@ Log cần theo dõi (qua `structlog`, không ném lỗi ra khách):
 - `turn_started` / `turn_finished` — mỗi lượt, kèm `user_id`/`turn_id`/
   `thread_id`/`kind` (`typed`/`button`), `ended_by`, `answer_source`.
 - `turn_superseded` — khách nhắn lượt mới khi lượt cũ còn chạy (thường do
-  Azure treo) — lượt cũ bị huỷ êm, phiên nó mở bị đóng, không phát `error`.
-- `sessions_closed` — phiên chờ bị đóng trong lượt (quyết định xong, đổi
-  sang việc khác, hoặc lượt bị thay/lỗi), kèm `agents`/`reason`.
+  Azure treo). Nút đang ghi quyết định hoàn tất trước khi lượt mới chạy.
 - `memory_consolidate_failed` — bước gom bộ nhớ dài hạn lỗi/quá giờ
   (`salon_memory_timeout_seconds`); không chặn lượt chat.
 
@@ -304,10 +347,9 @@ Cả hai có index TTL trên `created_at`: tự xoá sau `CHECKPOINT_TTL_DAYS` n
 (mặc định 7, đặt trong `.env`). Đổi TTL rồi khởi động lại là đủ: lúc khởi động
 `make_checkpointer` sửa index TTL đang có bằng `collMod` (không xoá, không tạo
 lại index; thư viện tự làm thì Mongo ném "equivalent index already exists with
-different options" và app không lên). Xoá checkpoint chỉ mất lịch sử model
-của cuộc đó — nhật ký chat hiển thị nằm ở `conversations`, không bị chạm;
-checkpoint KHÔNG phải nguồn sự thật cho lịch/đề xuất/phiên chờ (CONTEXT.md
-mục Chốt cứng "Checkpoint").
+different options" và app không lên). Checkpoint lưu booking intent, queue và
+interrupt của thread. Giữ checkpoint qua cutover; lịch sử hiển thị vẫn nằm ở
+`conversations`, kết quả đã phát ở `salon_turns.complete`.
 
 Xem các cuộc trò chuyện gần đây của một khách:
 
@@ -316,75 +358,15 @@ docker compose exec -T mongo mongosh salon_booking --quiet --eval \
   'var u=db.users.findOne({phone:"<SĐT>"}); var ids=db.conversation_threads.find({user_id:String(u._id)}).sort({created_at:-1}).limit(3).toArray().map(t=>String(t._id)); db.checkpoints.find({thread_id:{$in:ids}},{thread_id:1,checkpoint_id:1}).sort({checkpoint_id:-1}).limit(5).forEach(printjson)'
 ```
 
-Dọn tay (vd. sau khi đổi cấu trúc state, hoặc reset dev):
+## 8c. Kiểm câu trả lời của Orchestrator
 
-```bash
-# Một cuộc trò chuyện
-docker compose exec -T mongo mongosh salon_booking --quiet --eval \
-  'db.checkpoints.deleteMany({thread_id:"<conversation_id>"}); db.checkpoint_writes.deleteMany({thread_id:"<conversation_id>"})'
-# Toàn bộ
-docker compose exec -T mongo mongosh salon_booking --quiet --eval \
-  'db.checkpoints.deleteMany({}); db.checkpoint_writes.deleteMany({})'
-```
-
-## 8c. Kiểm tầng gác (guard của gói `salon/`)
-
-Câu trả lời cuối của Orchestrator (AIMessage không tool call) đi qua
-`ReplyGuardMiddleware.aafter_model` (`app/agents/salon/orchestrator/middleware/
-reply_guard.py`) ĐÚNG MỘT LẦN trước khi tới khách — luật kiểm thuần code,
-không LLM giám khảo (docs/architech-agent.md luật 4–5). Từ mức C, câu trả lời
-không còn là một đoạn chữ tự do mà là JSON mảng các đoạn trích dẫn
-(`REPLY_SCHEMA`, `app/agents/salon/guard/segments.py`): mỗi đoạn hoặc là chữ
-thường, hoặc trích một dữ kiện của lượt (`Reply facts`, các id `t1`/`s1`/`g1`/
-`c1`… do `build_catalog` đánh số — `app/agents/salon/guard/catalog.py`) bằng
-id + vai trò. `check_structured`
-(`app/agents/salon/guard/checks.py`) parse mảng đó (`parse_reply`), ráp lại
-thành một câu để log/hiển thị (`join_segments` + `strip_tool_text`), so từng
-đoạn có trích dẫn với dữ kiện lượt (`check_segments`) rồi chạy thêm các luật
-đọc trên chữ đã ráp (`check_text`). Mười bảy mã lỗi theo thứ tự cố định
-(`CHECK_CODES`): `bad_structure` (không parse được JSON, hoặc một đoạn có
-`ref`/`role` chỉ một trong hai), `unknown_ref` (trích một id không có trong
-`Reply facts`), `wrong_role` (đúng id nhưng sai vai trò, hay trích dịch vụ
-ngoài đề xuất đang giữ chỗ), `ref_mismatch` (chữ của đoạn không khớp dữ kiện
-đã trích — giờ/dịch vụ/giá khác), `unreferenced` (một đoạn chữ thường lại
-nêu giờ, tên dịch vụ hay giá mà không trích dẫn), `taken_not_told` (một
-đoạn trích giờ vai `taken` mà câu không nói giờ đó đã kín, hay lại mời khách
-chọn chính giờ đó — live run 5, turn 7), `empty`, `claim` (nhận vơ
-đã đặt/dời/huỷ/giữ không có thật), `missing_fact` (một dữ kiện BẮT BUỘC của
-lượt — `facts.required` — chưa được trích dẫn đúng id + vai trò; không còn
-so trên chữ như `unknown_time`/`unknown_price` cũ, đã bỏ), `missing_question`,
-`missing_phone`, `phone_not_allowed`, `pending_undecided` (đề xuất đang chờ
-chưa được quyết lượt này), `pronoun` (mục Xưng hô), `foreign_script` (lẫn
-chữ không phải Latin), `english` (một đoạn/câu tiếng Anh lộ ra, vd nguyên văn
-một dòng prompt), `repeat` (giống câu đáp gần đây —
-`REPEAT_RATIO`/`REPEAT_MIN_WORDS`/`REPEAT_LOOKBACK` ở `checks.py`).
-Log qua `structlog`, không ném lỗi ra khách:
-
-- `guard_rejected{codes}` — câu đầu tiên phạm một hay nhiều mã. Câu bị XOÁ
-  khỏi state (model không thấy lại câu sai của chính nó), guard thêm một
-  `HumanMessage` tiếng Anh nêu từng mã + điều cần sửa
-  (`guard_hint`/`_CODE_HINTS`), `jump_to: "model"` — Orchestrator viết lại
-  ĐÚNG MỘT LẦN, KHÔNG được gọi tool (trừ `decide_pending` nếu lý do là
-  `pending_undecided`).
-- `guard_violation{codes, closed_sessions}` — bản viết lại VẪN phạm. Guard
-  đóng mọi phiên chờ lượt này vừa mở (giữ phiên mà câu mẫu dưới đây hỏi lại,
-  Ruling R12) rồi trả câu mẫu CODE (`fallback_reply`, `salon_source: "code"`),
-  `jump_to: "end"` — không còn lần viết lại thứ hai.
-- Không log gì khi câu đạt ngay (chỉ xoá tên tool/khối JSON lọt vào câu bằng
-  `strip_tool_text` nếu có).
-
-Guard chỉ xét DỮ KIỆN LƯỢT (`build_reply_facts`, `app/agents/salon/guard/
-facts.py`) dựng từ bối cảnh (DB đọc lại) + `turn_facts` agent con trích từ
-ToolMessage + quyết định đề xuất — không tin chữ model. Mã `bad_tool_call`
-cũng qua đường `guard_rejected`/`guard_violation` khi AIMessage có tool call
-hỏng (`invalid_tool_calls`).
-
-Lỗi trần/ngân sách/timeout ở tầng cao hơn (hết `salon_model_calls_per_turn`,
-`salon_tool_calls_per_turn`, `orch_llm_calls_per_user_per_hour`,
-`orch_orchestrate_timeout_seconds`) không qua guard — `run_turn` bắt lỗi,
-đóng phiên chờ mở trong lượt, viết một câu mẫu code từ ledger (`fallback_reply`
-hoặc `TURN_ERROR_MESSAGE` nếu lượt chưa làm được gì), log
-`orchestrator_timeout`/`orchestrator_limit`/`orchestrator_failed`.
+`TurnCommitMiddleware` xử lý `TurnOutcomeDict`. `ReplyGuardMiddleware` đọc
+artifact của đúng lượt, quyết định trong ledger và Proposal của thread để
+kiểm khẳng định đặt lịch, giờ, dịch vụ và giá. Khi guard trả `guard_rejected`,
+xem mã lỗi trong log cùng `turn_id`. Một lần viết lại được phép trong quota.
+Nếu viết lại vẫn sai, hoặc model chạm trần, code dùng dữ kiện đã xác minh để
+tạo câu trả lời. Với timeout hay lỗi model, xem `orchestrator_timeout`,
+`orchestrator_limit` hoặc `orchestrator_failed` cùng ledger của lượt đó.
 
 ## 9. Trục trặc hay gặp
 

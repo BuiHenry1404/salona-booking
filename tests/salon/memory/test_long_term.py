@@ -89,6 +89,8 @@ def test_sanitize_drops_times_prices_ids_and_caps_length():
             "gói 200k mỗi lần",                      # có tiền -> bỏ
             "mã lịch 64e2f1a2b3c4d5e6f7a8b9c0",       # 24 ký tự hex -> bỏ
             "gọi propose_appointment cho khách",      # tên tool (orchestrator) -> bỏ
+            "gọi propose_cancel cho khách",
+            "gọi remember_next_request cho khách",
             "model gọi parse_time rồi mới đặt",       # tên tool (subagent) -> bỏ
         ],
         notes=["thích ngồi gần cửa"],

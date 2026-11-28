@@ -8,6 +8,7 @@ from langchain.agents.middleware import AgentMiddleware, ModelRequest, ModelResp
 from langchain_core.messages import BaseMessage, SystemMessage
 from motor.motor_asyncio import AsyncIOMotorDatabase
 
+from app.agents.salon.guard.results import artifact_facts, current_artifacts
 from app.agents.salon.memory.long_term import read_memory, render_memory
 from app.agents.salon.orchestrator.middleware.turns import (
     current_turn_start,
@@ -18,7 +19,7 @@ from app.agents.salon.orchestrator.middleware.turns import (
     previous_segments,
     turn_openers,
 )
-from app.agents.salon.orchestrator.state import SalonContext, SalonState, read_facts
+from app.agents.salon.orchestrator.state import SalonContext, SalonState
 from app.agents.salon.shared.context import (
     UNTRUSTED_LABEL,
     SnapshotHolder,
@@ -108,7 +109,8 @@ class ContextMiddleware(AgentMiddleware[SalonState, SalonContext]):
             user_id = getattr(context, "user_id", None)
             if user_id:
                 memory_text = render_memory(await read_memory(self.store, user_id))
-        lines = render_context(snapshot, audience="orchestrator", turn_facts=read_facts(state),
+        facts = artifact_facts(current_artifacts(messages, context.turn_id)) if context else []
+        lines = render_context(snapshot, audience="orchestrator", turn_facts=facts,
                                memory_text=memory_text, now=now_utc())
         booking = {key: state[key] for key in (
             "booking_intent", "proposal_interrupt_payload", "booking_commit_result", "booking_control_result",

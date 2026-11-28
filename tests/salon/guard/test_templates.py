@@ -1,10 +1,10 @@
-"""`guard/templates.py`: Vietnamese sentences built from a `ReplyPlan` (guard
+"""`guard/templates.py`: Vietnamese sentences built from a `ReplyFacts` (guard
 rebuild, Task 6). `button_reply` keeps the exact sentences the old
 `guard/fallback.py::button_reply` gave (captured before Task 8 deleted it).
 """
 from __future__ import annotations
 
-from app.agents.salon.guard.planner import PlanAct, ReplyPlan, build_plan
+from app.agents.salon.guard.planner import PlanAct, ReplyFacts, build_plan
 from app.agents.salon.guard.templates import (
     GENERIC_FALLBACK,
     body,
@@ -20,12 +20,12 @@ from tests.salon.guard.plan_cases import PLAN_CASES, RESULTS, SHOP_PHONE
 ADDRESS = "chị Lan"
 
 
-def _plan(name: str) -> ReplyPlan:
+def _plan(name: str) -> ReplyFacts:
     return build_plan(RESULTS[name])
 
 
 def test_compose_prefixes_taken():
-    plan = _plan("taken_with_session_offer")
+    plan = _plan("taken_with_free_offer")
     assert compose(plan, ADDRESS) == (
         "Dạ 3 giờ chiều mai đã có khách rồi ạ. "
         "Dạ còn trống 4 giờ chiều mai hoặc 5 giờ chiều mai, "
@@ -36,7 +36,7 @@ def test_compose_prefixes_taken():
 def test_with_taken_drops_the_model_text_leading_da():
     """Review F9: the code's taken sentence + a model text starting with "Dạ"
     must not read "Dạ … ạ. Dạ …"."""
-    plan = _plan("taken_with_session_offer")
+    plan = _plan("taken_with_free_offer")
     taken = "Dạ 3 giờ chiều mai đã có khách rồi ạ."
     assert with_taken(plan, ADDRESS, "Dạ chị Lan, còn trống 4 giờ chiều mai ạ?") == (
         f"{taken} Chị Lan, còn trống 4 giờ chiều mai ạ?")
@@ -53,22 +53,14 @@ def test_with_taken_drops_the_model_text_leading_da():
     assert with_taken(_plan("greeting"), ADDRESS, "Dạ chào chị ạ.") == "Dạ chào chị ạ."
 
 
-def test_field_question_combines_fields():
-    plan = _plan("ask_combined")
-    text = compose(plan, ADDRESS)
-    assert text.endswith("?")
-    assert "ngày nào" in text
-    assert "mấy giờ" in text
-
-
 def test_price_sentence_is_spoken():
-    plan = ReplyPlan(acts=[PlanAct(act="price", fields={"service": "Sơn gel",
+    plan = ReplyFacts(acts=[PlanAct(act="price", fields={"service": "Sơn gel",
                                                         "price": "120 đến 150 nghìn"})])
     assert compose(plan, ADDRESS) == "Dạ sơn gel giá 120 đến 150 nghìn ạ."
 
 
 def test_taken_only_plan():
-    plan = ReplyPlan(taken=["3 giờ chiều mai"])
+    plan = ReplyFacts(taken=["3 giờ chiều mai"])
     assert compose(plan, ADDRESS) == "Dạ 3 giờ chiều mai đã có khách rồi ạ."
     assert taken_sentence(plan, ADDRESS) == "Dạ 3 giờ chiều mai đã có khách rồi ạ."
     assert body(plan, ADDRESS) == ""
@@ -90,14 +82,8 @@ def test_failed_with_nearest_has_no_phone():
     assert "Còn trống 4 giờ chiều mai hoặc 5 giờ chiều mai" in text
 
 
-def test_failed_twice_second_act_is_also_failed():
-    plan = _plan("failed_twice")
-    text = compose(plan, ADDRESS)
-    assert "em cũng chưa ghi được" in text
-
-
 def test_empty_plan_is_generic():
-    plan = ReplyPlan()
+    plan = ReplyFacts()
     assert plan.is_empty()
     assert compose(plan, ADDRESS) == GENERIC_FALLBACK.format(address=ADDRESS)
 
@@ -138,7 +124,7 @@ def test_every_template_sentence_starts_with_a_capital():
         for text in (compose(plan, ADDRESS), body(plan, ADDRESS), taken_sentence(plan, ADDRESS)):
             for sentence in split_sentences(text):
                 assert _starts_upper(sentence), (name, sentence)
-    rejected = ReplyPlan(acts=[PlanAct(act="released", fields={"kind": "book",
+    rejected = ReplyFacts(acts=[PlanAct(act="released", fields={"kind": "book",
                                                                "at": "4 giờ chiều mai"})])
     assert body(rejected, ADDRESS) == (
         "Dạ vâng, em bỏ lịch 4 giờ chiều mai rồi ạ. Chị Lan muốn giờ khác thì nhắn em nhé.")

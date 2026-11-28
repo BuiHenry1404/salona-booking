@@ -23,7 +23,7 @@ turn's facts rebuilt by hand in minimal form, run through `build_plan` +
   `customer_times` ["HH:MM"] — times the customer just said (only the times
              are kept, spoken by `format_vi_hhmm`; never the customer's text)
   `known_services` [id]   — services identified in EARLIER turns of the
-             conversation (`snapshot.known_services`; not this turn's services)
+             conversation (historical metadata only)
   `previous_replies` [str] — the bot's earlier replies (for `repeat`)
   `agents` [name]          — subagents that ran this turn (`AgentStatusFact`)
 Times are "+D HH:MM": D days after the run's `today` (`run_days`); spoken
@@ -47,7 +47,6 @@ from app.core.vi_format import format_vi_datetime, format_vi_hhmm
 from app.models.service import Service
 from app.models.shop import ShopHours, ShopStatusView
 from tests.salon.guard.builders import (
-    a_session,
     appointment_at,
     decision_fact,
     outcome,
@@ -98,12 +97,8 @@ def results_of(case: dict) -> TurnResults:
                                   nearest=[m(n) for n in d.get("nearest", [])],
                                   service_ids=d.get("services", []))
     pending = turn.get("pending")
-    sessions = {}
-    if "session" in turn:
-        s = turn["session"]
-        sessions["appointment"] = a_session(
-            fields=s["fields"], options=[m(o) for o in s.get("options", [])],
-            opened_turn_id=TURN_ID if s.get("opened_this_turn") else "turn-before")
+    # Historical benchmark options represent actual free-slot results from this turn.
+    facts += [time_fact("free", m(option)) for option in turn.get("session", {}).get("options", [])]
     now = datetime(today.year, today.month, today.day, 10, 0, tzinfo=TZ)
     snapshot = TurnSnapshot(
         now_local=now, today=today, calendar_14d=[],
@@ -117,9 +112,6 @@ def results_of(case: dict) -> TurnResults:
         pending=(None if pending is None
                  else pending_at(m(pending["at"]), kind=pending.get("kind", "book"),
                                  service_ids=pending.get("services", []))),
-        unannounced=None, sessions=sessions,
-        known_services=[service_fact(CATALOG[sid], identified=True)
-                        for sid in turn.get("known_services", [])],
     )
     return turn_results_from(
         snapshot=snapshot, turn_facts=facts, pending_outcome=pending_outcome, turn_id=TURN_ID,

@@ -56,7 +56,7 @@ async def run(test_db, monkeypatch):
         ledger = TurnLedger(test_db)
         await ledger.start(turn_id=context.turn_id, user_id=context.user_id, thread_id=THREAD_ID,
                            asked_at=context.asked_at, kind="typed")
-        holder = SnapshotHolder(test_db, user, asked_at=context.asked_at, thread_id=THREAD_ID, services=ledger)
+        holder = SnapshotHolder(test_db, user, asked_at=context.asked_at, thread_id=THREAD_ID)
         graph = agent.build_orchestrator(test_db, user, holder)
         value = await graph.ainvoke({"guard_rewrites": 0, "turn_id": context.turn_id, **(state or {}),
                                      "messages": [*history, HumanMessage(question)]},
@@ -349,7 +349,7 @@ async def test_creation_receipt_recovers_from_exact_precommit_intent(run, test_d
                              continue_booking], question="5 giờ chiều mai nhé.", state=state)
     ledger = TurnLedger(test_db)
     asked_at = (await ledger.record("turn-seven")).asked_at
-    holder = SnapshotHolder(test_db, user, asked_at=asked_at, thread_id=THREAD_ID, services=ledger)
+    holder = SnapshotHolder(test_db, user, asked_at=asked_at, thread_id=THREAD_ID)
     replayed = await reconcile(state, db=test_db, user=user, thread_id=THREAD_ID, holder=holder,
                                asked_at=asked_at, recovery_turn_id="turn-seven")
     assert replayed["booking_committed_turn_id"] == "turn-seven"
@@ -366,7 +366,7 @@ async def test_keep_preserves_successor_creation_or_validation(run, test_db, occ
     user, invoke = run
     await seed_services(test_db)
     asked_at = now_utc()
-    holder = SnapshotHolder(test_db, user, asked_at=asked_at, thread_id=THREAD_ID, services=TurnLedger(test_db))
+    holder = SnapshotHolder(test_db, user, asked_at=asked_at, thread_id=THREAD_ID)
     parked = await prepare_proposal(active(request("one", 10), request("two", 14)), db=test_db, user=user,
                                     thread_id=THREAD_ID, holder=holder, asked_at=asked_at)
     if occupied:
