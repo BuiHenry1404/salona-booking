@@ -382,6 +382,9 @@ def test_conditional_and_unaccented_negation_have_no_completed_event(text):
     "Em đã đặt lịch, hôm nay chị có muốn đổi không?",
     "Em đã đặt lịch cho chị rồi nhưng khi nào chị đến?",
     "Em đã đặt lịch cho chị rồi, mai chị rảnh không?",
+    "Em đã đặt lịch cho chị rồi, ngày mai ở tiệm thì chị muốn em tư vấn thêm gì không?",
+    "Có phải đợi đâu, em đã đặt lịch cho chị rồi, chị còn cần gì nữa không?",
+    "Có phải đợi đâu, nhưng em đã đặt lịch cho chị rồi, chị còn cần gì nữa không?",
     "Chị chưa cần xác nhận vì em đã giữ chỗ cho chị rồi.",
     "Em chưa hủy lịch nhưng đã đặt lịch mới cho chị rồi.",
 ])
@@ -436,6 +439,8 @@ def test_time_of_a_purpose_clause_does_not_describe_the_approved_booking():
 
 @pytest.mark.parametrize("continuation", [
     "mai em sẽ gọi cho chị lúc 5 giờ chiều",
+    "mai ở tiệm thì em sẽ gọi cho chị lúc 5 giờ chiều",
+    "mai tại tiệm em sẽ gọi cho chị lúc 5 giờ chiều",
     "mai em gọi cho chị lúc 5 giờ chiều",
     "mai em không gọi trước 5 giờ chiều",
     "mai em ở tiệm tới 5 giờ chiều",
@@ -457,6 +462,9 @@ def test_booking_modifier_can_contain_a_recipient():
     "Nếu em đã hủy lịch nhưng em đã đặt lịch mới thì chị sẽ thấy tin nhắn.",
     "Chị muốn biết em đã gửi đề xuất và đã đặt lịch chưa?",
     "Có phải em đã đặt lịch nhưng chị chưa nhận được tin nhắn không?",
+    "Có phải hôm qua, em đã đặt lịch cho chị, đúng không?",
+    "Có phải em đã gửi đề xuất gội đầu, và em đã đặt lịch, đúng không?",
+    "Có phải em đã hủy lịch, đã đặt lịch mới, rồi đã gửi tin cho chị không?",
     "Dạ, có phải em đã đặt lịch, mai chị rảnh không?",
     "Em đã đặt lịch nhưng chưa gửi đề xuất phải không?",
     "Em đã đặt lịch, vào 5 giờ chiều chưa?",
