@@ -365,6 +365,41 @@ def test_other_known_service_and_day_cannot_describe_the_approved_event():
 
 
 @pytest.mark.parametrize("text", [
+    "Dạ em đã đặt sơn gel cho anh chị lúc Chủ Nhật 29/11, 3 giờ chiều ạ. Giá 120 nghìn, làm khoảng 45 phút.",
+    "Dạ em đã đặt sơn gel cho chị lúc 3 giờ chiều Chủ Nhật 29/11 ạ.",
+    "Dạ em đã đặt cho chị dịch vụ sơn gel rồi.",
+    "Em da dat son gel cho chi.",
+    "Em đã đặt dịch vụ sơn gel cho chị rồi nhưng khi nào chị đến?",
+    "Chị chưa cần chọn giờ mới vì em đã đặt sơn gel rồi.",
+])
+def test_pending_proposal_cannot_confirm_a_named_service(text):
+    pending = pending_at(at(15), service_ids=[GEL.id])
+    results = turn_results(snapshot=a_snapshot(pending=pending), turn_facts=[service_fact(GEL)])
+    assert "ungrounded_booking_claim" in _codes(text, results)
+
+
+def test_named_service_completion_needs_its_matching_approval():
+    results = turn_results(pending_outcome=outcome(at(15), service_ids=[GEL.id]),
+                           turn_facts=[service_fact(GEL), service_fact(CAT)])
+    assert _codes("Em đã đặt sơn gel cho chị lúc 3 giờ chiều.", results) == []
+    assert "ungrounded_booking_claim" in _codes("Em đã đặt cắt tóc nữ cho chị.", results)
+    assert "ungrounded_booking_claim" in _codes("Em da dat cat toc nu cho chi.", results)
+
+
+@pytest.mark.parametrize("text", [
+    "Em đã đặt câu hỏi về sơn gel cho tiệm.",
+    "Em đã đặt câu hỏi về lịch sơn gel của tiệm.",
+    "Chị đã đặt sơn gel hay cắt tóc nữ chưa?",
+    "Nếu chị đã đặt sơn gel, em sẽ hỏi lại tiệm.",
+    "Em chưa đặt sơn gel. Chị có muốn chọn dịch vụ khác không?",
+    "Chị có thể chọn sơn gel hoặc cắt tóc nữ. Em sẽ đặt khi chị xác nhận.",
+])
+def test_named_services_in_questions_and_unrealized_actions(text):
+    results = turn_results(turn_facts=[service_fact(GEL), service_fact(CAT)])
+    assert not _codes(text, results)
+
+
+@pytest.mark.parametrize("text", [
     "Nếu chị xác nhận, em sẽ đặt lịch.", "Em chua dat lich xong.",
     "Nếu em đặt lịch xong, chị có nhận được tin không?",
     "Chị có thể hỏi xem em đã đặt lịch chưa?",

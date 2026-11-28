@@ -299,7 +299,19 @@ _SPATIAL_PREPOSITIONS = {"ben", "canh", "duoi", "gan", "giua", "ngoai", "o", "sa
 _TRAILING_PARTICLES = {"a", "chu", "chua", "khong", "nha", "nhe", "nhi", "oi"}
 
 
-def _claim_kinds(clause: str):
+def _names_booked_service(after: list[str], service_names: list[list[str]]) -> bool:
+    # Match the object of "đặt", optionally after a recipient. A service
+    # mentioned later in a question or explanation need not be that object.
+    if after[0] in {"cho", "giup"}:
+        after = after[1:]
+        while after and after[0] in {"anh", "chi", "co", "chu", "bac", "em", "minh"}:
+            after = after[1:]
+    if after[:2] == ["dich", "vu"]:
+        after = after[2:]
+    return any(after[:len(name)] == name for name in service_names)
+
+
+def _claim_kinds(clause: str, service_names: list[list[str]]):
     original = words(clause)
     tokens = [strip_diacritics(w) for w in original]
     for i, word in enumerate(tokens):
@@ -319,8 +331,11 @@ def _claim_kinds(clause: str):
             kind = "book"
         if kind == "hold" and after[0] not in {"cho", "lich", "gio"} and not clocks_in_text(clause):
             continue
+        if kind == "book" and after[:2] == ["cau", "hoi"]:
+            continue
         if kind in {"book", "move", "cancel"} and not (
-                "lich" in after or "xong" in after or after[0] == "sang"):
+                "lich" in after or "xong" in after or after[0] == "sang"
+                or kind == "book" and _names_booked_service(after, service_names)):
             continue
         if any(w in {"đã", "da"} for w in before[-2:]) or "xong" in after or "roi" in after and "em" in before:
             yield kind, after
@@ -359,7 +374,7 @@ def _starts_event_detail(fragment: str, tokens: list[str]) -> bool:
                     and clocks_in_text(fragment)))
 
 
-def _coordinated_clauses(clause: str):
+def _coordinated_clauses(clause: str, service_names: list[list[str]]):
     parts = clause.split()
     tokens = [strip_diacritics(part.strip(",.!?…")) for part in parts]
     scoped = clause.endswith("?") or {"neu", "khi"}.intersection(tokens)
@@ -371,7 +386,7 @@ def _coordinated_clauses(clause: str):
             # contrast with its own subject stays separate from the question that follows it.
             if word == "nhung" and _has_subject_predicate(tokens[i + 1:]):
                 left = " ".join(parts[start:i])
-                if any(_claim_kinds(left)):
+                if any(_claim_kinds(left, service_names)):
                     yield left
                     start = i + 1
             continue
@@ -388,7 +403,7 @@ def _coordinated_clauses(clause: str):
         verb = tokens[verb_at] if verb_at < len(tokens) else ""
         left = prefix + " ".join(parts[start:i])
         shared_completion = (word in {"va", "nhung"} and not has_subject and verb in _ACTIONS
-                             and any(_claim_kinds(left)))
+                             and any(_claim_kinds(left, service_names)))
         if word == "nhung" or verb == "da" or (word == "va" and has_subject) or shared_completion:
             yield left
             start = i + 1
@@ -396,7 +411,7 @@ def _coordinated_clauses(clause: str):
     yield prefix + " ".join(parts[start:])
 
 
-def _claim_clauses(text: str):
+def _claim_clauses(text: str, service_names: list[list[str]]):
     # Preserve question marks and split before normalization can erase line boundaries.
     for punctuation in ".!?…":
         text = text.replace(punctuation, punctuation + "\n")
@@ -413,7 +428,7 @@ def _claim_clauses(text: str):
             lead = bare[1:] if bare[0] == "da" else bare
             if line.endswith("?") and lead[:2] in (["co", "phai"], ["phai", "chang"]):
                 if clause:
-                    yield from _coordinated_clauses(clause)
+                    yield from _coordinated_clauses(clause, service_names)
                     clause = ""
                 question_scope = True
             if question_scope:
@@ -426,10 +441,10 @@ def _claim_clauses(text: str):
                 clause += ", " + fragment
             else:
                 if clause:
-                    yield from _coordinated_clauses(clause)
+                    yield from _coordinated_clauses(clause, service_names)
                 clause = fragment
         if clause:
-            yield from _coordinated_clauses(clause)
+            yield from _coordinated_clauses(clause, service_names)
 
 
 def _matches_event(clause: str, moment: Moment, service_ids: list[str], results: TurnResults) -> bool:
@@ -442,16 +457,18 @@ def _matches_event(clause: str, moment: Moment, service_ids: list[str], results:
         if len(parts) in (2, 3) and all(p.isdecimal() for p in parts):
             if [int(p) for p in parts] != [event_day.day, event_day.month, event_day.year][:len(parts)]:
                 return False
-    names = [results.services[sid].name for sid in service_ids if sid in results.services]
-    return (not _foreign_names(_match_words(clause), _turn_names(results), names)
+    names = [strip_diacritics(results.services[sid].name) for sid in service_ids if sid in results.services]
+    catalog = [strip_diacritics(name) for name in results.shop_service_names]
+    return (not _foreign_names(_match_words(strip_diacritics(clause)), catalog, names)
             and all(is_known(clock, clocks_of_moment(moment)) for clock in clocks_in_text(clause)))
 
 
 def _unsupported_claim(text: str, results: TurnResults) -> bool:
-    for clause in _claim_clauses(text):
+    service_names = [tokens for name in results.shop_service_names if (tokens := _match_words(strip_diacritics(name)))]
+    for clause in _claim_clauses(text, service_names):
         if clause.rstrip().endswith("?"):
             continue
-        for kind, after in _claim_kinds(clause):
+        for kind, after in _claim_kinds(clause, service_names):
             event = results.pending_outcome
             if kind == "proposal":
                 proposals = [(f.proposal_kind, f.at, f.service_ids) for f in results.turn_facts

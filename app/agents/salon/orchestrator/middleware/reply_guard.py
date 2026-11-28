@@ -37,7 +37,9 @@ HINTS = {
     "invalid_booking_outcome": "Correct the booking action and transitions, or keep the current intent.",
     "invalid_booking_evidence": "Use only successful evidence references from this turn, or keep the intent.",
     "proposal_invariant_conflict": "The proposal changed. Ground the reply in the current state.",
-    "ungrounded_booking_claim": "Report only the actual booking decision or proposal. Availability does not reserve a slot.",
+    "ungrounded_booking_claim": ("Use the verified decision. If the proposal is pending, present the service "
+                                 "and time as proposed and ask the customer to confirm on the card. "
+                                 "Only a matching approval completes the booking."),
     "unknown_time": "Mention only times supported by the facts.",
     "unknown_price": "Mention only prices in this turn's verified ranges.",
     "wrong_service": "Name only services verified for this turn.",

@@ -16,6 +16,7 @@ from app.agents.salon.shared.text_scan import scan_money, scan_times
 from app.core.clock import now_utc, to_local
 from app.core.config import settings
 from app.core.logging import configure_logging
+from app.core.text import strip_diacritics
 from app.infrastructure.database import ensure_indexes
 from app.models.service import Service
 from app.services.auth import AuthService
@@ -73,6 +74,13 @@ async def flow(db):
             and to_local(proposal["start_at"]).strftime("%H:%M") == "15:00",
             "Pending proposal differs from the requested service or slot")
     require(first["interrupt"]["value"]["proposal_id"] == proposal_id, "First gate targets wrong proposal")
+    require(await db.appointments.count_documents(owner) == 0, "Booking created an appointment before approval")
+    # Independent of the production guard: catch the affirmative wording observed on Azure
+    # even if the DB transitions, gate and published ledger all agree.
+    answer = strip_diacritics(first["answer"].casefold())
+    completed_booking = r"^(?:da[\s,]+)?(?:(?:ben )?em|tiem) da (?:dat|chot) (?:lich|xong|(?:dich vu )?son gel)\b"
+    require(not any(re.match(completed_booking, sentence.strip()) for sentence in re.split(r"(?<=[.!?;])", answer)
+                    if not sentence.rstrip().endswith("?")), "Pending proposal reported as booked")
     question = "Sơn gel giá bao nhiêu và tiệm mấy giờ đóng cửa em?"
     second, inquiry_tools, _ = await execute(db, user, question, "inquiry", first)
     require(second["thread_id"] == first["thread_id"] and second["interrupt"]
@@ -89,6 +97,8 @@ async def flow(db):
                 for hour, period, minute in scan_times(second["answer"])),
             "Side inquiry omitted the closing time")
     require(await db.appointments.count_documents(owner) == 0, "An appointment exists before approval")
+    require(await db.proposals.find_one({"_id": proposal["_id"], **owner}) == proposal,
+            "Side inquiry changed the pending proposal")
     action = ResumeAction("approve")
     third, approval_tools, _ = await execute(db, user, action, "approve", second)
     require(third["interrupt"] is None and not approval_tools, "Direct approval invoked tools or re-paused")
@@ -109,10 +119,15 @@ async def flow(db):
             "Inquiry is missing fresh catalog price evidence")
     require(any(fact["kind"] == "time" and fact["role"] == "shop_close"
                 for fact in inquiry_facts), "Inquiry is missing fresh closing-time evidence")
-    decisions = [row for row in rows.values() if row.get("decision")]
-    require(len(decisions) == 1 and decisions[0]["turn_id"] == third["turn_id"]
-            and decisions[0]["decision"]["outcome"] == "approved"
-            and decisions[0]["decision"]["proposal_id"] == proposal_id, "Decision receipt differs")
+    require(rows[first["turn_id"]].get("decision") is None, "Booking unexpectedly recorded a decision")
+    audit = rows[second["turn_id"]].get("decision")
+    require(audit is None or (audit.get("outcome") == "kept" and audit.get("kind") == "book"
+                              and audit.get("proposal_id") == proposal_id and audit.get("appointment_id") is None),
+            "Side inquiry recorded an unexpected decision")
+    approval = rows[third["turn_id"]].get("decision") or {}
+    require(approval.get("outcome") == "approved" and approval.get("kind") == "book"
+            and approval.get("proposal_id") == proposal_id
+            and approval.get("appointment_id") == str(after["appointments"][0]["_id"]), "Decision receipt differs")
     replay, _, replay_events = await execute(db, user, action, "approve", second)
     require(replay == third and replay_events == ["complete"] and await evidence(db) == after,
             "Approval replay changed the envelope or durable side effects")

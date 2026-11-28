@@ -297,14 +297,22 @@ async def test_restart_after_decision_transaction_before_checkpoint(salon, monke
     assert await db.appointments.count_documents({}) == 1 and len(model.calls) == 2
 
 
-async def test_smoke_assertions_through_production_turns_with_scripted_model(test_db, monkeypatch, restart_mongo_saver):
+@pytest.mark.parametrize("inquiry_audit", [False, True])
+async def test_smoke_assertions_through_production_turns_with_scripted_model(
+    test_db, monkeypatch, restart_mongo_saver, inquiry_audit,
+):
     # Use the test Motor client's Mongo settings for the sync store as well.
     from langgraph.store.mongodb import MongoDBStore
     store.set_store(MongoDBStore(test_db[store.MEMORY_COLLECTION].delegate))
+    proposed = f"Em đề xuất sơn gel {turns.S15}, chị đồng ý không ạ?"
+    initial = "Dạ em đã đặt sơn gel cho chị lúc 3 giờ chiều mai ạ." if inquiry_audit else proposed
     turns.orchestrator(monkeypatch, [
         task("service_task", "Identify gel polish"), tool_call("appointment_task", turns.BOOK_15),
-        turns.commit_reply(f"Em đề xuất sơn gel {turns.S15}, chị đồng ý không ạ?", service_action="set",
-                           use_services=True),
+        turns.commit_reply(initial, service_action="set", use_services=True),
+        *([outcome(proposed)] if inquiry_audit else []),
+        *([tool_call("decide_pending", {"label": "none", "aside": None, "change": None,
+                                        "reason": "The customer asks about prices and opening hours."})]
+          if inquiry_audit else []),
         task("service_task", "Price of gel polish"), tool_call("shop_info_task", turns.SHOP),
         outcome(f"Sơn gel giá 120 nghìn ạ. {turns.HOURS_TEXT}")])
     gel = [tool_call("search_services", {"query": "sơn gel"}), result(status="ok")]
@@ -312,6 +320,31 @@ async def test_smoke_assertions_through_production_turns_with_scripted_model(tes
                                  *gel, *turns.shop_hours()])
     await smoke_flow(test_db)
     assert await test_db.checkpoints.count_documents({}) > 0
+    booking = await test_db.salon_turns.find_one({"client_message_id": "book"})
+    assert booking["complete"]["answer"] == proposed
+    inquiry = await test_db.salon_turns.find_one({"client_message_id": "inquiry"})
+    assert (inquiry["decision"] or {}).get("outcome") == ("kept" if inquiry_audit else None)
+
+
+async def test_smoke_rejects_customer_visible_booking_confirmation_before_approval(test_db, monkeypatch):
+    from scripts import smoke_native_booking as smoke
+
+    turns.orchestrator(monkeypatch, [
+        task("service_task", "Identify gel polish"), tool_call("appointment_task", turns.BOOK_15),
+        turns.commit_reply(f"Em đề xuất sơn gel {turns.S15}, chị đồng ý không ạ?",
+                           service_action="set", use_services=True)])
+    turns.subagents(monkeypatch, [tool_call("search_services", {"query": "sơn gel"}), result(status="ok"),
+                                 tool_call("hold_slot", {"iso": turns.ISO15}), result(status="ok")])
+    execute = smoke.execute
+
+    async def leaked_answer(db, user, request, key, previous=None):
+        assert key == "book", "smoke accepted a false booking confirmation"
+        done, tools, events = await execute(db, user, request, key, previous)
+        return {**done, "answer": "Dạ em đã đặt sơn gel cho chị lúc 3 giờ chiều Chủ Nhật 29/11 ạ."}, tools, events
+
+    monkeypatch.setattr(smoke, "execute", leaked_answer)
+    with pytest.raises(RuntimeError, match="reported as booked"):
+        await smoke_flow(test_db)
 
 
 async def test_list_appointments_while_proposal_pending_is_read_only(salon, monkeypatch):
