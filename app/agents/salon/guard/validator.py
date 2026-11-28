@@ -311,14 +311,38 @@ def _names_booked_service(after: list[str], service_names: list[list[str]]) -> b
     return any(after[:len(name)] == name for name in service_names)
 
 
+def _receptionist_confirms(before: list[str], after: list[str], service_names: list[list[str]]) -> bool:
+    # "Em xác nhận" performs the confirmation. In "chị giúp em xác nhận",
+    # the receptionist is the beneficiary and the customer is being asked.
+    while before and before[-1] in {"da", "vua", "xin"}:
+        before = before[:-1]
+    if (not before or before[-1] not in {"em", "tiem", "toi"}
+            or before[-2:-1] in (["giup"], ["cho"], ["nho"])
+            or {"neu", "khi"}.intersection(after) or "duoc khong" in " ".join(after)):
+        return False
+    if after[:1] == ["lich"]:
+        return after[1:3] not in (["mo", "cua"], ["dong", "cua"], ["lam", "viec"])
+    return bool(after and _names_booked_service(after, service_names))
+
+
 def _claim_kinds(clause: str, service_names: list[list[str]]):
     original = words(clause)
     tokens = [strip_diacritics(w) for w in original]
     for i, word in enumerate(tokens):
         kind = _ACTIONS.get(word)
-        if kind is None or original[i] == "đợi":
+        confirmation = tokens[i:i + 2] == ["xac", "nhan"]
+        if not confirmation and (kind is None or original[i] == "đợi"):
             continue
         before, after = original[:i], tokens[i + 1:]
+        if confirmation:
+            after = tokens[i + 2:]
+            if after[:1] == ["lai"]:
+                after = after[1:]
+            kind = "book"
+            if after and after[0] in {"dat", "doi", "huy"}:
+                kind, after = _ACTIONS[after[0]], after[1:]
+            if not _receptionist_confirms(tokens[:i], after, service_names):
+                continue
         if (not after or "chờ" in before or "để" in before
                 or {"neu", "khi", "se", "muon", "can", "chua", "khong"}.intersection(tokens[:i])
                 or "co the" in " ".join(tokens[:i])):
@@ -337,7 +361,8 @@ def _claim_kinds(clause: str, service_names: list[list[str]]):
                 "lich" in after or "xong" in after or after[0] == "sang"
                 or kind == "book" and _names_booked_service(after, service_names)):
             continue
-        if any(w in {"đã", "da"} for w in before[-2:]) or "xong" in after or "roi" in after and "em" in before:
+        if (confirmation or any(w in {"đã", "da"} for w in before[-2:])
+                or "xong" in after or "roi" in after and "em" in before):
             yield kind, after
 
 

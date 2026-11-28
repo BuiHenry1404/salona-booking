@@ -109,10 +109,21 @@ async def flow(db):
     # Independent of the production guard: catch the affirmative wording observed on Azure
     # even if the DB transitions, gate and published ledger all agree.
     answer = strip_diacritics(first["answer"].casefold())
-    completed_booking = (r"^(?:da(?: (?:anh chi|chi|anh))?[\s,]+)?(?:(?:ben )?em|tiem) da "
-                         r"(?:dat|chot) (?:lich|xong|(?:dich vu )?son gel)\b")
-    require(not any(re.match(completed_booking, sentence.strip()) for sentence in re.split(r"(?<=[.!?;])", answer)
-                    if not sentence.rstrip().endswith("?")), "Pending proposal reported as booked")
+    customer = r"(?:anh chi|anh|chi|co|chu|bac)"
+    invitation = rf"\b{customer} (?:vui long |co the |co )?(?:(?:bam|nhan) (?:nut )?)?(?:xac nhan|dong y)\b"
+    speaker = rf"^(?:da(?: {customer}(?: oi)?)?[\s,]+)?(?:(?:ben )?em|tiem) "
+    completed_booking = speaker + r"da (?:dat|chot) (?:lich|xong|(?:dich vu )?son gel)\b"
+    self_confirmation = speaker + r"(?:(?:da|xin) )?xac nhan (?:lai )?(?:lich|(?:dich vu )?son gel)\b"
+    for sentence in re.split(r"(?<=[.!?;])", answer):
+        sentence = sentence.strip()
+        if not sentence.endswith("?"):
+            conditional = re.search(rf"\b(?:neu|khi) {invitation}", sentence)
+            require(not (re.match(completed_booking, sentence) or re.match(self_confirmation, sentence) and not conditional),
+                    "Pending proposal reported as booked")
+    proposed = rf"\b(?:em|tiem) (?:(?:da |xin )?(?:tao|gui) (?:{customer} )?)?de xuat\b|\bday la de xuat\b|^de xuat\b"
+    awaiting = rf"\bcho (?:{customer} )?(?:xac nhan|dong y)\b"
+    require(any(re.search(pattern, answer) for pattern in (proposed, invitation, awaiting)),
+            "Booking reply omitted that the proposal is awaiting customer confirmation")
     question = "Sơn gel giá bao nhiêu và tiệm mấy giờ đóng cửa em?"
     second, inquiry_tools, _ = await execute(db, user, question, "inquiry", first)
     require(second["thread_id"] == first["thread_id"] and second["interrupt"]

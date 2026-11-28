@@ -387,6 +387,43 @@ def test_named_service_completion_needs_its_matching_approval():
 
 
 @pytest.mark.parametrize("text", [
+    "Dạ chị ơi, em xin lỗi vì nhầm lúc nãy. Em xác nhận lịch sơn gel của chị vào Chủ Nhật 29/11, 3 giờ chiều ạ.",
+    "Bên em đã xác nhận lịch sơn gel cho chị.",
+    "Em xin xác nhận lịch sơn gel cho chị.",
+    "Dạ chị ơi, em xin xác nhận lại lịch sơn gel của chị.",
+    "Em xac nhan son gel cho chi.",
+])
+def test_receptionist_cannot_confirm_a_pending_service(text):
+    pending = pending_at(at(15), service_ids=[GEL.id])
+    results = turn_results(snapshot=a_snapshot(pending=pending))
+    assert "ungrounded_booking_claim" in _codes(text, results)
+
+
+def test_confirmation_is_grounded_in_a_matching_decision():
+    results = turn_results(pending_outcome=outcome(at(15), service_ids=[GEL.id]),
+                           turn_facts=[service_fact(CAT), service_fact(GEL)])
+    assert not _codes("Em xác nhận lịch sơn gel cho chị lúc 3 giờ chiều.", results)
+    assert "ungrounded_booking_claim" in _codes("Em xác nhận lịch cắt tóc nữ cho chị.", results)
+
+
+@pytest.mark.parametrize("text", [
+    "Chị xác nhận lịch sơn gel giúp em nhé.",
+    "Chị giúp em xác nhận lịch sơn gel nhé.",
+    "Em nhờ chị xác nhận lịch sơn gel.",
+    "Em đã tạo đề xuất đặt lịch sơn gel để chị xác nhận.",
+    "Em sẽ xác nhận lịch sơn gel khi chị đồng ý.",
+    "Em xác nhận lịch sơn gel nếu chị đồng ý.",
+    "Em xác nhận lịch sơn gel được không ạ?",
+    "Em chưa xác nhận lịch sơn gel cho chị.",
+    "Em xác nhận giá sơn gel là 120 nghìn ạ.",
+    "Em xác nhận lịch mở cửa của tiệm ạ.",
+])
+def test_customer_confirmation_and_nonbooking_confirmation_are_allowed(text):
+    results = turn_results(snapshot=a_snapshot(pending=pending_at(at(15), service_ids=[GEL.id])))
+    assert not _codes(text, results)
+
+
+@pytest.mark.parametrize("text", [
     "Em đã đặt câu hỏi về sơn gel cho tiệm.",
     "Em đã đặt câu hỏi về lịch sơn gel của tiệm.",
     "Chị đã đặt sơn gel hay cắt tóc nữ chưa?",

@@ -1,5 +1,6 @@
 """Release checks at the same native turn boundary used by the chat transport."""
 import asyncio
+import json
 
 import pytest
 from bson import ObjectId
@@ -304,13 +305,15 @@ async def test_smoke_assertions_through_production_turns_with_scripted_model(
     # Use the test Motor client's Mongo settings for the sync store as well.
     from langgraph.store.mongodb import MongoDBStore
     store.set_store(MongoDBStore(test_db[store.MEMORY_COLLECTION].delegate))
-    proposed = f"Em đề xuất sơn gel {turns.S15}, chị đồng ý không ạ?"
+    proposed = (f"Chị xác nhận lịch sơn gel {turns.S15} nhé." if response == "first"
+                else f"Em đề xuất sơn gel {turns.S15}, chị đồng ý không ạ?")
     inquiry_audit = response != "first"
     initial = "Dạ em đã đặt sơn gel cho chị lúc 3 giờ chiều mai ạ." if inquiry_audit else proposed
-    turns.orchestrator(monkeypatch, [
+    model = turns.orchestrator(monkeypatch, [
         task("service_task", "Identify gel polish"), tool_call("appointment_task", turns.BOOK_15),
         turns.commit_reply(initial, service_action="set", use_services=True),
-        *([outcome(proposed if response == "rewrite" else initial)] if inquiry_audit else []),
+        *([outcome(proposed if response == "rewrite" else "Em xác nhận lịch sơn gel của chị ạ.")]
+          if inquiry_audit else []),
         *([tool_call("decide_pending", {"label": "none", "aside": None, "change": None,
                                         "reason": "The customer asks about prices and opening hours."})]
           if inquiry_audit else []),
@@ -348,10 +351,24 @@ async def test_smoke_assertions_through_production_turns_with_scripted_model(
         assert "book=llm/answer inquiry=llm/answer approve=code/button" in capsys.readouterr().out
     inquiry = await test_db.salon_turns.find_one({"client_message_id": "inquiry"})
     assert (inquiry["decision"] or {}).get("outcome") == ("kept" if inquiry_audit else None)
+    if inquiry_audit:
+        hints = [json.loads(m.content) for call in model.calls for m in call
+                 if "ungrounded_booking_claim" in m.additional_kwargs.get("salon_guard_hint", [])]
+        assert any(h.get("pending_proposal") == {"status": "awaiting_customer_confirmation", "kind": "book",
+                   "services": ["Sơn gel"], "when": turns.S15} for h in hints)
 
 
-@pytest.mark.parametrize("opening", ["Dạ em", "Dạ anh chị, em"])
-async def test_smoke_rejects_customer_visible_booking_confirmation_before_approval(test_db, monkeypatch, opening):
+@pytest.mark.parametrize("answer,reason", [
+    ("Dạ em đã đặt sơn gel cho chị lúc 3 giờ chiều Chủ Nhật 29/11 ạ.", "reported as booked"),
+    ("Dạ anh chị, em đã đặt sơn gel cho chị lúc 3 giờ chiều Chủ Nhật 29/11 ạ.", "reported as booked"),
+    ("Dạ chị ơi, em xin lỗi vì nhầm lúc nãy. Em xác nhận lịch sơn gel của chị vào Chủ Nhật 29/11, 3 giờ chiều ạ.",
+     "reported as booked"),
+    ("Em xác nhận lịch sơn gel của chị. Chị xem lại đề xuất nhé.", "reported as booked"),
+    ("Dạ chị ơi, em xin xác nhận lại lịch sơn gel của chị. Chị xem lại đề xuất nhé.", "reported as booked"),
+    ("Dạ sơn gel lúc 3 giờ chiều mai ạ.", "awaiting customer confirmation"),
+    ("Dạ em chưa có đề xuất sơn gel cho chị ạ.", "awaiting customer confirmation"),
+])
+async def test_smoke_rejects_customer_visible_booking_confirmation_before_approval(test_db, monkeypatch, answer, reason):
     from scripts import smoke_native_booking as smoke
 
     turns.orchestrator(monkeypatch, [
@@ -365,10 +382,10 @@ async def test_smoke_rejects_customer_visible_booking_confirmation_before_approv
     async def leaked_answer(db, user, request, key, previous=None):
         assert key == "book", "smoke accepted a false booking confirmation"
         done, tools, events = await execute(db, user, request, key, previous)
-        return {**done, "answer": f"{opening} đã đặt sơn gel cho chị lúc 3 giờ chiều Chủ Nhật 29/11 ạ."}, tools, events
+        return {**done, "answer": answer}, tools, events
 
     monkeypatch.setattr(smoke, "execute", leaked_answer)
-    with pytest.raises(RuntimeError, match="reported as booked"):
+    with pytest.raises(RuntimeError, match=reason):
         await smoke_flow(test_db)
 
 

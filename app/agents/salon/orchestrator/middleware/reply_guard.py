@@ -95,8 +95,15 @@ async def rejected_reply(state, context, db, holder, codes, *, inputs=None, forc
         logger.info("guard_rejected", extra={"turn_id": context.turn_id, "codes": codes})
         hint = " ".join(HINTS.get(c, HINTS["invalid_booking_outcome"]).format(phone=plan.phone or "")
                         for c in codes)
+        feedback = {"rejected": codes, "hint": hint}
+        pending = results.snapshot.pending
+        if "ungrounded_booking_claim" in codes and pending:
+            feedback["pending_proposal"] = {
+                "status": "awaiting_customer_confirmation", "kind": pending.kind, "when": pending.at.spoken,
+                "services": [results.services[sid].name for sid in pending.service_ids if sid in results.services],
+            }
         return {"messages": [*clean_model_output(state["messages"]),
-                             HumanMessage(content=json.dumps({"rejected": codes, "hint": hint}),
+                             HumanMessage(content=json.dumps(feedback, ensure_ascii=False),
                                           additional_kwargs={GUARD_HINT_MARK: codes})],
                 "guard_rewrites": 1, "structured_response": None, "jump_to": "model"}
     return _visible(state, grounded_fallback(results, plan), code=True)
