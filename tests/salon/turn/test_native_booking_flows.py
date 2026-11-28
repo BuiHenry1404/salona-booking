@@ -297,19 +297,20 @@ async def test_restart_after_decision_transaction_before_checkpoint(salon, monke
     assert await db.appointments.count_documents({}) == 1 and len(model.calls) == 2
 
 
-@pytest.mark.parametrize("inquiry_audit", [False, True])
+@pytest.mark.parametrize("response", ["first", "rewrite", "fallback", "missing_booking_checkpoint"])
 async def test_smoke_assertions_through_production_turns_with_scripted_model(
-    test_db, monkeypatch, restart_mongo_saver, inquiry_audit,
+    test_db, monkeypatch, restart_mongo_saver, response, capsys,
 ):
     # Use the test Motor client's Mongo settings for the sync store as well.
     from langgraph.store.mongodb import MongoDBStore
     store.set_store(MongoDBStore(test_db[store.MEMORY_COLLECTION].delegate))
     proposed = f"Em đề xuất sơn gel {turns.S15}, chị đồng ý không ạ?"
+    inquiry_audit = response != "first"
     initial = "Dạ em đã đặt sơn gel cho chị lúc 3 giờ chiều mai ạ." if inquiry_audit else proposed
     turns.orchestrator(monkeypatch, [
         task("service_task", "Identify gel polish"), tool_call("appointment_task", turns.BOOK_15),
         turns.commit_reply(initial, service_action="set", use_services=True),
-        *([outcome(proposed)] if inquiry_audit else []),
+        *([outcome(proposed if response == "rewrite" else initial)] if inquiry_audit else []),
         *([tool_call("decide_pending", {"label": "none", "aside": None, "change": None,
                                         "reason": "The customer asks about prices and opening hours."})]
           if inquiry_audit else []),
@@ -318,15 +319,39 @@ async def test_smoke_assertions_through_production_turns_with_scripted_model(
     gel = [tool_call("search_services", {"query": "sơn gel"}), result(status="ok")]
     turns.subagents(monkeypatch, [*gel, tool_call("hold_slot", {"iso": turns.ISO15}), result(status="ok"),
                                  *gel, *turns.shop_hours()])
+    if response == "missing_booking_checkpoint":
+        # Keep the actual turn and its fallback. Simulate a missing original
+        # model checkpoint while leaving the later structured keep rewrite.
+        saver = turns.checkpoint.get_checkpointer()
+        history = saver.alist
+
+        async def without_apply(*args, **kwargs):
+            async for item in history(*args, **kwargs):
+                state = item.checkpoint["channel_values"]
+                structured = state.get("structured_response") or {}
+                if structured.get("booking", {}).get("action") != "apply":
+                    yield item
+
+        monkeypatch.setattr(saver, "alist", without_apply)
+        with pytest.raises(RuntimeError, match="structured booking"):
+            await smoke_flow(test_db)
+        return
+
     await smoke_flow(test_db)
     assert await test_db.checkpoints.count_documents({}) > 0
     booking = await test_db.salon_turns.find_one({"client_message_id": "book"})
-    assert booking["complete"]["answer"] == proposed
+    if response == "fallback":
+        assert "đề xuất" in booking["complete"]["answer"] and "xác nhận" in booking["complete"]["answer"]
+        assert "book=code/fallback inquiry=llm/answer approve=code/button" in capsys.readouterr().out
+    else:
+        assert booking["complete"]["answer"] == proposed
+        assert "book=llm/answer inquiry=llm/answer approve=code/button" in capsys.readouterr().out
     inquiry = await test_db.salon_turns.find_one({"client_message_id": "inquiry"})
     assert (inquiry["decision"] or {}).get("outcome") == ("kept" if inquiry_audit else None)
 
 
-async def test_smoke_rejects_customer_visible_booking_confirmation_before_approval(test_db, monkeypatch):
+@pytest.mark.parametrize("opening", ["Dạ em", "Dạ anh chị, em"])
+async def test_smoke_rejects_customer_visible_booking_confirmation_before_approval(test_db, monkeypatch, opening):
     from scripts import smoke_native_booking as smoke
 
     turns.orchestrator(monkeypatch, [
@@ -340,7 +365,7 @@ async def test_smoke_rejects_customer_visible_booking_confirmation_before_approv
     async def leaked_answer(db, user, request, key, previous=None):
         assert key == "book", "smoke accepted a false booking confirmation"
         done, tools, events = await execute(db, user, request, key, previous)
-        return {**done, "answer": "Dạ em đã đặt sơn gel cho chị lúc 3 giờ chiều Chủ Nhật 29/11 ạ."}, tools, events
+        return {**done, "answer": f"{opening} đã đặt sơn gel cho chị lúc 3 giờ chiều Chủ Nhật 29/11 ạ."}, tools, events
 
     monkeypatch.setattr(smoke, "execute", leaked_answer)
     with pytest.raises(RuntimeError, match="reported as booked"):
