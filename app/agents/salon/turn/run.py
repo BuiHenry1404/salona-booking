@@ -478,11 +478,15 @@ async def _resolve(db, user, question, client_message_id, thread_id, interrupt_i
     return ledger, record
 
 
-async def _supersede(thread_id: str, running: _Running):
+async def _supersede(thread_id: str, running: _Running, *, recovery: bool):
     lock = _THREAD_LOCKS.setdefault(thread_id, asyncio.Lock())
     async with lock:
         previous = _ACTIVE_TURNS.get(thread_id)
         if previous and not previous.task.done():
+            # Only a new customer action may replace a live writer. Decide
+            # under the same lock that installs its successor.
+            if recovery:
+                raise _Rejected("stale")
             if not previous.protected:
                 previous.task.cancel()
             await asyncio.wait({previous.task})
@@ -547,9 +551,6 @@ async def _execute(db, user, ledger, record, running, events) -> AgentEvent:
         recovered = await _unpublished(turn, record)
         if recovered:
             return recovered
-        if thread_id in _ACTIVE_TURNS:
-            # A late retry cannot take ownership away from a newer active writer.
-            raise _Rejected("stale")
     if record["kind"] == "typed":
         quota = RateLimitService(db)
         key = f"chat:user:{user.id}"
@@ -572,7 +573,7 @@ async def _execute(db, user, ledger, record, running, events) -> AgentEvent:
     if not record.get("dispatch_mode"):
         await threads.repository.touch(thread_id, last_turn_at=record["asked_at"])
     running.admitted.set()
-    await _supersede(thread_id, running)
+    await _supersede(thread_id, running, recovery=bool(record.get("dispatch_mode")))
     try:
         events.put_nowait(AgentEvent("turn_started"))
         turn = turn or _build_turn(db, user, ledger, record)

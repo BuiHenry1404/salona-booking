@@ -1716,3 +1716,59 @@ async def test_denied_turns_do_not_extend_carryover_or_claim_consolidation(test_
     new = completed(await keyed(test_db, user, "Chào", "accepted"))
     assert new["thread_id"] != previous["thread_id"] and seen == [previous["thread_id"]]
     assert len(model.calls) == 2 and await test_db.conversation_threads.count_documents({}) == 2
+
+
+async def test_late_retry_cannot_cancel_writer_that_started_during_quota(test_db, monkeypatch):
+    from app.services.rate_limit import RateLimitService
+
+    await default_hours(test_db)
+    user = await a_user(test_db)
+    model = orchestrator(monkeypatch, [outcome(), Hang(), outcome("Dạ em nghe ạ.")])
+    intro = completed(await keyed(test_db, user, "Chào", "intro"))
+    interrupted = asyncio.create_task(keyed(test_db, user, "Tin cũ", "old"))
+    await wait_until(lambda: len(model.calls) == 2)
+    interrupted.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await interrupted
+    old = await test_db.salon_turns.find_one({"client_message_id": "old"})
+
+    quota_entered, release_retry = asyncio.Event(), asyncio.Event()
+    writer_entered, release_writer = asyncio.Event(), asyncio.Event()
+    admit = RateLimitService.check_and_hit
+    respond = type(model)._anext
+
+    async def held_admission(service, *args, **kwargs):
+        await admit(service, *args, **kwargs)
+        if kwargs.get("turn_id") == old["turn_id"]:
+            quota_entered.set()
+            await release_retry.wait()
+
+    async def held_reply(self, messages):
+        writer_entered.set()
+        await release_writer.wait()
+        return await respond(self, messages)
+
+    monkeypatch.setattr(RateLimitService, "check_and_hit", held_admission)
+    monkeypatch.setattr(type(model), "_anext", held_reply)
+    retry = asyncio.create_task(keyed(test_db, user, "Tin cũ", "old"))
+    await asyncio.wait_for(quota_entered.wait(), 5)
+    writer = asyncio.create_task(keyed(test_db, user, "Tin mới", "new"))
+    try:
+        await asyncio.wait_for(writer_entered.wait(), 5)
+        assert await keyed(test_db, user, "Chào", "intro") == [AgentEvent("complete", intro)]
+        release_retry.set()
+        result = await asyncio.wait_for(retry, 5)
+        assert result[-1].data.get("code") == "stale"
+        release_writer.set()
+        assert completed(await writer)["answer"] == "Dạ em nghe ạ."
+    finally:
+        release_retry.set()
+        release_writer.set()
+        await asyncio.gather(retry, writer, return_exceptions=True)
+
+    messages = await thread_messages(test_db, user)
+    assert [m.text for m in messages if isinstance(m, HumanMessage)] == ["Chào", "Tin cũ", "Tin mới"]
+    assert len(model.calls) == 3
+    history = (await test_db.conversations.find_one({}))["messages"]
+    assert [m["content"] for m in history if m["role"] == "user"] == ["Chào", "Tin mới"]
+    assert await test_db.rate_limits.count_documents({"key": f"chat:user:{user.id}"}) == 3
