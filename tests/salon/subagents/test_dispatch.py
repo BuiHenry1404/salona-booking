@@ -103,6 +103,7 @@ async def test_snapshot_injects_scoped_context_for_appointment_and_shop_info(tes
     assert "Address:" not in appt_prompt
     assert "Staff note:" not in appt_prompt
     assert "VIP customer note" not in appt_prompt
+    assert "Customer memory" not in appt_prompt
     assert "Active booking context:" in appt_prompt
     assert known_day.isoformat() in appt_prompt
     assert "Action: validate_book" in appt_prompt
@@ -126,6 +127,7 @@ async def test_snapshot_injects_scoped_context_for_appointment_and_shop_info(tes
     assert "Upcoming:" not in shop_prompt
     assert "Address:" not in shop_prompt
     assert "Staff note:" not in shop_prompt
+    assert "Customer memory" not in shop_prompt
     assert "Orchestrator request: Check opening hours" in shop_prompt
 
 

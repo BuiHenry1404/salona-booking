@@ -3,6 +3,8 @@ from __future__ import annotations
 
 from datetime import date, datetime
 
+from langchain_core.messages import ToolMessage
+
 from app.agents.salon.guard.clocks import is_known
 from app.agents.salon.guard.results import (
     artifact_facts,
@@ -11,7 +13,6 @@ from app.agents.salon.guard.results import (
     short_label,
     spoken_price,
 )
-from langchain_core.messages import ToolMessage
 from app.agents.salon.shared.text_scan import scan_money
 from app.core.clock import TZ, to_local
 from app.core.config import settings

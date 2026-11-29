@@ -18,7 +18,7 @@ from app.agents.salon.subagents.shop_info.tools import make_shop_info_tools
 from app.core.clock import TZ, now_utc, to_local
 from app.services.shop import ShopService
 from tests.fakes import scripted, tool_call
-from tests.salon.subagents import a_runtime, a_user, default_hours, result, tomorrow_at, use_model
+from tests.salon.subagents import a_runtime, a_user, default_hours, result, use_model
 
 
 async def _run(db, user, *, question="", request="Shop hours", asked_at: datetime | None = None):

@@ -26,7 +26,11 @@ from motor.motor_asyncio import AsyncIOMotorDatabase
 from pydantic import BaseModel, Field, model_validator
 
 from app.agents.llm import build_chat_model
-from app.agents.salon.shared.context import UNTRUSTED_LABEL, TurnSnapshot, render_context
+from app.agents.salon.shared.context import (
+    UNTRUSTED_LABEL,
+    TurnSnapshot,
+    render_context,
+)
 from app.agents.salon.shared.schemas import AgentName, QuestionField
 from app.core.clock import to_local
 from app.core.config import settings

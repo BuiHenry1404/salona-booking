@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import json
 from datetime import date, datetime, time, timedelta
-from typing import Annotated, Any, Literal, Optional
+from typing import Annotated, Any, Literal
 from zoneinfo import ZoneInfo
 
 from langchain.tools import ToolRuntime
@@ -11,7 +11,7 @@ from langchain_core.tools import tool
 from pydantic import BaseModel, Field
 
 from app.agents.salon.shared.timeparse import _to_24h
-from app.core.clock import TZ, now_utc, to_local
+from app.core.clock import TZ, ensure_aware, now_utc
 from app.core.config import settings
 from app.core.slots import SLOT_MINUTES, next_slot_after
 from app.core.vi_format import format_vi_datetime
@@ -42,14 +42,14 @@ _RELATIVE_DAY_OFFSETS: dict[str, int] = {
 
 class TemporalExtraction(BaseModel):
     date_kind: DateKind = "none"
-    relative_day: Optional[RelativeDay] = None
-    weekday: Optional[int] = None
-    week_offset: Optional[int] = None
-    day_of_month: Optional[int] = None
-    month: Optional[int] = None
-    year: Optional[int] = None
-    hour: Optional[int] = None
-    minute: Optional[int] = None
+    relative_day: RelativeDay | None = None
+    weekday: int | None = None
+    week_offset: int | None = None
+    day_of_month: int | None = None
+    month: int | None = None
+    year: int | None = None
+    hour: int | None = None
+    minute: int | None = None
     part_of_day: PartOfDay = "none"
     is_now: bool = False
     approximate: bool = False
@@ -59,12 +59,12 @@ class TemporalExtraction(BaseModel):
 class ParseTimeOutput(BaseModel):
     status: ParseTimeStatus
     purpose: TimePurpose = "booking_slot"
-    date: Optional[str] = None
-    time: Optional[str] = None
-    iso: Optional[str] = None
-    spoken: Optional[str] = None
+    date: str | None = None
+    time: str | None = None
+    iso: str | None = None
+    spoken: str | None = None
     missing_fields: list[str] = Field(default_factory=list)
-    reason: Optional[str] = None
+    reason: str | None = None
 
 
 def _hhmm_minutes(hhmm: str) -> int:
@@ -142,16 +142,21 @@ def resolve_date(
         month = extraction.month
         if day_of_month is None or month is None:
             return None, "invalid_date"
-        year = extraction.year if extraction.year is not None else today.year
-        try:
-            target = date(year, month, day_of_month)
-        except ValueError:
-            return None, "invalid_date"
-        if extraction.year is None and target < today and month < today.month:
+        if extraction.year is not None:
             try:
-                target = date(today.year + 1, month, day_of_month)
+                target = date(extraction.year, month, day_of_month)
             except ValueError:
                 return None, "invalid_date"
+        else:
+            try:
+                target = date(today.year, month, day_of_month)
+            except ValueError:
+                target = None
+            if target is None or (target < today and month < today.month):
+                try:
+                    target = date(today.year + 1, month, day_of_month)
+                except ValueError:
+                    return None, "invalid_date"
         if target < today:
             return target, "time_passed"
         if target > today + timedelta(days=MAX_DAYS_AHEAD):
@@ -206,7 +211,7 @@ def evaluate_parse_time(
     allow_context_date: bool = False,
     shop_hours: ShopHours | None = None,
 ) -> ParseTimeOutput:
-    local_ref = to_local(reference_datetime)
+    local_ref = ensure_aware(reference_datetime)
     tz = local_ref.tzinfo or TZ
     p = extraction.purpose
 
@@ -224,7 +229,7 @@ def evaluate_parse_time(
             return ParseTimeOutput(status="invalid", purpose=p, missing_fields=[], reason="conflicting_date_fields")
         if p == "target_booking":
             return ParseTimeOutput(status="invalid", purpose=p, missing_fields=[], reason="invalid_time")
-        start = local_ref.replace(second=0, microsecond=0) if p == "inquiry" else to_local(next_slot_after(local_ref))
+        start = local_ref.replace(second=0, microsecond=0) if p == "inquiry" else next_slot_after(local_ref).astimezone(tz)
         if extraction.approximate:
             return ParseTimeOutput(
                 status="needs_confirmation",
@@ -311,7 +316,7 @@ def evaluate_parse_time(
                 reason="off_grid",
             )
         if local_ref - timedelta(minutes=SLOT_MINUTES) < start_at <= local_ref:
-            start_at = to_local(next_slot_after(local_ref))
+            start_at = next_slot_after(local_ref).astimezone(tz)
     elif past:
         return ParseTimeOutput(status="invalid", purpose=p, date=day_str, time=time_str, missing_fields=[], reason="time_passed")
 
@@ -345,28 +350,28 @@ async def parse_time(
         description="Date expression type from customer words ONLY: none (no date stated), "
                     "relative_day, weekday, relative_weekday, exact_date, or ambiguous.",
     )] = "none",
-    relative_day: Annotated[Optional[RelativeDay], Field(
+    relative_day: Annotated[RelativeDay | None, Field(
         description="ONLY for date_kind=relative_day: today, tomorrow, or day_after_tomorrow.",
     )] = None,
-    weekday: Annotated[Optional[int], Field(
+    weekday: Annotated[int | None, Field(
         description="ONLY for weekday or relative_weekday: 0=Monday..6=Sunday.",
     )] = None,
-    week_offset: Annotated[Optional[int], Field(
+    week_offset: Annotated[int | None, Field(
         description="ONLY for relative_weekday: 0=this week, 1=next week (default 1).",
     )] = None,
-    day_of_month: Annotated[Optional[int], Field(
+    day_of_month: Annotated[int | None, Field(
         description="ONLY for exact_date: calendar day 1..31.",
     )] = None,
-    month: Annotated[Optional[int], Field(
+    month: Annotated[int | None, Field(
         description="ONLY for exact_date: calendar month 1..12.",
     )] = None,
-    year: Annotated[Optional[int], Field(
+    year: Annotated[int | None, Field(
         description="ONLY for exact_date: optional 4-digit year.",
     )] = None,
-    hour: Annotated[Optional[int], Field(
+    hour: Annotated[int | None, Field(
         description="Clock hour as said by customer (1-12 with part_of_day, or 0-23).",
     )] = None,
-    minute: Annotated[Optional[int], Field(
+    minute: Annotated[int | None, Field(
         description="Minute 0-59, or null when on the hour.",
     )] = None,
     part_of_day: Annotated[PartOfDay, Field(

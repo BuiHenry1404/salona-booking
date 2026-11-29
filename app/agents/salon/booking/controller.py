@@ -328,6 +328,7 @@ class _TurnFacts:
                     if (
                         not isinstance(candidates, list)
                         or len(candidates) != 1
+                        or not isinstance(candidates[0], dict)
                         or not isinstance(target, dict)
                         or not isinstance(applied, list)
                         or target.get("status") != "booked"
@@ -412,6 +413,10 @@ def _apply_appointment_fields(
             "iso": target["previous_at"]["iso"],
             "spoken": target["previous_at"]["spoken"],
         }
+    elif request.get("target_id"):
+        if request["target_id"] in used_targets:
+            raise _bad_evidence()
+        used_targets.add(request["target_id"])
 
     time_action = mutation["time_action"]
     day = mutation["day"]
@@ -443,9 +448,6 @@ def _apply_appointment_fields(
         )
         if hold is None:
             raise _bad_evidence()
-        if request["kind"] == "move" and request["previous_at"] is not None:
-            if key == _utc_key(request["previous_at"]["iso"]):
-                raise _bad_evidence()
         local = to_local(_parse_aware_iso(hold["iso"]))
         local_day = local.date().isoformat()
         if day is not None and day != local_day:
@@ -453,6 +455,19 @@ def _apply_appointment_fields(
         used_holds.add(key)
         request["held"] = {"iso": hold["iso"], "spoken": hold["spoken"]}
         request["day"] = _day_moment(local_day)
+    elif isinstance(request.get("held"), dict) and request["held"].get("iso"):
+        held_key = _utc_key(request["held"]["iso"])
+        if held_key in used_holds:
+            raise _bad_evidence()
+        used_holds.add(held_key)
+
+    if (
+        request["kind"] == "move"
+        and request.get("previous_at") is not None
+        and request.get("held") is not None
+        and _utc_key(request["held"]["iso"]) == _utc_key(request["previous_at"]["iso"])
+    ):
+        raise _bad_evidence()
 
     return baseline
 

@@ -12,7 +12,6 @@ from __future__ import annotations
 
 import asyncio
 from datetime import datetime, time, timedelta, timezone
-from typing import Optional
 from uuid import uuid4
 
 import pytest
@@ -716,7 +715,7 @@ async def test_first_turn_of_a_new_conversation_consolidates_memory(
         RuntimeError("memory model down"),
     ]
     start = to_local(now_utc()).date() - timedelta(days=3)
-    clock: dict[str, Optional[datetime]] = {"now": None}
+    clock: dict[str, datetime | None] = {"now": None}
     monkeypatch.setattr(run_module, "now_ms", lambda: clock["now"])
 
     clock["now"] = _vn(start, 23, 58)
@@ -748,7 +747,7 @@ async def test_consolidation_finishes_even_if_its_turn_is_superseded(
     no_azure.replies[:] = [
         Hang(0.5, then={"preferences": ["Thích sơn gel màu nhạt"], "notes": [], "last_visit": None})]
     start = to_local(now_utc()).date() - timedelta(days=3)
-    clock: dict[str, Optional[datetime]] = {"now": _vn(start, 10, 0)}
+    clock: dict[str, datetime | None] = {"now": _vn(start, 10, 0)}
     monkeypatch.setattr(run_module, "now_ms", lambda: clock["now"])
     completed(await turn(test_db, user, "chào em"))
 
@@ -882,6 +881,7 @@ def commit_reply(text, *, kind="book", transition="open", service_action="clear"
                             if isinstance(row, dict) and row.get("id")
                         )
 
+        assert len(holds) <= 1
         time_action = "clear" if kind == "cancel" else ("set" if holds else "keep")
         start_at = holds[0] if time_action == "set" else None
         day = None if (kind == "cancel" or time_action == "set" or not days) else days[-1]

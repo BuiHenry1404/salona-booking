@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import json
 from datetime import date, datetime
-from typing import Annotated, Optional
+from typing import Annotated
 
 from langchain.tools import tool
 from langchain_core.tools import BaseTool
@@ -139,10 +139,10 @@ def make_appointment_tools(ctx: RunContext) -> list[BaseTool]:
     @tool
     async def find_free_slots(
         day: Annotated[str, Field(description="YYYY-MM-DD copied from parse_time's date.")],
-        around: Annotated[Optional[str], Field(
+        around: Annotated[str | None, Field(
             description="Optional HH:MM (from parse_time's time) or full ISO (from parse_time's iso).",
         )] = None,
-        replaces_appointment_id: Annotated[Optional[str], Field(
+        replaces_appointment_id: Annotated[str | None, Field(
             description="For moves: existing appointment_id being moved.",
         )] = None,
     ) -> str:
@@ -160,12 +160,12 @@ def make_appointment_tools(ctx: RunContext) -> list[BaseTool]:
 
     @tool
     async def resolve_target(
-        selected_iso: Annotated[Optional[str], Field(
+        selected_iso: Annotated[str | None, Field(
             description="Optional full ISO datetime copied from parse_time(purpose='target_booking') THIS turn. "
                         "Whenever the customer mentions an existing appointment's time (even if already shown in <context> Upcoming), "
                         "you MUST call parse_time(..., purpose='target_booking') first—never copy an ISO straight from <context>.",
         )] = None,
-        selected_service_id: Annotated[Optional[str], Field(
+        selected_service_id: Annotated[str | None, Field(
             description="Optional service_id copied from service_task(purpose='cancel_target' or 'move_target') THIS turn when the customer explicitly identified an existing booking by service.",
         )] = None,
     ) -> str:
@@ -208,7 +208,7 @@ def make_appointment_tools(ctx: RunContext) -> list[BaseTool]:
         iso: Annotated[str, Field(
             description="Full ISO datetime copied unchanged from a valid parse_time result.",
         )],
-        replaces_appointment_id: Annotated[Optional[str], Field(
+        replaces_appointment_id: Annotated[str | None, Field(
             description="For moves: appointment_id of the booking being moved.",
         )] = None,
     ) -> str:

@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 from datetime import date, datetime
 from types import SimpleNamespace
+from zoneinfo import ZoneInfo
 
 from app.agents.salon.subagents.time_tool import (
     ParseTimeOutput,
@@ -85,6 +86,30 @@ def test_exact_date_and_year_rollover_and_invalid_calendar_date():
 
     feb30 = _eval({"date_kind": "exact_date", "day_of_month": 30, "month": 2, "hour": 10, "part_of_day": "sang"})
     assert feb30.status == "invalid" and feb30.reason == "invalid_date"
+
+    feb29_rollover = _eval(
+        {"date_kind": "exact_date", "day_of_month": 29, "month": 2, "hour": 10, "part_of_day": "sang"},
+        ref=dec_ref.replace(year=2027),
+    )
+    assert feb29_rollover.status == "valid" and feb29_rollover.date == "2028-02-29"
+
+    feb29_non_leap = _eval(
+        {"date_kind": "exact_date", "day_of_month": 29, "month": 2, "hour": 10, "part_of_day": "sang"},
+        ref=dec_ref,
+    )
+    assert feb29_non_leap.status == "invalid" and feb29_non_leap.reason == "invalid_date"
+
+    feb29_too_far = _eval(
+        {"date_kind": "exact_date", "day_of_month": 29, "month": 2, "hour": 10, "part_of_day": "sang"},
+        ref=datetime(2027, 1, 15, 10, 0, tzinfo=TZ),
+    )
+    assert feb29_too_far.status == "invalid" and feb29_too_far.reason == "too_far"
+
+    feb29_explicit_bad = _eval(
+        {"date_kind": "exact_date", "day_of_month": 29, "month": 2, "year": 2027, "hour": 10, "part_of_day": "sang"},
+        ref=dec_ref.replace(year=2027),
+    )
+    assert feb29_explicit_bad.status == "invalid" and feb29_explicit_bad.reason == "invalid_date"
 
 
 def test_conflicting_date_fields_rejected():
@@ -204,3 +229,29 @@ async def test_parse_time_tool_reads_runtime_context(test_db):
     assert payload["date"] == "2026-11-30"
     assert payload["time"] == "15:00"
     assert payload["iso"] == "2026-11-30T15:00:00+07:00"
+
+
+def test_parse_time_schema_hides_runtime():
+    assert "runtime" not in parse_time.args
+
+
+def test_evaluate_parse_time_preserves_reference_timezone():
+    tokyo = ZoneInfo("Asia/Tokyo")
+    tokyo_ref = datetime(2026, 11, 29, 13, 20, tzinfo=tokyo)
+
+    out = _eval({"date_kind": "relative_day", "relative_day": "tomorrow", "hour": 15}, ref=tokyo_ref)
+    assert out.status == "valid"
+    assert out.iso == "2026-11-30T15:00:00+09:00"
+
+    snapped = _eval({"date_kind": "relative_day", "relative_day": "today", "hour": 13, "minute": 15}, ref=tokyo_ref)
+    assert snapped.status == "valid"
+    assert snapped.iso == "2026-11-29T13:30:00+09:00"
+
+    now_book = _eval({"is_now": True, "purpose": "booking_slot"}, ref=tokyo_ref)
+    assert now_book.status == "valid"
+    assert now_book.iso == "2026-11-29T13:30:00+09:00"
+
+    naive_ref = datetime(2026, 11, 29, 13, 20)
+    naive_out = _eval({"date_kind": "relative_day", "relative_day": "tomorrow", "hour": 15}, ref=naive_ref)
+    assert naive_out.status == "valid"
+    assert naive_out.iso == "2026-11-30T15:00:00+07:00"

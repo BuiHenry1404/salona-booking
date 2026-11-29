@@ -18,7 +18,7 @@ from __future__ import annotations
 
 from collections.abc import Iterable, Iterator, Sequence
 from datetime import date, datetime, timedelta, timezone
-from typing import Literal, Optional
+from typing import Literal
 
 from langchain_core.messages import BaseMessage, ToolMessage
 from motor.motor_asyncio import AsyncIOMotorDatabase
@@ -104,7 +104,7 @@ class ServiceItem(BaseModel):
 class TurnResults(BaseModel):
     snapshot: TurnSnapshot
     turn_facts: list[TurnFact]
-    pending_outcome: Optional[PendingOutcome]
+    pending_outcome: PendingOutcome | None
     turn_id: str
     turn_kind: Literal["typed", "button"]
     # Mọi dịch vụ của lượt đã tra được trong danh mục — đúng tập
@@ -116,7 +116,7 @@ class TurnResults(BaseModel):
     shop_service_names: list[str]
     # Mọi giờ có thật của lượt (kể cả giờ khách vừa nói).
     valid_clocks: set[ClockKey]
-    shop_phone: Optional[str]
+    shop_phone: str | None
     previous_replies: list[str]
     # Có đề xuất chờ, lượt gõ chữ, chưa `decide_pending`.
     active_asks: list[str] = []
@@ -136,7 +136,7 @@ class TurnResults(BaseModel):
 # ---------------------------------------------------------------------------
 
 
-def instant_of(moment: Moment) -> Optional[str]:
+def instant_of(moment: Moment) -> str | None:
     """UTC ISO của một mốc — khoá so hai mốc cùng thời điểm. Mốc không đọc được
     / không có múi giờ thì bỏ (không đoán múi giờ)."""
     try:
@@ -225,7 +225,7 @@ def artifact_facts(artifacts: Iterable[dict]) -> list[TurnFact]:
 
 
 def _turn_service_ids(snapshot: TurnSnapshot, turn_facts: list[TurnFact],
-                      pending_outcome: Optional[PendingOutcome]) -> list[str]:
+                      pending_outcome: PendingOutcome | None) -> list[str]:
     """Dịch vụ của lượt: `ServiceFact` của lượt; dịch vụ của đề xuất mới, đề
     xuất chờ, `pending_outcome`; dịch vụ của các lịch hẹn mà lượt kể (lịch
     sắp tới trùng thời điểm một `TimeFact` "appointment" của lượt)."""
@@ -289,9 +289,9 @@ def _service_items(ids: list[str], db_services: dict[str, Service],
 
 
 def _valid_clocks(snapshot: TurnSnapshot, turn_facts: list[TurnFact],
-                  pending_outcome: Optional[PendingOutcome], question: str) -> set[ClockKey]:
+                  pending_outcome: PendingOutcome | None, question: str) -> set[ClockKey]:
     """Allowed clocks from this turn, the scoped proposal, appointments and shop context."""
-    moments: list[Optional[Moment]] = [
+    moments: list[Moment | None] = [
         snapshot.pending.at if snapshot.pending else None,
         *(appointment.at for appointment in snapshot.upcoming),
     ]
@@ -327,7 +327,7 @@ def _valid_clocks(snapshot: TurnSnapshot, turn_facts: list[TurnFact],
 
 async def build_turn_results(
     db: AsyncIOMotorDatabase, *, snapshot: TurnSnapshot, turn_facts: list[TurnFact],
-    pending_outcome: Optional[PendingOutcome], turn_id: str, turn_kind: Literal["typed", "button"],
+    pending_outcome: PendingOutcome | None, turn_id: str, turn_kind: Literal["typed", "button"],
     question: str, previous_replies: list[str], pending_decided: bool, intent: dict | None = None,
 ) -> TurnResults:
     """Dựng `TurnResults` cho lượt.
@@ -359,10 +359,10 @@ async def build_turn_results(
 
 def turn_results_from(
     *, snapshot: TurnSnapshot, turn_facts: list[TurnFact],
-    pending_outcome: Optional[PendingOutcome], turn_id: str, turn_kind: Literal["typed", "button"],
+    pending_outcome: PendingOutcome | None, turn_id: str, turn_kind: Literal["typed", "button"],
     question: str, previous_replies: list[str], pending_decided: bool,
     catalog_services: dict[str, Service], shop_service_names: list[str],
-    shop_phone: Optional[str], intent_service_ids: Iterable[str] = (),
+    shop_phone: str | None, intent_service_ids: Iterable[str] = (),
 ) -> TurnResults:
     """Phần không đọc DB của `build_turn_results`: `catalog_services` là các
     dịch vụ đã tra được theo id (thừa id không sao — chỉ dịch vụ của lượt được

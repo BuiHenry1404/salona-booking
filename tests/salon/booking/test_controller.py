@@ -1228,3 +1228,153 @@ def test_pending_proposal_blocks_mutations_but_allows_inquiry():
     patch = apply(intent=before, pending="proposal", action="keep")
     assert patch["booking_commit_result"]["status"] == "noop_keep"
     assert patch["booking_intent"] == {**before, "expires_at": "2026-11-26T10:00:00+07:00"}
+
+
+@pytest.mark.parametrize("second_kind", ["cancel", "move"])
+def test_continue_retaining_target_id_blocks_duplicate_target_in_same_turn(second_kind):
+    before = active("move", target_id=TARGET_ID, previous_at=PREVIOUS, day=None, held=None, asks=["day"])
+    arts = [
+        artifact(
+            "appointment",
+            [
+                parse_time_result(PREVIOUS, purpose="target_booking"),
+                resolve_target_result(TARGET, all_upcoming=[TARGET, OTHER_TARGET], applied_filters=["iso"]),
+                parse_time_result(HELD, purpose="booking_slot"),
+                hold_result(HELD, replaces_appointment_id=TARGET_ID),
+                parse_time_result(LATER_HOLD, purpose="booking_slot"),
+                hold_result(LATER_HOLD, replaces_appointment_id=TARGET_ID),
+            ],
+            action="validate_move",
+            operation_id="op1",
+        ),
+        artifact(
+            "appointment",
+            [
+                parse_time_result(LATER_HOLD, purpose="target_booking"),
+                resolve_target_result(OTHER_TARGET, all_upcoming=[TARGET, OTHER_TARGET], applied_filters=["iso"]),
+            ],
+            action="validate_move",
+            operation_id="op2",
+        ),
+        artifact(
+            "appointment",
+            [
+                parse_time_result(PREVIOUS, purpose="target_booking"),
+                resolve_target_result(TARGET, all_upcoming=[TARGET, OTHER_TARGET], applied_filters=["iso"]),
+            ],
+            action="resolve_cancel",
+            operation_id="op3",
+        ),
+    ]
+    second = (
+        mutation(kind="cancel", service_action="clear", time_action="clear", target_id=TARGET_ID)
+        if second_kind == "cancel"
+        else mutation(kind="move", time_action="set", start_at=LATER_HOLD["iso"], target_id=TARGET_ID)
+    )
+    rejected = apply(
+        mutation("continue", "move", time_action="set", start_at=HELD["iso"]),
+        second,
+        intent=before,
+        artifacts=arts,
+    )
+    assert rejected["booking_commit_result"] == {"status": "rejected", "code": "invalid_booking_evidence"}
+    assert rejected["booking_intent"] == before
+
+    # Switching target on continue frees the abandoned target for a subsequent open mutation.
+    switched = apply(
+        mutation("continue", "move", target_id=OTHER_TARGET_ID, time_action="keep"),
+        mutation(kind="cancel", service_action="clear", time_action="clear", target_id=TARGET_ID),
+        intent=before,
+        artifacts=arts,
+    )
+    assert switched["booking_commit_result"]["status"] == "committed"
+    assert switched["booking_intent"]["target_id"] == OTHER_TARGET_ID
+    assert switched["booking_intent"]["next_requests"][0]["target_id"] == TARGET_ID
+
+
+def test_continue_retaining_held_blocks_duplicate_hold_in_same_turn():
+    before = active("book", service_ids=[], service_wanted=True, day=DAY, held=HELD, asks=["service"])
+    rejected = apply(
+        mutation("continue", "book", service_action="set", service_ids=["gel"], time_action="keep"),
+        mutation(service_action="set", service_ids=["trim"], time_action="set", start_at=HELD["iso"]),
+        intent=before,
+    )
+    assert rejected["booking_commit_result"] == {"status": "rejected", "code": "invalid_booking_evidence"}
+    assert rejected["booking_intent"] == before
+
+    # Clearing held on continue (explicitly or via day change) does not reserve the old hold.
+    cleared = apply(
+        mutation("continue", "book", service_action="set", service_ids=["gel"], time_action="clear"),
+        mutation(service_action="set", service_ids=["trim"], time_action="set", start_at=HELD["iso"]),
+        intent=before,
+    )
+    assert cleared["booking_commit_result"]["status"] == "committed"
+    assert cleared["booking_intent"]["held"] is None
+    assert cleared["booking_intent"]["next_requests"][0]["held"] == HELD
+
+    day_changed = apply(
+        mutation("continue", "book", service_action="set", service_ids=["gel"], day=NEW_DAY["iso"]),
+        mutation(service_action="set", service_ids=["trim"], time_action="set", start_at=HELD["iso"]),
+        intent=before,
+    )
+    assert day_changed["booking_commit_result"]["status"] == "committed"
+    assert day_changed["booking_intent"]["held"] is None
+    assert day_changed["booking_intent"]["next_requests"][0]["held"] == HELD
+
+
+def test_move_continue_keep_held_rejects_target_with_matching_previous_at():
+    before = active("move", target_id=None, previous_at=None, day=DAY, held=LATER_HOLD, asks=["which_appointment"])
+    rejected = apply(
+        mutation("continue", "move", time_action="keep", target_id=OTHER_TARGET_ID),
+        intent=before,
+    )
+    assert rejected["booking_commit_result"] == {"status": "rejected", "code": "invalid_booking_evidence"}
+    assert rejected["booking_intent"] == before
+
+
+def test_move_rejects_mismatched_replaces_appointment_id_on_hold():
+    arts = [
+        artifact(
+            "appointment",
+            [
+                parse_time_result(PREVIOUS, purpose="target_booking"),
+                resolve_target_result(TARGET, all_upcoming=[TARGET, OTHER_TARGET], applied_filters=["iso"]),
+                parse_time_result(HELD, purpose="booking_slot"),
+                hold_result(HELD, replaces_appointment_id=OTHER_TARGET_ID),
+            ],
+            action="validate_move",
+        ),
+    ]
+    rejected = apply(
+        mutation(kind="move", target_id=TARGET_ID, time_action="set", start_at=HELD["iso"]),
+        artifacts=arts,
+    )
+    assert rejected["booking_commit_result"] == {"status": "rejected", "code": "invalid_booking_evidence"}
+    assert rejected["booking_intent"] is None
+
+
+@pytest.mark.parametrize("move_op", ["op1", "op2"])
+def test_failed_move_target_lookup_blocks_unique_fallback(move_op):
+    appt_gel = {**TARGET, "service_ids": ["nail-son-gel"], "previous_at": LATER_HOLD}
+    unique_art = [
+        artifact(
+            "appointment",
+            [resolve_target_result(appt_gel, all_upcoming=[appt_gel])],
+            action="validate_move",
+            operation_id=move_op,
+        ),
+    ]
+    failed = [{"domain": "service", "action": None, "purpose": "move_target", "operation_id": "op1"}]
+    blocked = apply(
+        mutation(kind="move", service_action="keep", time_action="keep", target_id=TARGET_ID),
+        artifacts=unique_art,
+        failed_calls=failed,
+    )
+    assert blocked["booking_commit_result"] == {"status": "rejected", "code": "invalid_booking_evidence"}
+
+    clean = apply(
+        mutation(kind="move", service_action="keep", time_action="keep", target_id=TARGET_ID),
+        artifacts=unique_art,
+    )
+    assert clean["booking_commit_result"]["status"] == "committed"
+    assert clean["booking_intent"]["target_id"] == TARGET_ID

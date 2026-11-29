@@ -263,7 +263,7 @@ def test_orchestrator_prompt_continues_a_booking_after_a_service_answer():
     assert "never compute the date yourself" in flat
 
 
-def test_task_instructions_use_only_a_request():
+def test_task_instructions_match_typed_subagent_contracts():
     tools = _section(ORCHESTRATOR_PROMPT, "Tools:")
     for action in ("validate_book", "validate_move", "resolve_cancel", "check_availability", "list_appointments"):
         assert action in tools

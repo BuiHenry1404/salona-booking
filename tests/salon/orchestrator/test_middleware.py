@@ -13,7 +13,7 @@ from __future__ import annotations
 import json
 import uuid
 from datetime import timedelta
-from typing import Any, Optional
+from typing import Any
 
 import httpx
 import pytest
@@ -164,8 +164,8 @@ def _agent(db, user, holder, model, saver, store=None):
     )
 
 
-async def _turn(db, user, model, text, *, saver, turn_id: Optional[str] = None,
-                preset: Optional[PendingOutcome] = None, button: bool = False, store=None):
+async def _turn(db, user, model, text, *, saver, turn_id: str | None = None,
+                preset: PendingOutcome | None = None, button: bool = False, store=None):
     # +5 giây: đề xuất tạo lúc dựng test phải là của lượt TRƯỚC (`approve` kiểm).
     asked_at = now_utc() + timedelta(seconds=5)
     turn_id = turn_id or uuid.uuid4().hex

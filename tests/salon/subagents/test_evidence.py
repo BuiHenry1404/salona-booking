@@ -13,7 +13,7 @@ from app.agents.salon.subagents.dispatch import run_subagent
 from app.agents.salon.subagents.service.agent import SERVICE
 from app.services.appointment import AppointmentService
 from app.services.shop import ShopService
-from tests.fakes import scripted, tool_call, tool_calls
+from tests.fakes import scripted, tool_call
 from tests.salon.subagents import (
     a_runtime,
     a_user,

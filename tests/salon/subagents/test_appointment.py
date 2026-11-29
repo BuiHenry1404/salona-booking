@@ -8,7 +8,13 @@ from app.agents.salon.subagents.time_tool import parse_time
 from app.core.clock import now_utc, to_local
 from app.services.appointment import AppointmentService
 from app.services.shop import ShopService
-from tests.salon.subagents import a_user, default_hours, moment, seed_mock_catalogue, tomorrow_at
+from tests.salon.subagents import (
+    a_user,
+    default_hours,
+    moment,
+    seed_mock_catalogue,
+    tomorrow_at,
+)
 
 
 async def test_parse_time_resolves_relative_days_and_weekdays(test_db):
@@ -80,7 +86,7 @@ async def test_appointment_tools_hold_slot_and_resolve_target_use_run_context(te
     assert resolved["applied_filters"] == []
 
     # Round 4 P1 #2: combined selected_iso + selected_service_id applies BOTH filters (AND)
-    shampoo = await AppointmentService(test_db).create(user, tomorrow_at(17), None, service_ids=["toc-goi-say"])
+    await AppointmentService(test_db).create(user, tomorrow_at(17), None, service_ids=["toc-goi-say"])
     gel = await AppointmentService(test_db).create(user, tomorrow_at(18), None, service_ids=["nail-son-gel"])
     mismatch = json.loads(await tools_cancel["resolve_target"].ainvoke({
         "selected_iso": moment(tomorrow_at(17))["iso"],
