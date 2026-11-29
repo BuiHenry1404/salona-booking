@@ -577,14 +577,29 @@ class TestCompleteProposalContract:
 
         def offer(messages):
             held = next(m for m in messages if isinstance(m, ToolMessage) and m.name == "appointment_task")
-            ref = next(key for key in held.artifact["evidence"] if key.startswith("hold_"))
-            return outcome(offer_text, booking(ref))
+            slot = next(
+                entry["result"]["held"]
+                for entry in held.artifact["results"]
+                if entry["source_tool"] == "hold_slot"
+            )
+            return outcome(offer_text, booking(time_action="set", start_at=slot["iso"]))
 
         orchestrator = scripted([
-            tool_call("appointment_task", {"request": "HOLD exact requested slot tomorrow at 3pm."}), offer,
+            tool_call("appointment_task", {
+                "action": "validate_book",
+                "operation_id": "op1",
+                "request": "HOLD exact requested slot tomorrow at 3pm.",
+            }), offer,
             tool_call("shop_info_task", {"request": "Opening hours."}), outcome(hours_text),
         ], tags=("orchestrate",))
         subagent = scripted([
+            tool_call("parse_time", {
+                "date_kind": "relative_day",
+                "relative_day": "tomorrow",
+                "hour": 3,
+                "part_of_day": "chieu",
+                "purpose": "booking_slot",
+            }),
             tool_call("hold_slot", {"iso": iso15}), result(status="ok"),
             tool_call("get_shop_hours", {}), result(status="ok"),
         ], tags=("subagent",))

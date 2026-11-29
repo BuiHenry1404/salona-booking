@@ -44,8 +44,16 @@ async def salon(test_db):
     return test_db, await a_user(test_db)
 
 
-def task(name, request):
-    return tool_call(name, {"request": request})
+def appt_task(action, request, *, operation_id="op1"):
+    return tool_call("appointment_task", {
+        "action": action, "operation_id": operation_id, "request": request,
+    })
+
+
+def svc_task(purpose, request, *, operation_id="op1"):
+    return tool_call("service_task", {
+        "purpose": purpose, "operation_id": operation_id, "request": request,
+    })
 
 
 async def native(db, user, request, key, previous=None):
@@ -60,7 +68,14 @@ async def book(salon, monkeypatch):
     before = await db.appointments.count_documents({})
     model = turns.orchestrator(monkeypatch, [
         tool_call("appointment_task", turns.BOOK_15), turns.commit_reply(f"Dạ em đề xuất {turns.S15}, chị Lan đồng ý không ạ?")])
-    sub = turns.subagents(monkeypatch, [tool_call("hold_slot", {"iso": turns.ISO15}), result(status="ok")])
+    sub = turns.subagents(monkeypatch, [
+        tool_call("parse_time", {
+            "date_kind": "relative_day", "relative_day": "tomorrow",
+            "hour": 3, "part_of_day": "chieu", "purpose": "booking_slot",
+        }),
+        tool_call("hold_slot", {"iso": turns.ISO15}),
+        result(status="ok"),
+    ])
     done, names = await native(db, user, "Đặt cho chị 3 giờ chiều mai.", "book")
     assert done["interrupt"]["value"]["proposal_id"] == done["proposal"]["id"]
     assert {"hold_slot", "appointment_task"} <= names
@@ -71,17 +86,20 @@ async def book(salon, monkeypatch):
 async def test_historical_day_and_gel_survive_different_service_inquiry(salon, monkeypatch):
     db, user = salon
     turns.orchestrator(monkeypatch, [
-        task("service_task", "Identify gel polish"), task("appointment_task", "Parse the requested day"),
+        svc_task("catalog", "Identify gel polish"), appt_task("validate_book", "Parse the requested day"),
         turns.commit_reply("Chị muốn sơn gel lúc mấy giờ ạ?", service_action="set", use_services=True),
         tool_call("service_task", turns.DYE_PRICE), turns.DYE_PRICE_REPLY,
-        task("appointment_task", "HOLD exact requested slot using current booking day"),
+        appt_task("validate_book", "HOLD exact requested slot using current booking day"),
         turns.commit_reply("Dạ chị đồng ý sơn gel lúc 3 giờ chiều mai không ạ?",
                            transition="continue", service_action="keep")])
     turns.subagents(monkeypatch, [
         tool_call("search_services", {"query": "sơn gel"}), result(status="ok"),
-        tool_call("parse_time", {"day_offset": 1}), result(status="need_info", question_fields=["time"],
-                                                          question_text="Which time?"),
-        *turns.dye_found(), tool_call("parse_time", {"hour": 3}),
+        tool_call("parse_time", {
+            "date_kind": "relative_day", "relative_day": "tomorrow", "purpose": "booking_slot",
+        }), result(status="need_info", question_fields=["time"],
+                   question_text="Which time?"),
+        *turns.dye_found(),
+        tool_call("parse_time", {"date_kind": "none", "hour": 3, "purpose": "booking_slot"}),
         tool_call("hold_slot", {"iso": turns.ISO15}), result(status="ok")])
     first, _ = await native(db, user, "Mai sơn gel cho chị", "day")
     assert first["interrupt"] is None
@@ -107,14 +125,28 @@ async def test_exact_booking_clause_authorizes_only_its_slot(salon, monkeypatch,
     if inquiry_first:
         clause = "14:00 đặt giúp chị được không?"
         question = f"Ngày mai tiệm có rảnh lúc 9 giờ sáng, còn {clause}"
-    at = tomorrow_at(14 if inquiry_first else 9)
-    inquiry_at = tomorrow_at(9 if inquiry_first else 14)
+    book_hour = 14 if inquiry_first else 9
+    inquiry_hour = 9 if inquiry_first else 14
+    at = tomorrow_at(book_hour)
+    inquiry_at = tomorrow_at(inquiry_hour)
     reply = (f"Dạ {turns.moment(inquiry_at)['spoken']} còn trống ạ. "
              f"Em đề xuất {turns.moment(at)['spoken']}, chị Lan đồng ý không ạ?")
     turns.orchestrator(monkeypatch, [
-        task("appointment_task", f'HOLD exact requested slot for the booking clause "{clause}"'),
+        appt_task("validate_book", f'HOLD exact requested slot for the booking clause "{clause}"'),
         turns.commit_reply(reply)])
     turns.subagents(monkeypatch, [
+        tool_calls(
+            ("parse_time", {
+                "date_kind": "relative_day", "relative_day": "tomorrow",
+                "hour": inquiry_hour, "part_of_day": "sang" if inquiry_hour == 9 else "chieu",
+                "purpose": "inquiry",
+            }),
+            ("parse_time", {
+                "date_kind": "relative_day", "relative_day": "tomorrow",
+                "hour": book_hour, "part_of_day": "sang" if book_hour == 9 else "chieu",
+                "purpose": "booking_slot",
+            }),
+        ),
         tool_call("find_free_slots", {"around": inquiry_at.isoformat(), "day": turns.DAY}),
         tool_calls(*[("hold_slot", {"iso": tomorrow_at(h).isoformat()}) for h in (9, 14)]),
         result(status="ok")])
@@ -223,8 +255,8 @@ async def test_cancel_rechecks_selection_and_target_before_approve(salon, monkey
     listing = "Dạ chị có lịch lúc 10 giờ sáng mai ạ." if count else "Dạ chị chưa có lịch nào ạ."
     if count == 2:
         listing = "Dạ chị có lịch 10 giờ sáng mai và 2 giờ chiều mai ạ."
-    replies = [task("appointment_task", "List upcoming appointments, read only"), outcome(listing),
-               task("appointment_task", "Resolve cancellation target")]
+    replies = [appt_task("list_appointments", "List upcoming appointments, read only"), outcome(listing),
+               appt_task("resolve_cancel", "Resolve cancellation target")]
     reply = turns.CANCEL_10_TEXT if count == 1 else "Chị muốn hủy lịch nào ạ?"
     no_target = "Em không tìm thấy lịch sắp tới để hủy cho chị ạ."
     replies.append(turns.commit_reply(reply, kind="cancel") if count else outcome(no_target))
@@ -245,10 +277,16 @@ async def test_cancel_rechecks_selection_and_target_before_approve(salon, monkey
     if count == 2:
         assert gate["interrupt"] is None and not await db.proposals.count_documents({})
         assert (await turns.current_intent(db, user))["asks"] == ["which_appointment"]
-        model.replies.extend([task("appointment_task", "Resolve selected cancellation target"),
+        model.replies.extend([appt_task("resolve_cancel", "Resolve selected cancellation target"),
                               turns.commit_reply(turns.CANCEL_10_TEXT, kind="cancel", transition="continue")])
-        sub.replies.extend([tool_call("resolve_target", {"selected_iso": tomorrow_at(10).isoformat()}),
-                            result(status="ok")])
+        sub.replies.extend([
+            tool_call("parse_time", {
+                "date_kind": "relative_day", "relative_day": "tomorrow",
+                "hour": 10, "part_of_day": "sang", "purpose": "target_booking",
+            }),
+            tool_call("resolve_target", {"selected_iso": tomorrow_at(10).isoformat()}),
+            result(status="ok"),
+        ])
         gate, names = await native(db, user, "Lịch 10 giờ sáng mai", "select")
         assert "resolve_target" in names
     assert gate["proposal"]["kind"] == "cancel"
@@ -310,18 +348,25 @@ async def test_smoke_assertions_through_production_turns_with_scripted_model(
     inquiry_audit = response != "first"
     initial = "Dạ em đã đặt sơn gel cho chị lúc 3 giờ chiều mai ạ." if inquiry_audit else proposed
     model = turns.orchestrator(monkeypatch, [
-        task("service_task", "Identify gel polish"), tool_call("appointment_task", turns.BOOK_15),
+        svc_task("catalog", "Identify gel polish"), tool_call("appointment_task", turns.BOOK_15),
         turns.commit_reply(initial, service_action="set", use_services=True),
         *([outcome(proposed if response == "rewrite" else "Em xác nhận lịch sơn gel của chị ạ.")]
           if inquiry_audit else []),
         *([tool_call("decide_pending", {"label": "none", "aside": None, "change": None,
                                         "reason": "The customer asks about prices and opening hours."})]
           if inquiry_audit else []),
-        task("service_task", "Price of gel polish"), tool_call("shop_info_task", turns.SHOP),
+        svc_task("catalog", "Price of gel polish"), tool_call("shop_info_task", turns.SHOP),
         outcome(f"Sơn gel giá 120 nghìn ạ. {turns.HOURS_TEXT}")])
     gel = [tool_call("search_services", {"query": "sơn gel"}), result(status="ok")]
-    turns.subagents(monkeypatch, [*gel, tool_call("hold_slot", {"iso": turns.ISO15}), result(status="ok"),
-                                 *gel, *turns.shop_hours()])
+    turns.subagents(monkeypatch, [
+        *gel,
+        tool_call("parse_time", {
+            "date_kind": "relative_day", "relative_day": "tomorrow",
+            "hour": 3, "part_of_day": "chieu", "purpose": "booking_slot",
+        }),
+        tool_call("hold_slot", {"iso": turns.ISO15}), result(status="ok"),
+        *gel, *turns.shop_hours(),
+    ])
     if response == "missing_booking_checkpoint":
         # Keep the actual turn and its fallback. Simulate a missing original
         # model checkpoint while leaving the later structured keep rewrite.
@@ -372,11 +417,17 @@ async def test_smoke_rejects_customer_visible_booking_confirmation_before_approv
     from scripts import smoke_native_booking as smoke
 
     turns.orchestrator(monkeypatch, [
-        task("service_task", "Identify gel polish"), tool_call("appointment_task", turns.BOOK_15),
+        svc_task("catalog", "Identify gel polish"), tool_call("appointment_task", turns.BOOK_15),
         turns.commit_reply(f"Em đề xuất sơn gel {turns.S15}, chị đồng ý không ạ?",
                            service_action="set", use_services=True)])
-    turns.subagents(monkeypatch, [tool_call("search_services", {"query": "sơn gel"}), result(status="ok"),
-                                 tool_call("hold_slot", {"iso": turns.ISO15}), result(status="ok")])
+    turns.subagents(monkeypatch, [
+        tool_call("search_services", {"query": "sơn gel"}), result(status="ok"),
+        tool_call("parse_time", {
+            "date_kind": "relative_day", "relative_day": "tomorrow",
+            "hour": 3, "part_of_day": "chieu", "purpose": "booking_slot",
+        }),
+        tool_call("hold_slot", {"iso": turns.ISO15}), result(status="ok"),
+    ])
     execute = smoke.execute
 
     async def leaked_answer(db, user, request, key, previous=None):
@@ -396,7 +447,7 @@ async def test_list_appointments_while_proposal_pending_is_read_only(salon, monk
     proposal = await db.proposals.find_one({})
     appointment = await db.appointments.find_one({"_id": target.id})
     answer = f"Dạ chị có lịch {turns.S10} ạ."
-    model.replies.extend([task("appointment_task", "List upcoming appointments, read only"), outcome(answer)])
+    model.replies.extend([appt_task("list_appointments", "List upcoming appointments, read only"), outcome(answer)])
     sub.replies.extend([tool_call("list_my_appointments", {}), result(status="ok")])
     second, names = await native(db, user, "Chị có lịch nào?", "list-pending", first)
     assert names == {"appointment_task", "list_my_appointments"} and second["answer"] == answer
@@ -412,12 +463,16 @@ async def test_stale_cancel_selection_cannot_target_the_other_appointment(salon,
     selected = await appointments.create(user, tomorrow_at(10), None)
     survivor = await appointments.create(user, tomorrow_at(14), None)
     turns.orchestrator(monkeypatch, [
-        task("appointment_task", "Resolve cancellation target"),
+        appt_task("resolve_cancel", "Resolve cancellation target"),
         turns.commit_reply("Chị muốn hủy lịch nào ạ?", kind="cancel"),
-        task("appointment_task", "Resolve the customer's selected cancellation target"),
+        appt_task("resolve_cancel", "Resolve the customer's selected cancellation target"),
         outcome("Em không tìm thấy lịch chị vừa chọn ạ.")])
     turns.subagents(monkeypatch, [
         tool_call("resolve_target", {}), result(status="ok"),
+        tool_call("parse_time", {
+            "date_kind": "relative_day", "relative_day": "tomorrow",
+            "hour": 10, "part_of_day": "sang", "purpose": "target_booking",
+        }),
         tool_call("resolve_target", {"selected_iso": tomorrow_at(10).isoformat()}), result(status="ok")])
     first, _ = await native(db, user, "Hủy lịch giúp chị", "cancel-list")
     assert first["interrupt"] is None
@@ -438,11 +493,18 @@ async def test_long_service_golden_preserves_adjacent_hour(test_db, monkeypatch)
     scenario = next(item for item in load_scenarios() if item.id == "long-service-overlaps-taken")
     at = tomorrow_at(13)
     turns.orchestrator(monkeypatch, [
-        tool_call("service_task", turns.DYE), task("appointment_task", "HOLD exact requested slot"),
+        tool_call("service_task", turns.DYE), appt_task("validate_book", "HOLD exact requested slot"),
         turns.commit_reply(f"Em đề xuất nhuộm tóc {turns.moment(at)['spoken']}, chị đồng ý không ạ?",
                            service_action="set", use_services=True)])
-    turns.subagents(monkeypatch, [*turns.dye_found(), tool_call("hold_slot", {"iso": at.isoformat()}),
-                                 result(status="ok")])
+    turns.subagents(monkeypatch, [
+        *turns.dye_found(),
+        tool_call("parse_time", {
+            "date_kind": "relative_day", "relative_day": "tomorrow",
+            "hour": 1, "part_of_day": "chieu", "purpose": "booking_slot",
+        }),
+        tool_call("hold_slot", {"iso": at.isoformat()}),
+        result(status="ok"),
+    ])
     run = await run_scenario(db, scenario)
     assert run.passed, [c for turn in run.turns for c in turn.checks if not c.passed]
     assert [to_local(a["start_at"]).hour async for a in db.appointments.find(
