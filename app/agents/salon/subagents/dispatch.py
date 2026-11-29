@@ -8,7 +8,6 @@ from collections.abc import Awaitable, Sequence
 from dataclasses import dataclass
 from datetime import date, datetime
 from typing import Any, Callable, Literal
-from uuid import uuid4
 
 import httpx
 import openai
@@ -27,7 +26,7 @@ from motor.motor_asyncio import AsyncIOMotorDatabase
 from pydantic import BaseModel, Field, model_validator
 
 from app.agents.llm import build_chat_model
-from app.agents.salon.shared.context import UNTRUSTED_LABEL
+from app.agents.salon.shared.context import UNTRUSTED_LABEL, TurnSnapshot, render_context
 from app.agents.salon.shared.schemas import AgentName, QuestionField
 from app.core.clock import to_local
 from app.core.config import settings
@@ -203,51 +202,90 @@ async def _invoke(make_agent: Callable[[], Awaitable[Any]], message: HumanMessag
     return (None if error else output), list(latest["messages"]), error
 
 
-def _items(domain: str, tool: str, data: dict):
-    if domain == "service":
-        services = [data["service"]] if tool == "get_service" else data.get("services", [])
-        for service in services:
-            yield "svc", {**service, "service_id": service["id"]}
-    elif domain == "appointment":
-        if tool == "parse_time":
-            day = data.get("day") or (data.get("iso") or "")[:10]
-            if day and not {"time_passed", "too_far", "week"}.intersection(data.get("missing", [])):
-                parsed = date.fromisoformat(day)
-                yield "day", {"iso": day, "spoken": f"ngày {parsed.day}/{parsed.month}"}
-        elif tool == "hold_slot" and "held" in data:
-            yield "hold", data["held"]
-        elif tool == "resolve_target" and data.get("target"):
-            yield "tgt", data["target"]
+def _context_block(
+    spec: SubagentSpec,
+    snapshot: TurnSnapshot | None,
+    *,
+    asked_at: datetime,
+    reference_datetime: datetime,
+) -> str:
+    if snapshot is not None:
+        rendered = render_context(
+            snapshot,
+            audience=spec.name,
+            turn_facts=[],
+            memory_text=None,
+            now=asked_at,
+        ).replace("<", "").replace(">", "")
+    else:
+        rendered = (
+            f"Today: {reference_datetime.date().isoformat()} "
+            f"{reference_datetime.strftime('%H:%M')}"
+        )
+    return f"<context>\n{rendered}\n</context>"
 
 
-async def run_subagent(spec: SubagentSpec, *, request: str, runtime: ToolRuntime,
-                       db: AsyncIOMotorDatabase, user: User,
-                       middleware: Sequence[AgentMiddleware] = (),
-                       known_day: date | None = None) -> ToolMessage:
+async def run_subagent(
+    spec: SubagentSpec,
+    *,
+    request: str,
+    runtime: ToolRuntime,
+    db: AsyncIOMotorDatabase,
+    user: User,
+    middleware: Sequence[AgentMiddleware] = (),
+    action: AppointmentAction | None = None,
+    purpose: ServicePurpose | None = None,
+    operation_id: OperationId = "op1",
+    known_day: date | None = None,
+    snapshot: TurnSnapshot | None = None,
+    active_intent: dict | None = None,
+) -> ToolMessage:
     context = runtime.context
-    ctx = RunContext(db=db, user=user, request=request, question=context.question,
-                     known_day=known_day, today=to_local(context.asked_at).date())
-    allowed = set()
+    reference_datetime = to_local(context.asked_at)
+    ctx = RunContext(
+        db=db,
+        user=user,
+        request=request,
+        question=context.question,
+        domain=spec.name,
+        action=action,
+        purpose=purpose,
+        operation_id=operation_id,
+        reference_datetime=reference_datetime,
+        timezone="Asia/Ho_Chi_Minh",
+        known_day=known_day,
+        allow_context_date=(spec.name == "appointment" and known_day is not None),
+        today=reference_datetime.date(),
+    )
+    allowed: set[str] = set()
 
     async def make_agent():
         tools = await tools_for(spec, ctx)
         allowed.update(t.name for t in tools)
         return _build_agent(spec, tools, middleware)
 
-    parts = [request]
+    parts: list[str] = []
     if spec.name in {"appointment", "shop_info"}:
-        parts.append(f"Salon date: {to_local(context.asked_at).date().isoformat()}")
-    if known_day:
-        parts.append(f"Current booking day: {known_day.isoformat()}")
+        parts.append(_context_block(
+            spec, snapshot, asked_at=context.asked_at, reference_datetime=reference_datetime,
+        ))
+    if spec.name == "appointment" and (active_intent is not None or known_day is not None):
+        booking_ctx: dict[str, Any] = {}
+        if known_day is not None:
+            booking_ctx["known_day"] = known_day.isoformat()
+        if active_intent is not None:
+            booking_ctx["active_intent"] = active_intent
+        parts.append(f"Active booking context: {json.dumps(booking_ctx, ensure_ascii=False)}")
+    if action is not None:
+        parts.append(f"Action: {action}")
+    parts.append(f"Orchestrator request: {request}")
     parts.extend([UNTRUSTED_LABEL, context.question])
+
     result, messages, error = await _invoke(
         make_agent, HumanMessage("\n".join(parts)), timeout=settings.orch_task_timeout_seconds,
         context=ctx, log_extra={"agent": spec.name, "turn_id": context.turn_id})
-    evidence = {}
     results = []
     errors = []
-    held_times = set()
-    invocation = uuid4().hex[:8]
     for message in messages:
         if not isinstance(message, ToolMessage) or message.name not in allowed:
             continue
@@ -256,23 +294,37 @@ async def run_subagent(spec: SubagentSpec, *, request: str, runtime: ToolRuntime
         data = json.loads(message.content)
         if data.get("error"):
             errors.append(data)
+            if message.name == "hold_slot":
+                availability = data.get("availability")
+                if isinstance(availability, dict) and not availability.get("error"):
+                    results.append({"source_tool": "find_free_slots", "result": availability})
             continue
         results.append({"source_tool": message.name, "result": data})
-        for family, item in _items(spec.name, message.name, data):
-            if family == "hold":
-                if item["iso"] in held_times:
-                    continue
-                held_times.add(item["iso"])
-            ref = f"{family}_{invocation}_{len(evidence) + 1}"
-            evidence[ref] = {"turn_id": context.turn_id, "domain": spec.name,
-                             "source_tool": message.name, "item": item}
-    artifact = {"turn_id": context.turn_id, "domain": spec.name,
-                "results": results, "evidence": evidence}
-    if error == "content_filter":
+
+    artifact: dict[str, Any] = {
+        "turn_id": context.turn_id,
+        "domain": spec.name,
+        "action": action,
+        "purpose": purpose,
+        "operation_id": operation_id,
+        "results": results,
+    }
+    if error is not None:
         artifact["error"] = error
     summary = result.model_dump() if result else {"status": "failed", "error_code": error}
-    content = {**summary, "agent": spec.name, "results": results, "errors": errors,
-               "evidence": {ref: record["item"] for ref, record in evidence.items()}}
-    return ToolMessage(content=json.dumps(content, ensure_ascii=False), artifact=artifact,
-                       name=f"{spec.name}_task", tool_call_id=runtime.tool_call_id,
-                       status="error" if summary["status"] == "failed" else "success")
+    content = {
+        **summary,
+        "agent": spec.name,
+        "action": action,
+        "purpose": purpose,
+        "operation_id": operation_id,
+        "results": results,
+        "errors": errors,
+    }
+    return ToolMessage(
+        content=json.dumps(content, ensure_ascii=False),
+        artifact=artifact,
+        name=f"{spec.name}_task",
+        tool_call_id=runtime.tool_call_id,
+        status="error" if error is not None else "success",
+    )

@@ -166,6 +166,26 @@ def current_artifacts(messages: Sequence[BaseMessage], turn_id: str) -> Iterator
         yield artifact
 
 
+def failed_turn_calls(messages: Sequence[BaseMessage], turn_id: str) -> Iterator[dict]:
+    """Read minimal routing metadata (never results/IDs) from failed specialist calls in this turn."""
+    for message in messages:
+        if not isinstance(message, ToolMessage):
+            continue
+        artifact = message.artifact
+        if (not isinstance(artifact, dict) or artifact.get("turn_id") != turn_id
+                or artifact.get("stale")
+                or artifact.get("domain") not in {"appointment", "service", "shop_info"}
+                or message.name != f"{artifact['domain']}_task"):
+            continue
+        if message.status != "success" or artifact.get("error") or artifact.get("status") == "error":
+            yield {
+                "domain": artifact["domain"],
+                "action": artifact.get("action"),
+                "purpose": artifact.get("purpose"),
+                "operation_id": artifact.get("operation_id") or "op1",
+            }
+
+
 def artifact_facts(artifacts: Iterable[dict]) -> list[TurnFact]:
     """Project typed tool results only. Specialist summaries and customer notes carry no facts."""
     facts = []
@@ -180,13 +200,14 @@ def artifact_facts(artifacts: Iterable[dict]) -> list[TurnFact]:
             if artifact["domain"] == "service" and tool in {"search_services", "list_services", "get_service"}:
                 rows = [data["service"]] if tool == "get_service" else data["services"]
                 facts.extend(ServiceFact(service_id=row["id"], asked_price=True, **row) for row in rows)
-            elif tool == "parse_time" and data.get("iso"):
-                moments.append(("asked", data))
+            elif tool == "parse_time" and data.get("iso") and data.get("spoken"):
+                moments.append(("asked", {"iso": data["iso"], "spoken": data["spoken"]}))
             elif artifact["domain"] == "appointment":
-                if tool == "hold_slot":
+                if tool == "hold_slot" and "held" in data:
                     moments.append(("held", data["held"]))
                 elif tool == "resolve_target":
-                    moments.extend(("appointment", row["previous_at"]) for row in data["candidates"])
+                    rows = data.get("all_upcoming") or data.get("candidates", [])
+                    moments.extend(("appointment", row["previous_at"]) for row in rows)
                 elif tool == "list_my_appointments":
                     moments.extend(("appointment", row["at"]) for row in data["appointments"])
                 elif tool == "find_free_slots":

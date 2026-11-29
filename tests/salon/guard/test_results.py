@@ -4,7 +4,14 @@ from __future__ import annotations
 from datetime import date, datetime
 
 from app.agents.salon.guard.clocks import is_known
-from app.agents.salon.guard.results import short_label, spoken_price
+from app.agents.salon.guard.results import (
+    artifact_facts,
+    current_artifacts,
+    failed_turn_calls,
+    short_label,
+    spoken_price,
+)
+from langchain_core.messages import ToolMessage
 from app.agents.salon.shared.text_scan import scan_money
 from app.core.clock import TZ, to_local
 from app.core.config import settings
@@ -146,3 +153,141 @@ def test_short_label():
     assert short_label(at(15, spoken="unused"), TODAY) == "3 giờ chiều mai"
     other = at(9, day=date(2026, 11, 12), spoken="Thứ Năm 12/11, 9 giờ sáng")
     assert short_label(other, TODAY) == "Thứ Năm 12/11, 9 giờ sáng"
+
+
+def test_failed_turn_calls_returns_minimal_metadata_for_failed_current_turn_calls():
+    messages = [
+        ToolMessage(
+            content="{}",
+            name="appointment_task",
+            tool_call_id="c1",
+            status="error",
+            artifact={
+                "turn_id": "turn-1",
+                "domain": "appointment",
+                "action": "validate_book",
+                "purpose": None,
+                "operation_id": "op2",
+                "error": "timeout",
+                "results": [{"source_tool": "hold_slot", "result": {"held": {"iso": "leaked"}}}],
+            },
+        ),
+        ToolMessage(
+            content="{}",
+            name="service_task",
+            tool_call_id="c2",
+            status="success",
+            artifact={
+                "turn_id": "turn-1",
+                "domain": "service",
+                "action": None,
+                "purpose": "catalog",
+                "operation_id": "op1",
+                "status": "error",
+                "results": [],
+            },
+        ),
+        ToolMessage(
+            content="{}",
+            name="shop_info_task",
+            tool_call_id="c3",
+            status="success",
+            artifact={
+                "turn_id": "turn-1",
+                "domain": "shop_info",
+                "action": None,
+                "purpose": None,
+                "operation_id": "op1",
+                "results": [],
+            },
+        ),
+        ToolMessage(
+            content="{}",
+            name="appointment_task",
+            tool_call_id="c4",
+            status="error",
+            artifact={
+                "turn_id": "turn-old",
+                "domain": "appointment",
+                "action": "validate_book",
+                "operation_id": "op1",
+                "error": "timeout",
+            },
+        ),
+        ToolMessage(
+            content="{}",
+            name="appointment_task",
+            tool_call_id="c5",
+            status="error",
+            artifact={
+                "turn_id": "turn-1",
+                "domain": "appointment",
+                "stale": True,
+                "action": "validate_book",
+                "error": "timeout",
+            },
+        ),
+        ToolMessage(
+            content="{}",
+            name="decide_pending",
+            tool_call_id="c6",
+            status="error",
+            artifact={"turn_id": "turn-1", "domain": "appointment"},
+        ),
+    ]
+
+    assert list(failed_turn_calls(messages, "turn-1")) == [
+        {
+            "domain": "appointment",
+            "action": "validate_book",
+            "purpose": None,
+            "operation_id": "op2",
+        },
+        {
+            "domain": "service",
+            "action": None,
+            "purpose": "catalog",
+            "operation_id": "op1",
+        },
+    ]
+    assert [a["domain"] for a in current_artifacts(messages, "turn-1")] == ["shop_info"]
+
+
+def test_artifact_facts_reads_parse_time_and_resolve_target_all_upcoming():
+    moment_10 = at(10).model_dump()
+    moment_14 = at(14).model_dump()
+    artifacts = [
+        {
+            "domain": "appointment",
+            "results": [
+                {
+                    "source_tool": "parse_time",
+                    "result": {
+                        "status": "valid",
+                        "iso": moment_10["iso"],
+                        "spoken": moment_10["spoken"],
+                    },
+                },
+                {
+                    "source_tool": "parse_time",
+                    "result": {
+                        "status": "needs_confirmation",
+                        "iso": None,
+                        "spoken": moment_10["spoken"],
+                    },
+                },
+                {
+                    "source_tool": "resolve_target",
+                    "result": {
+                        "candidates": [],
+                        "all_upcoming": [{"appointment_id": "a1", "previous_at": moment_14}],
+                    },
+                },
+            ],
+        },
+    ]
+    facts = artifact_facts(artifacts)
+    assert [(f.role, f.moment.iso) for f in facts] == [
+        ("asked", moment_10["iso"]),
+        ("appointment", moment_14["iso"]),
+    ]
