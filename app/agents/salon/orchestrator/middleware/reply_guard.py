@@ -35,7 +35,7 @@ HINTS = {
     "missing_outcome": "Return a final TurnOutcomeDict with a reply and booking decision.",
     "must_decide_pending": "Resolve the existing proposal using decide_pending before changing the booking.",
     "invalid_booking_outcome": "Correct the booking action and transitions, or keep the current intent.",
-    "invalid_booking_evidence": "Use only successful evidence references from this turn, or keep the intent.",
+    "invalid_booking_evidence": "Use only verified booking values from this turn's tool results, or keep the intent.",
     "proposal_invariant_conflict": "The proposal changed. Ground the reply in the current state.",
     "ungrounded_booking_claim": ("Use the verified decision. If the proposal is pending, present the service "
                                  "and time as proposed and ask the customer to confirm on the card. "

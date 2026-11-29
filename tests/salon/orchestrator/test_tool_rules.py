@@ -111,8 +111,9 @@ async def test_orchestrator_tool_schemas_do_not_change_between_turns(test_db):
 # Bảng luật — gọi thẳng awrap_tool_call
 # ---------------------------------------------------------------------------
 
-_APPT = {"request": "HOLD exact requested slot tomorrow at 4pm"}
+_APPT = {"action": "validate_book", "operation_id": "op1", "request": "Book tomorrow at 4pm"}
 _SHOP = {"request": "Is the shop open tomorrow at 9?"}
+_SVC = {"purpose": "catalog", "operation_id": "op1", "request": "Prices"}
 _DECIDE = {"label": "approve", "aside": None, "change": None, "reason": "customer agreed"}
 
 # (id, tool, args, setup, expected error_code hoặc None = được phép)
@@ -120,15 +121,19 @@ _RULES = [
     # 1 — tham số sai schema
     ("bad_args_wrong_type", "appointment_task", {**_APPT, "continue_session": "yes"}, {}, "bad_args"),
     ("bad_args_missing_key", "shop_info_task", {}, {}, "bad_args"),
+    ("bad_args_appt_missing_action", "appointment_task", {"operation_id": "op1", "request": "Book tomorrow at 4pm"}, {}, "bad_args"),
+    ("bad_args_appt_missing_op", "appointment_task", {"action": "validate_book", "request": "Book tomorrow at 4pm"}, {}, "bad_args"),
+    ("bad_args_svc_missing_purpose", "service_task", {"operation_id": "op1", "request": "Prices"}, {}, "bad_args"),
+    ("bad_args_svc_missing_op", "service_task", {"purpose": "catalog", "request": "Prices"}, {}, "bad_args"),
     ("bad_args_extra_key", "decide_pending", {**_DECIDE, "extra": 1}, {"pending": True}, "bad_args"),
     ("bad_args_bad_label", "decide_pending", {**_DECIDE, "label": "yes"}, {"pending": True},
      "bad_args"),
     ("reject_service_ids", "appointment_task", {**_APPT, "service_ids": []}, {}, "bad_args"),
     ("reject_session", "shop_info_task", {**_SHOP, "continue_session": True}, {}, "bad_args"),
-    ("reject_price_flag", "service_task", {"request": "Prices", "asks_price": True}, {}, "bad_args"),
-    ("valid_service", "service_task", {"request": "Prices"}, {}, None),
+    ("reject_price_flag", "service_task", {**_SVC, "asks_price": True}, {}, "bad_args"),
+    ("valid_service", "service_task", _SVC, {}, None),
     ("valid_shop", "shop_info_task", _SHOP, {}, None),
-    ("blank_request", "appointment_task", {"request": "   "}, {}, "bad_args"),
+    ("blank_request", "appointment_task", {"action": "validate_book", "operation_id": "op1", "request": "   "}, {}, "bad_args"),
     ("appointment_while_pending", "appointment_task", _APPT, {"pending": True}, None),
     # 4 — decide_pending
     ("no_pending", "decide_pending", _DECIDE, {}, "no_pending"),
@@ -337,12 +342,13 @@ async def test_read_only_appointment_task_while_pending(test_db, monkeypatch):
     user = await a_user(test_db)
     await _pending(test_db, user)
     use_model(monkeypatch, scripted([tool_call("list_my_appointments", {}), result(status="ok")]))
-    model = scripted([tool_call("appointment_task", {"request": "List upcoming appointments"}),
-                      AIMessage(content="Dạ")])
+    model = scripted([tool_call("appointment_task", {
+        "action": "list_appointments", "operation_id": "op1", "request": "List upcoming appointments",
+    }), AIMessage(content="Dạ")])
     state, *_ = await _orchestrator_turn(test_db, user, model, question="Chị có lịch nào?")
     [message] = _tool_messages(state)
     assert message.artifact["results"][0]["result"]["appointments"] == []
-    assert message.artifact["evidence"] == {}
+    assert "evidence" not in message.artifact
 
 
 async def test_remember_address_rejects_unknown_form(test_db):

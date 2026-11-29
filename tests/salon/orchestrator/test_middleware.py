@@ -676,7 +676,7 @@ async def test_historical_unannounced_approval_cannot_ground_a_new_claim(test_db
     assert R0_TURN not in model.calls[0][1].text
 
 
-_BOOK_15 = {"request": "Check availability tomorrow at 3pm"}
+_BOOK_15 = {"action": "check_availability", "operation_id": "op1", "request": "Check availability tomorrow at 3pm"}
 TAKEN_15 = "Dạ 3 giờ chiều mai đã có khách rồi ạ."
 
 
@@ -690,7 +690,10 @@ def _need_info_15() -> list[AIMessage]:
     """Agent con: 15:00 kín → need_info, đưa giờ trống gần nhất."""
     iso15 = moment(tomorrow_at(15))["iso"]
     return [
-        tool_call("parse_time", {"day_offset": 1, "hour": 3, "part_of_day": "chieu"}),
+        tool_call("parse_time", {
+            "date_kind": "relative_day", "relative_day": "tomorrow",
+            "hour": 3, "part_of_day": "chieu", "purpose": "inquiry",
+        }),
         tool_call("find_free_slots", {"day": tomorrow_at(15).date().isoformat(), "around": iso15}),
         result(status="need_info", question_fields=["time"],
                question_text="3pm is taken; ask which free time the customer wants."),
@@ -719,12 +722,12 @@ async def test_inquiry_exposes_successful_domain_results_in_history(test_db, mon
 
 async def test_pass_drops_the_model_leading_da_after_the_taken_sentence(test_db, monkeypatch):
     """Review F9: "Dạ … ạ. Dạ …" never reaches the customer."""
-    text = "Dạ chị Lan, còn trống 1 giờ, 2 giờ hoặc 4 giờ chiều mai, chị chọn giờ nào ạ?"
+    text = "Dạ chị Lan, còn trống 2 giờ hoặc 4 giờ chiều mai, chị chọn giờ nào ạ?"
 
     _, state = await _taken_turn(test_db, monkeypatch, [final_reply(text)])
 
     assert state["messages"][-1].content == (
-        f"{TAKEN_15} Chị Lan, còn trống 1 giờ, 2 giờ hoặc 4 giờ chiều mai, chị chọn giờ nào ạ?")
+        f"{TAKEN_15} Chị Lan, còn trống 2 giờ hoặc 4 giờ chiều mai, chị chọn giờ nào ạ?")
 
 
 def test_context_block_strips_tag_brackets_from_context_lines():

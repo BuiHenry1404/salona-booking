@@ -4,7 +4,7 @@ from langchain_core.messages import AIMessage, ToolMessage
 
 from app.agents.salon.booking.controller import BookingIntentController
 from app.agents.salon.booking.lifecycle import prepare_proposal
-from app.agents.salon.guard.results import current_artifacts
+from app.agents.salon.guard.results import current_artifacts, failed_turn_calls
 from app.agents.salon.orchestrator.middleware.reply_guard import rejected_reply
 from app.agents.salon.orchestrator.middleware.turns import (
     OUTCOME_TOOL,
@@ -88,13 +88,14 @@ class TurnCommitMiddleware(AgentMiddleware[SalonState, SalonContext]):
         if intent and intent.get("target_id") and any(m["transition"] == "continue" and m["service_action"] == "add"
                                                       for m in outcome["booking"]["mutations"]):
             baseline = await AppointmentRepository(self.db).get_by_id(intent["target_id"])
-        evidence = {ref: item for artifact in current_artifacts(state["messages"], context.turn_id)
-                    for ref, item in artifact.get("evidence", {}).items() if item.get("domain") == artifact["domain"]}
+        artifacts = list(current_artifacts(state["messages"], context.turn_id))
+        failed_calls = list(failed_turn_calls(state["messages"], context.turn_id))
         pending = await ProposalRepository(self.db).outstanding(context.user_id, thread_id=context.thread_id)
         if pending and pending.status == "pending" and pending.expires_at <= now_utc():
             pending = None
         patch = BookingIntentController(target_baseline=baseline).commit(
-            intent, outcome, evidence, user_id=context.user_id, thread_id=context.thread_id, turn_id=context.turn_id,
+            intent, outcome, artifacts, failed_calls=failed_calls,
+            user_id=context.user_id, thread_id=context.thread_id, turn_id=context.turn_id,
             asked_at=context.asked_at, pending_id=str(pending.id) if pending else None,
         )
         status = patch["booking_commit_result"]["status"]

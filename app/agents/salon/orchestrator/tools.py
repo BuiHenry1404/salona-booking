@@ -28,10 +28,16 @@ from app.agents.salon.shared.schemas import PendingOutcome
 # `orchestrator/`); re-export ở đây cho code/test cũ đọc nó từ tools.
 from app.agents.salon.shared.tool_names import CONTROL_TOOLS  # noqa: F401
 from app.agents.salon.subagents.appointment.agent import APPOINTMENT
-from app.agents.salon.subagents.dispatch import run_subagent
+from app.agents.salon.subagents.dispatch import (
+    AppointmentAction,
+    OperationId,
+    ServicePurpose,
+    run_subagent,
+)
 from app.agents.salon.subagents.service.agent import SERVICE
 from app.agents.salon.subagents.shop_info.agent import SHOP_INFO
 from app.agents.salon.turn.ledger import TurnLedger
+from app.core.clock import ensure_aware
 from app.core.logging import get_logger
 from app.models.user import SelfAddress, User
 from app.repositories.user import UserRepository
@@ -41,6 +47,22 @@ logger = get_logger(__name__)
 _REQUEST_DESCRIPTION = (
     "Short English instruction for the agent: what the customer wants done. Never put ids, "
     "ISO times or computed dates here; the agent reads times itself."
+)
+_OPERATION_ID_DESCRIPTION = (
+    "Operation slot in this turn: op1 for a single request and its retries; "
+    "op2 or op3 for independent 2nd/3rd requests in the same turn."
+)
+_APPOINTMENT_ACTION_DESCRIPTION = (
+    "Task type: check_availability (availability inquiry only), "
+    "validate_book (validate/hold a new booking slot), "
+    "validate_move (resolve target and/or validate destination slot for a move), "
+    "resolve_cancel (resolve existing appointment to cancel), or "
+    "list_appointments (list the customer's upcoming bookings)."
+)
+_SERVICE_PURPOSE_DESCRIPTION = (
+    "Why this lookup is needed: catalog (service prices, durations, or booking a service), "
+    "cancel_target (only when the customer identified a booking to cancel by service), or "
+    "move_target (only when the customer identified a booking to move by service)."
 )
 
 
@@ -68,17 +90,32 @@ def make_orchestrator_tools(
 
     @tool
     async def appointment_task(
+        action: Annotated[AppointmentAction, Field(description=_APPOINTMENT_ACTION_DESCRIPTION)],
+        operation_id: Annotated[OperationId, Field(description=_OPERATION_ID_DESCRIPTION)],
         request: Annotated[str, Field(description=_REQUEST_DESCRIPTION)],
         runtime: ToolRuntime[SalonContext, SalonState],
     ) -> ToolMessage:
-        """Read appointments or availability, resolve a move/cancel target, or validate a slot. Begin the request with HOLD exact requested slot for explicit booking or change. For an inquiry request check availability only."""
-        known_day = None
+        """Read appointments or availability, resolve a move/cancel target, or validate a booking/move slot."""
         intent = runtime.state.get("booking_intent")
-        if (intent and intent["kind"] in {"book", "move"} and intent["day"]
-                and runtime.context.asked_at < datetime.fromisoformat(intent["expires_at"])):
-            known_day = date.fromisoformat(intent["day"]["iso"])
-        return await run_subagent(APPOINTMENT, request=request, runtime=runtime,
-                                  db=db, user=user, middleware=_budget(), known_day=known_day)
+        active_intent = None
+        known_day = None
+        if intent and ensure_aware(runtime.context.asked_at) < ensure_aware(datetime.fromisoformat(intent["expires_at"])):
+            active_intent = intent
+            if intent["kind"] in {"book", "move"} and intent["day"]:
+                known_day = date.fromisoformat(intent["day"]["iso"])
+        return await run_subagent(
+            APPOINTMENT,
+            request=request,
+            runtime=runtime,
+            db=db,
+            user=user,
+            middleware=_budget(),
+            action=action,
+            operation_id=operation_id,
+            known_day=known_day,
+            snapshot=await holder.current(),
+            active_intent=active_intent,
+        )
 
     @tool
     async def shop_info_task(
@@ -86,23 +123,41 @@ def make_orchestrator_tools(
         runtime: ToolRuntime[SalonContext, SalonState],
     ) -> ToolMessage:
         """Read shop opening hours, closed days or current status."""
-        return await run_subagent(SHOP_INFO, request=request, runtime=runtime,
-                                  db=db, user=user, middleware=_budget())
+        return await run_subagent(
+            SHOP_INFO,
+            request=request,
+            runtime=runtime,
+            db=db,
+            user=user,
+            middleware=_budget(),
+            snapshot=await holder.current(),
+        )
 
     @tool
     async def service_task(
+        purpose: Annotated[ServicePurpose, Field(description=_SERVICE_PURPOSE_DESCRIPTION)],
+        operation_id: Annotated[OperationId, Field(description=_OPERATION_ID_DESCRIPTION)],
         request: Annotated[str, Field(description=_REQUEST_DESCRIPTION)],
         runtime: ToolRuntime[SalonContext, SalonState],
     ) -> ToolMessage:
-        """Look up catalog services, prices and durations."""
-        return await run_subagent(SERVICE, request=request, runtime=runtime,
-                                  db=db, user=user, middleware=_budget())
+        """Look up catalog services, prices and durations, or identify a service named on a cancel/move target."""
+        return await run_subagent(
+            SERVICE,
+            request=request,
+            runtime=runtime,
+            db=db,
+            user=user,
+            middleware=_budget(),
+            purpose=purpose,
+            operation_id=operation_id,
+        )
 
     @tool
     async def decide_pending(
         label: Annotated[DecideLabel, Field(
             description="What the customer's message means for the pending proposal: approve "
-                        "(agrees), reject (declines), change (wants another time or service), unclear "
+                        "(explicit agreement only, never a status question asking if it is booked), "
+                        "reject (declines), change (wants another time or service), unclear "
                         "(cannot tell), none (talks about something else).")],
         aside: Annotated[Aside | None, Field(
             description="relative_free: agrees only 'if free' / relative to something; "

@@ -202,7 +202,7 @@ async def test_turn_start_keeps_outer_results():
     from app.agents.salon.orchestrator.middleware.turn_start import TurnStartMiddleware
     from tests.fakes import tool_call
 
-    dangling = tool_call("service_task", {"request": "search"})
+    dangling = tool_call("service_task", {"purpose": "catalog", "operation_id": "op1", "request": "search"})
     dangling.id = "dangling"
     ctx = SalonContext("u", "recovered", THREAD_ID, now_utc(), "Chào", None)
     state = {"messages": [AIMessage("Chào"), dangling], "turn_id": ctx.turn_id,
@@ -286,10 +286,19 @@ async def test_fallback_preserves_pending_after_guard_exception(test_db, monkeyp
 
     user = await a_user(test_db)
     await default_hours(test_db)
-    model = recorder([tool_call("appointment_task", {"request": "HOLD exact 5pm slot"}), from_hold])
+    model = recorder([tool_call("appointment_task", {
+        "action": "validate_book", "operation_id": "op1", "request": "Validate 5pm tomorrow",
+    }), from_hold])
     monkeypatch.setattr(agent, "build_chat_model", lambda **kwargs: model)
     monkeypatch.setattr(middleware, "build_chat_model", lambda **kwargs: scripted([]))
-    use_model(monkeypatch, scripted([tool_call("hold_slot", {"iso": tomorrow_at(17).isoformat()}), result(status="ok")]))
+    use_model(monkeypatch, scripted([
+        tool_call("parse_time", {
+            "date_kind": "relative_day", "relative_day": "tomorrow",
+            "hour": 5, "part_of_day": "chieu", "purpose": "booking_slot",
+        }),
+        tool_call("hold_slot", {"iso": tomorrow_at(17).isoformat()}),
+        result(status="ok"),
+    ]))
 
     def guard_failure(*args):
         raise RuntimeError("guard unavailable")
@@ -399,7 +408,7 @@ async def test_production_ledger_contains_successful_service_evidence(test_db, m
     user = await a_user(test_db)
     await default_hours(test_db)
     await seed_services(test_db)
-    model = recorder([tool_call("service_task", {"request": "Find gel price"}),
+    model = recorder([tool_call("service_task", {"purpose": "catalog", "operation_id": "op1", "request": "Find gel price"}),
                       outcome("Dạ sơn gel giá từ 120 đến 180 nghìn ạ.")])
     monkeypatch.setattr(agent, "build_chat_model", lambda **kwargs: model)
     monkeypatch.setattr(middleware, "build_chat_model", lambda **kwargs: scripted([]))

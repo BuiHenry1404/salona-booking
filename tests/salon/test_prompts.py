@@ -79,7 +79,8 @@ def test_orchestrator_prompt_forbids_markdown():
 
 def test_appointment_prompt_requires_explicit_hold_and_grounded_target():
     flat = _flat(APPOINTMENT_PROMPT)
-    assert "Only call hold_slot when explicitly instructed to HOLD the exact requested slot" in flat
+    assert "you MUST call hold_slot" in flat
+    assert 'purpose="target_booking"' in flat
     assert "Ask which appointment when several bookings match" in flat
 
 
@@ -92,8 +93,8 @@ def test_orchestrator_prompt_has_no_segment_rules():
 
 def test_prompt_describes_structured_outcome_and_neutral_inquiry():
     prompt = _flat(ORCHESTRATOR_PROMPT)
-    for token in ("TurnOutcomeDict", "service_refs", "appointment_refs", "customer order",
-                  "complete customer move clause", "pending proposal can coexist", "approved decision"):
+    for token in ("TurnOutcomeDict", "service_ids", "time_action", "start_at", "target_id",
+                  "customer order", "pending proposal can coexist", "approved decision"):
         assert token in prompt
     assert "<reply_plan>" not in prompt
 
@@ -136,7 +137,17 @@ def test_guard_hints_are_english():
 
 
 def test_appointment_prompt_grounds_alternatives_after_failed_checks():
-    assert "report the failed validation and alternatives returned by the tool" in _flat(APPOINTMENT_PROMPT)
+    flat = _flat(APPOINTMENT_PROMPT)
+    assert "offer the verified nearby slots returned by the tool" in flat
+    assert "reporting the conflict and alternatives" in flat
+
+
+def test_shop_info_prompt_requires_parse_time_before_is_open_at():
+    from app.agents.salon.subagents.shop_info.prompt import SHOP_INFO_PROMPT
+
+    flat = _flat(SHOP_INFO_PROMPT)
+    assert 'parse_time with purpose="inquiry"' in flat
+    assert "is_open_at" in flat
 
 
 def test_orchestrator_prompt_checks_every_named_time_with_appointment_task():
@@ -254,6 +265,11 @@ def test_orchestrator_prompt_continues_a_booking_after_a_service_answer():
 
 def test_task_instructions_use_only_a_request():
     tools = _section(ORCHESTRATOR_PROMPT, "Tools:")
-    assert "HOLD exact requested slot" in tools
-    assert "check availability only" in tools
-    assert all(arg not in ORCHESTRATOR_PROMPT for arg in ("service_ids", "asks_price", "continue_session"))
+    for action in ("validate_book", "validate_move", "resolve_cancel", "check_availability", "list_appointments"):
+        assert action in tools
+    for purpose in ("catalog", "cancel_target", "move_target"):
+        assert purpose in tools
+    assert "operation_id" in tools
+    assert all(arg not in ORCHESTRATOR_PROMPT for arg in (
+        "asks_price", "continue_session", "service_refs", "appointment_refs", "HOLD exact requested slot",
+    ))
