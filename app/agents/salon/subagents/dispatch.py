@@ -6,7 +6,7 @@ import inspect
 import json
 from collections.abc import Awaitable, Sequence
 from dataclasses import dataclass
-from datetime import date
+from datetime import date, datetime
 from typing import Any, Callable, Literal
 from uuid import uuid4
 
@@ -65,13 +65,31 @@ class SubagentResult(BaseModel):
         return self
 
 
+AppointmentAction = Literal[
+    "check_availability",
+    "validate_book",
+    "validate_move",
+    "resolve_cancel",
+    "list_appointments",
+]
+ServicePurpose = Literal["catalog", "cancel_target", "move_target"]
+OperationId = Literal["op1", "op2", "op3"]
+
+
 @dataclass
 class RunContext:
     db: AsyncIOMotorDatabase
     user: User
     request: str
     question: str = ""
+    domain: AgentName | None = None
+    action: AppointmentAction | None = None
+    purpose: ServicePurpose | None = None
+    operation_id: OperationId = "op1"
+    reference_datetime: datetime | None = None
+    timezone: str = "Asia/Ho_Chi_Minh"
     known_day: date | None = None
+    allow_context_date: bool = False
     today: date | None = None
 
 

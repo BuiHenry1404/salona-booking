@@ -1,195 +1,427 @@
-"""Tool `parse_time` dùng chung cho agent Đặt lịch và Thông tin tiệm (spec
-§3.1, §4.1): agent con điền các trường CÓ CẤU TRÚC nó đọc được từ câu khách,
-CODE quy ra ngày giờ (`shared/timeparse.py::parse_vi_time`) — model không bao
-giờ tự tính ngày, Orchestrator không đọc giờ.
-
-Quy ước thứ trong tuần: 0 = Thứ Hai .. 6 = Chủ Nhật — cùng quy ước với
-`text_scan.scan_weekdays` (veto/guard so lại được), KHÔNG phải quy ước
-`ShopHours.closed_days` (0 = Chủ Nhật).
-"""
+"""Pure-Python structured temporal parser shared by appointment and shop_info subagents."""
 from __future__ import annotations
 
 import json
 from datetime import date, datetime, time, timedelta
-from typing import Any, Literal, Optional
+from typing import Annotated, Any, Literal, Optional
+from zoneinfo import ZoneInfo
 
 from langchain.tools import ToolRuntime
 from langchain_core.tools import tool
+from pydantic import BaseModel, Field
 
-from app.agents.salon.shared.text_scan import (
-    scan_day_offsets,
-    scan_numeric_clocks,
-    scan_times,
-    scan_weekdays,
-    words,
-)
-from app.agents.salon.shared.timeparse import parse_vi_time
+from app.agents.salon.shared.timeparse import _to_24h
 from app.core.clock import TZ, now_utc, to_local
 from app.core.config import settings
-from app.core.text import strip_diacritics
+from app.core.slots import SLOT_MINUTES, next_slot_after
 from app.core.vi_format import format_vi_datetime
-from app.services.shop import ShopService, fits_before_closing
+from app.models.shop import ShopHours
+from app.services.shop import ShopService
 
-_ALLOWED_PERIODS = frozenset({"sang", "trua", "chieu", "toi"})
+MAX_DAYS_AHEAD = 90
 
+DateKind = Literal[
+    "none",
+    "relative_day",
+    "weekday",
+    "relative_weekday",
+    "exact_date",
+    "ambiguous",
+]
+RelativeDay = Literal["today", "tomorrow", "day_after_tomorrow"]
+PartOfDay = Literal["sang", "trua", "chieu", "toi", "none"]
+TimePurpose = Literal["booking_slot", "inquiry", "target_booking"]
+ParseTimeStatus = Literal["valid", "incomplete", "ambiguous", "needs_confirmation", "invalid"]
 
-def period_from_customer(question: str, hour: int) -> Optional[str]:
-    """Part of day the customer typed for `hour` in `question`, when exactly
-    one distinct period is said for that hour — else `None` (missing, or
-    conflicting, so `parse_vi_time` keeps asking instead of guessing)."""
-    periods = {
-        bare for h, period, _minute in scan_times(question)
-        if h == hour and period is not None
-        for bare in [strip_diacritics(period)]
-        if bare in _ALLOWED_PERIODS
-    }
-    if len(periods) == 1:
-        return next(iter(periods))
-    return None
-
-
-# `ParsedTime.missing` (chữ tiếng Việt, dữ liệu của timeparse) → mã tiếng Anh
-# cùng tên với `QuestionField` để agent con điền `question_fields` không cần dịch.
-_MISSING_CODES = {
-    "giờ cụ thể": "time",
-    "sáng hay chiều": "part_of_day",
-    "ngày nào": "day",
-    "tuần này hay tuần sau": "week",
-    "ngày khác — giờ đó qua mất rồi": "time_passed",
-    "ngày gần hơn": "too_far",
+_RELATIVE_DAY_OFFSETS: dict[str, int] = {
+    "today": 0,
+    "tomorrow": 1,
+    "day_after_tomorrow": 2,
 }
 
 
-def resolve_day(
-    today: date, *, day: Optional[str], weekday: Optional[int], day_offset: Optional[int],
-    next_week: Optional[bool],
-) -> tuple[Optional[str], bool]:
-    """(ngày YYYY-MM-DD hoặc None, tuần còn mơ hồ không). Ưu tiên: `day` >
-    `day_offset` > `weekday`.
-
-    Thứ không nói tuần: thứ đó của tuần này đã qua → chắc chắn tuần sau; còn
-    tới (kể cả hôm nay) → mơ hồ, để `parse_vi_time` hỏi "tuần này hay tuần
-    sau" thay vì đoán (hành vi `ambiguous_week` của gói cũ)."""
-    if day:
-        return day, False
-    if day_offset is not None:
-        return (today + timedelta(days=day_offset)).isoformat(), False
-    if weekday is None or not 0 <= weekday <= 6:
-        return None, False
-    this_week = today + timedelta(days=weekday - today.weekday())
-    if next_week is True:
-        return (this_week + timedelta(days=7)).isoformat(), False
-    if next_week is False:
-        return this_week.isoformat(), False
-    if this_week < today:
-        return (this_week + timedelta(days=7)).isoformat(), False
-    return None, True
+class TemporalExtraction(BaseModel):
+    date_kind: DateKind = "none"
+    relative_day: Optional[RelativeDay] = None
+    weekday: Optional[int] = None
+    week_offset: Optional[int] = None
+    day_of_month: Optional[int] = None
+    month: Optional[int] = None
+    year: Optional[int] = None
+    hour: Optional[int] = None
+    minute: Optional[int] = None
+    part_of_day: PartOfDay = "none"
+    is_now: bool = False
+    approximate: bool = False
+    purpose: TimePurpose = "booking_slot"
 
 
-def requested_days(phrase: str, today: date) -> set[date] | None:
-    """Dates explicitly identified in one customer phrase, in the salon timezone."""
-    days = {today + timedelta(days=n) for n in scan_day_offsets(phrase)}
-    bare = strip_diacritics(phrase.casefold())
-    next_week = True if "tuan sau" in bare else False if "tuan nay" in bare else None
-    for weekday in scan_weekdays(phrase):
-        iso, _ = resolve_day(today, day=None, weekday=weekday, day_offset=None, next_week=next_week)
-        if iso:
-            days.add(date.fromisoformat(iso))
-    # Keep date separators while discarding the surrounding text and punctuation.
-    numeric = "".join(c if c in "0123456789-/" else " " for c in phrase)
-    for token in numeric.split():
-        if "/" in token:
-            pieces = token.split("/")
-            if len(pieces) not in {2, 3} or not all(piece.isdigit() for piece in pieces):
-                continue
-            d, m = pieces[:2]
-            year = int(pieces[2]) if len(pieces) == 3 else today.year
+class ParseTimeOutput(BaseModel):
+    status: ParseTimeStatus
+    purpose: TimePurpose = "booking_slot"
+    date: Optional[str] = None
+    time: Optional[str] = None
+    iso: Optional[str] = None
+    spoken: Optional[str] = None
+    missing_fields: list[str] = Field(default_factory=list)
+    reason: Optional[str] = None
+
+
+def _hhmm_minutes(hhmm: str) -> int:
+    h, m = (int(piece) for piece in hhmm.split(":")[:2])
+    return h * 60 + m
+
+
+def _fits_open_window(hours: ShopHours, hour: int, minute: int, slot_minutes: int) -> bool:
+    """Check open_time..close_time independently of closed_days."""
+    start = hour * 60 + minute
+    return _hhmm_minutes(hours.open_time) <= start and start + slot_minutes <= _hhmm_minutes(hours.close_time)
+
+
+def _date_fields_consistent(ext: TemporalExtraction) -> bool:
+    kind = ext.date_kind
+    has_rel = ext.relative_day is not None
+    has_wd = ext.weekday is not None
+    has_wo = ext.week_offset is not None
+    has_exact = any(v is not None for v in (ext.day_of_month, ext.month, ext.year))
+    if kind in {"none", "ambiguous"}:
+        return not (has_rel or has_wd or has_wo or has_exact)
+    if kind == "relative_day":
+        return has_rel and not (has_wd or has_wo or has_exact)
+    if kind == "weekday":
+        return has_wd and not (has_rel or has_wo or has_exact)
+    if kind == "relative_weekday":
+        return has_wd and not (has_rel or has_exact)
+    if kind == "exact_date":
+        return ext.day_of_month is not None and ext.month is not None and not (has_rel or has_wd or has_wo)
+    return False
+
+
+def resolve_date(
+    extraction: TemporalExtraction,
+    reference_datetime: datetime,
+    *,
+    context_date: date | None = None,
+    allow_context_date: bool = False,
+) -> tuple[date | None, str | None]:
+    if not _date_fields_consistent(extraction):
+        return None, "conflicting_date_fields"
+
+    today = reference_datetime.date()
+    kind = extraction.date_kind
+
+    if kind == "ambiguous":
+        return None, "ambiguous_date"
+
+    if kind == "relative_day":
+        offset = _RELATIVE_DAY_OFFSETS[extraction.relative_day]  # type: ignore[index]
+        return today + timedelta(days=offset), None
+
+    if kind == "weekday":
+        wd = extraction.weekday
+        if wd is None or not 0 <= wd <= 6:
+            return None, "invalid_date"
+        days_ahead = (wd - today.weekday()) % 7
+        return today + timedelta(days=days_ahead), None
+
+    if kind == "relative_weekday":
+        wd = extraction.weekday
+        if wd is None or not 0 <= wd <= 6:
+            return None, "invalid_date"
+        w_offset = 1 if extraction.week_offset is None else extraction.week_offset
+        monday_this_week = today - timedelta(days=today.weekday())
+        target = monday_this_week + timedelta(days=7 * w_offset + wd)
+        if target < today:
+            return target, "time_passed"
+        if target > today + timedelta(days=MAX_DAYS_AHEAD):
+            return target, "too_far"
+        return target, None
+
+    if kind == "exact_date":
+        day_of_month = extraction.day_of_month
+        month = extraction.month
+        if day_of_month is None or month is None:
+            return None, "invalid_date"
+        year = extraction.year if extraction.year is not None else today.year
+        try:
+            target = date(year, month, day_of_month)
+        except ValueError:
+            return None, "invalid_date"
+        if extraction.year is None and target < today and month < today.month:
             try:
-                days.add(date(year, int(m), int(d)))
+                target = date(today.year + 1, month, day_of_month)
             except ValueError:
-                return None
-        elif len(token) == 10 and token.count("-") == 2:
-            try:
-                days.add(date.fromisoformat(token))
-            except ValueError:
-                return None
-    return days
+                return None, "invalid_date"
+        if target < today:
+            return target, "time_passed"
+        if target > today + timedelta(days=MAX_DAYS_AHEAD):
+            return target, "too_far"
+        return target, None
+
+    if kind == "none" and allow_context_date and context_date is not None:
+        if context_date < today:
+            return context_date, "time_passed"
+        if context_date > today + timedelta(days=MAX_DAYS_AHEAD):
+            return context_date, "too_far"
+        return context_date, None
+
+    return None, None
 
 
-def hold_requested(request: str) -> bool:
-    instruction = words(request)
-    return instruction[:1] == ["hold"] and "or" not in instruction
+def resolve_time(
+    extraction: TemporalExtraction,
+    *,
+    shop_hours: ShopHours | None = None,
+) -> tuple[time | None, str | None]:
+    hour = extraction.hour
+    if hour is None:
+        return None, None
+
+    minute = 0 if extraction.minute is None else extraction.minute
+    if not (0 <= hour <= 23) or not (0 <= minute <= 59):
+        return None, "invalid_time"
+
+    part = None if extraction.part_of_day == "none" else extraction.part_of_day
+    resolved_hour = _to_24h(hour, part)
+    if resolved_hour is not None:
+        return time(hour=resolved_hour, minute=minute), None
+
+    if part is not None:
+        return None, "invalid_time"
+
+    if shop_hours is not None and 1 <= hour <= 12:
+        candidates = sorted({hour % 12, (hour % 12) + 12})
+        viable = [h for h in candidates if _fits_open_window(shop_hours, h, minute, settings.booking_slot_minutes)]
+        if len(viable) == 1:
+            return time(hour=viable[0], minute=minute), None
+
+    return None, "ambiguous_meridiem"
 
 
-async def bare_booking_hour(db, phrase: str, day: date, hour: int, minute: int) -> int | None:
-    """An explicit 24-hour clock wins. A spoken bare hour needs one viable business window."""
-    if (hour, minute) in scan_numeric_clocks(phrase):
-        return hour
-    if not 1 <= hour <= 12 or not 0 <= minute <= 59:
-        return None
-    hours = await ShopService(db).read_current_hours()
-    options = [h for h in (hour % 12, hour % 12 + 12)
-               if fits_before_closing(hours, datetime.combine(day, time(h, minute), TZ),
-                                      settings.booking_slot_minutes)]
-    return options[0] if len(options) == 1 else None
+def evaluate_parse_time(
+    extraction: TemporalExtraction,
+    *,
+    reference_datetime: datetime,
+    context_date: date | None = None,
+    allow_context_date: bool = False,
+    shop_hours: ShopHours | None = None,
+) -> ParseTimeOutput:
+    local_ref = to_local(reference_datetime)
+    tz = local_ref.tzinfo or TZ
+    p = extraction.purpose
+
+    if extraction.is_now:
+        has_other_fields = (
+            extraction.date_kind != "none"
+            or extraction.part_of_day != "none"
+            or any(v is not None for v in (
+                extraction.relative_day, extraction.weekday, extraction.week_offset,
+                extraction.day_of_month, extraction.month, extraction.year,
+                extraction.hour, extraction.minute,
+            ))
+        )
+        if has_other_fields:
+            return ParseTimeOutput(status="invalid", purpose=p, missing_fields=[], reason="conflicting_date_fields")
+        if p == "target_booking":
+            return ParseTimeOutput(status="invalid", purpose=p, missing_fields=[], reason="invalid_time")
+        start = local_ref.replace(second=0, microsecond=0) if p == "inquiry" else to_local(next_slot_after(local_ref))
+        if extraction.approximate:
+            return ParseTimeOutput(
+                status="needs_confirmation",
+                purpose=p,
+                date=start.date().isoformat(),
+                time=start.strftime("%H:%M"),
+                iso=None,
+                spoken=format_vi_datetime(start),
+                missing_fields=[],
+                reason="approximate_time",
+            )
+        return ParseTimeOutput(
+            status="valid",
+            purpose=p,
+            date=start.date().isoformat(),
+            time=start.strftime("%H:%M"),
+            iso=start.isoformat(),
+            spoken=format_vi_datetime(start),
+            missing_fields=[],
+            reason=None,
+        )
+
+    resolved_day, day_issue = resolve_date(
+        extraction,
+        local_ref,
+        context_date=context_date,
+        allow_context_date=allow_context_date,
+    )
+    resolved_clock, time_issue = resolve_time(extraction, shop_hours=shop_hours)
+
+    day_str = resolved_day.isoformat() if resolved_day is not None else None
+    time_str = resolved_clock.strftime("%H:%M") if resolved_clock is not None else None
+
+    if day_issue in {"conflicting_date_fields", "invalid_date", "time_passed", "too_far"}:
+        return ParseTimeOutput(status="invalid", purpose=p, date=day_str, time=time_str, missing_fields=[], reason=day_issue)
+
+    if time_issue == "invalid_time":
+        return ParseTimeOutput(status="invalid", purpose=p, date=day_str, time=None, missing_fields=[], reason="invalid_time")
+
+    if day_issue == "ambiguous_date":
+        missing = ["day"]
+        if time_issue == "ambiguous_meridiem":
+            missing.append("part_of_day")
+        return ParseTimeOutput(status="ambiguous", purpose=p, date=None, time=time_str, missing_fields=missing, reason="ambiguous_date")
+
+    if resolved_day is None:
+        if time_issue == "ambiguous_meridiem":
+            return ParseTimeOutput(status="incomplete", purpose=p, missing_fields=["day", "part_of_day"], reason="missing_date_and_meridiem")
+        if resolved_clock is None:
+            return ParseTimeOutput(status="incomplete", purpose=p, missing_fields=["day", "time"], reason="missing_date_and_time")
+        return ParseTimeOutput(status="incomplete", purpose=p, time=time_str, missing_fields=["day"], reason="missing_date")
+
+    if time_issue == "ambiguous_meridiem":
+        return ParseTimeOutput(status="ambiguous", purpose=p, date=day_str, missing_fields=["part_of_day"], reason="ambiguous_meridiem")
+
+    if resolved_clock is None:
+        return ParseTimeOutput(status="incomplete", purpose=p, date=day_str, missing_fields=["time"], reason="missing_time")
+
+    start_at = datetime.combine(resolved_day, resolved_clock, tzinfo=tz)
+    past = start_at < local_ref.replace(second=0, microsecond=0) if p == "inquiry" else start_at <= local_ref
+    if extraction.date_kind == "weekday" and resolved_day == local_ref.date() and past:
+        return ParseTimeOutput(
+            status="ambiguous",
+            purpose=p,
+            date=None,
+            time=time_str,
+            iso=None,
+            missing_fields=["week"],
+            reason="ambiguous_week",
+        )
+    if start_at > local_ref + timedelta(days=MAX_DAYS_AHEAD):
+        return ParseTimeOutput(status="invalid", purpose=p, date=day_str, time=time_str, missing_fields=[], reason="too_far")
+    if p == "booking_slot":
+        if start_at <= local_ref - timedelta(minutes=SLOT_MINUTES):
+            return ParseTimeOutput(status="invalid", purpose=p, date=day_str, time=time_str, missing_fields=[], reason="time_passed")
+        if start_at.minute % SLOT_MINUTES != 0:
+            return ParseTimeOutput(
+                status="invalid",
+                purpose=p,
+                date=day_str,
+                time=time_str,
+                iso=None,
+                missing_fields=[],
+                reason="off_grid",
+            )
+        if local_ref - timedelta(minutes=SLOT_MINUTES) < start_at <= local_ref:
+            start_at = to_local(next_slot_after(local_ref))
+    elif past:
+        return ParseTimeOutput(status="invalid", purpose=p, date=day_str, time=time_str, missing_fields=[], reason="time_passed")
+
+    if extraction.approximate:
+        return ParseTimeOutput(
+            status="needs_confirmation",
+            purpose=p,
+            date=start_at.date().isoformat(),
+            time=start_at.strftime("%H:%M"),
+            iso=None,
+            spoken=format_vi_datetime(start_at),
+            missing_fields=[],
+            reason="approximate_time",
+        )
+
+    return ParseTimeOutput(
+        status="valid",
+        purpose=p,
+        date=start_at.date().isoformat(),
+        time=start_at.strftime("%H:%M"),
+        iso=start_at.isoformat(),
+        spoken=format_vi_datetime(start_at),
+        missing_fields=[],
+        reason=None,
+    )
 
 
 @tool
 async def parse_time(
-    day: Optional[str] = None,
-    weekday: Optional[int] = None,
-    day_offset: Optional[int] = None,
-    next_week: Optional[bool] = None,
-    hour: Optional[int] = None,
-    minute: Optional[int] = None,
-    part_of_day: Optional[Literal["sang", "trua", "chieu", "toi"]] = None,
+    date_kind: Annotated[DateKind, Field(
+        description="Date expression type from customer words ONLY: none (no date stated), "
+                    "relative_day, weekday, relative_weekday, exact_date, or ambiguous.",
+    )] = "none",
+    relative_day: Annotated[Optional[RelativeDay], Field(
+        description="ONLY for date_kind=relative_day: today, tomorrow, or day_after_tomorrow.",
+    )] = None,
+    weekday: Annotated[Optional[int], Field(
+        description="ONLY for weekday or relative_weekday: 0=Monday..6=Sunday.",
+    )] = None,
+    week_offset: Annotated[Optional[int], Field(
+        description="ONLY for relative_weekday: 0=this week, 1=next week (default 1).",
+    )] = None,
+    day_of_month: Annotated[Optional[int], Field(
+        description="ONLY for exact_date: calendar day 1..31.",
+    )] = None,
+    month: Annotated[Optional[int], Field(
+        description="ONLY for exact_date: calendar month 1..12.",
+    )] = None,
+    year: Annotated[Optional[int], Field(
+        description="ONLY for exact_date: optional 4-digit year.",
+    )] = None,
+    hour: Annotated[Optional[int], Field(
+        description="Clock hour as said by customer (1-12 with part_of_day, or 0-23).",
+    )] = None,
+    minute: Annotated[Optional[int], Field(
+        description="Minute 0-59, or null when on the hour.",
+    )] = None,
+    part_of_day: Annotated[PartOfDay, Field(
+        description="Period stated by customer: sang (morning), trua (noon), chieu (afternoon), "
+                    "toi (evening); or none if not stated.",
+    )] = "none",
+    is_now: Annotated[bool, Field(
+        description="True only when the customer asks for right now / immediately.",
+    )] = False,
+    approximate: Annotated[bool, Field(
+        description="True when the customer uses approximate wording like around or about.",
+    )] = False,
+    purpose: Annotated[TimePurpose, Field(
+        description="Why this time is being parsed: booking_slot (new/destination slot to book or move to), "
+                    "inquiry (availability or hours question only), or target_booking (existing booking to move or cancel).",
+    )] = "booking_slot",
     runtime: ToolRuntime[Any] = None,
 ) -> str:
-    """Turn what the customer said about a time into an exact moment. Call it
-    for EVERY time the customer mentions; never compute a date or an ISO
-    string yourself. Fill only what the customer actually said:
-    - `day`: YYYY-MM-DD copied from the 14-day calendar in the context block.
-    - `day_offset`: days from today (0 = today, 1 = tomorrow, 2 = the day after).
-    - `weekday`: 0 = Monday ... 6 = Sunday. `next_week`: true if they said next
-      week, false if they said this week, null if they did not say.
-    - `hour`: the clock hour as said (1-12 with `part_of_day`, or 0-23).
-    - `minute`: 0-59 (null = on the hour). `part_of_day`: morning "sang",
-      noon "trua", afternoon "chieu", evening "toi" — only if they said it.
-    Result: {"iso", "spoken"} — copy `iso` unchanged into other tools and use
-    `spoken` when you describe the time. Or {"missing": [...]} with codes
-    "day", "week", "time", "part_of_day", "time_passed", "too_far" (and `day`
-    when the date is known): that piece must be asked from the customer."""
-    if part_of_day is None and hour is not None and 1 <= hour <= 12 and runtime is not None:
-        question = getattr(runtime.context, "question", "") or ""
-        part_of_day = period_from_customer(question, hour)
-    now = now_utc()
-    resolved_day, ambiguous_week = resolve_day(
-        to_local(now).date(), day=day, weekday=weekday, day_offset=day_offset,
-        next_week=next_week,
-    )
+    """Resolve structured date and time components from customer words into ParseTimeOutput JSON.
+    Never compute dates or ISO strings yourself. Returns status (valid, incomplete, ambiguous,
+    needs_confirmation, invalid), date, time, iso (only when valid), spoken, missing_fields, reason."""
     ctx = runtime.context if runtime is not None else None
-    booking = ctx is not None and hold_requested(getattr(ctx, "request", ""))
-    clocks = scan_times(ctx.question) if booking else []
-    customer_clock = clocks[0] if len(clocks) == 1 else None
-    session_day = None
-    if (customer_clock and resolved_day is None and not ambiguous_week and ctx.known_day
-            and requested_days(ctx.question, to_local(now).date()) == set() and not scan_weekdays(ctx.question)):
-        session_day = ctx.known_day
-    parsed = await parse_vi_time(
-        now, day=resolved_day, hour=hour, minute=minute or 0, part_of_day=part_of_day,
-        ambiguous_week=ambiguous_week, session_day=session_day,
+    tz = ZoneInfo(getattr(ctx, "timezone", "Asia/Ho_Chi_Minh") or "Asia/Ho_Chi_Minh")
+    ref = getattr(ctx, "reference_datetime", None)
+    if ref is None:
+        ref = now_utc().astimezone(tz)
+    else:
+        ref = ref.astimezone(tz) if ref.tzinfo is not None else ref.replace(tzinfo=tz)
+
+    shop_hours: ShopHours | None = None
+    db = getattr(ctx, "db", None)
+    if db is not None and hour is not None and 1 <= hour <= 12 and part_of_day == "none":
+        shop_hours = await ShopService(db).read_current_hours()
+
+    effective_purpose: TimePurpose = "inquiry" if getattr(ctx, "domain", None) == "shop_info" else purpose
+    extraction = TemporalExtraction(
+        date_kind=date_kind,
+        relative_day=relative_day,
+        weekday=weekday,
+        week_offset=week_offset,
+        day_of_month=day_of_month,
+        month=month,
+        year=year,
+        hour=hour,
+        minute=minute,
+        part_of_day=part_of_day,
+        is_now=is_now,
+        approximate=approximate,
+        purpose=effective_purpose,
     )
-    if (customer_clock and parsed.partial_date and parsed.missing == ["sáng hay chiều"]
-            and customer_clock[0] == hour and customer_clock[1] is None
-            and (customer_clock[2] or 0) == (minute or 0) and part_of_day is None):
-        chosen = await bare_booking_hour(ctx.db, ctx.question, parsed.partial_date, hour, minute or 0)
-        if chosen is not None:
-            parsed = parsed.with_resolved_hour(chosen, now)
-    if parsed.start_at is not None:
-        local = to_local(parsed.start_at)
-        return json.dumps({"iso": local.isoformat(), "spoken": format_vi_datetime(local)},
-                          ensure_ascii=False)
-    payload: dict = {"missing": [_MISSING_CODES[piece] for piece in parsed.missing]}
-    if parsed.partial_date is not None:
-        payload["day"] = parsed.partial_date.isoformat()
-    return json.dumps(payload, ensure_ascii=False)
+    output = evaluate_parse_time(
+        extraction,
+        reference_datetime=ref,
+        context_date=getattr(ctx, "known_day", None),
+        allow_context_date=bool(getattr(ctx, "allow_context_date", False)),
+        shop_hours=shop_hours,
+    )
+    return json.dumps(output.model_dump(mode="json"), ensure_ascii=False)
