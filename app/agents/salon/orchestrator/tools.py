@@ -48,6 +48,11 @@ _REQUEST_DESCRIPTION = (
     "Short English instruction for the agent: what the customer wants done. Never put ids, "
     "ISO times or computed dates here; the agent reads times itself."
 )
+_APPOINTMENT_REQUEST_DESCRIPTION = (
+    "Short English instruction for the agent: what the customer wants done. Include a verified "
+    "service_id returned by service_task this turn when targeting an existing booking by service, "
+    "and the customer's own time words; never put appointment IDs, ISO times or computed dates here."
+)
 _OPERATION_ID_DESCRIPTION = (
     "Operation slot in this turn: op1 for a single request and its retries; "
     "op2 or op3 for independent 2nd/3rd requests in the same turn."
@@ -92,7 +97,7 @@ def make_orchestrator_tools(
     async def appointment_task(
         action: Annotated[AppointmentAction, Field(description=_APPOINTMENT_ACTION_DESCRIPTION)],
         operation_id: Annotated[OperationId, Field(description=_OPERATION_ID_DESCRIPTION)],
-        request: Annotated[str, Field(description=_REQUEST_DESCRIPTION)],
+        request: Annotated[str, Field(description=_APPOINTMENT_REQUEST_DESCRIPTION)],
         runtime: ToolRuntime[SalonContext, SalonState],
     ) -> ToolMessage:
         """Read appointments or availability, resolve a move/cancel target, or validate a booking/move slot."""

@@ -122,6 +122,7 @@ _RULES = [
     ("bad_args_wrong_type", "appointment_task", {**_APPT, "continue_session": "yes"}, {}, "bad_args"),
     ("bad_args_missing_key", "shop_info_task", {}, {}, "bad_args"),
     ("bad_args_appt_missing_action", "appointment_task", {"operation_id": "op1", "request": "Book tomorrow at 4pm"}, {}, "bad_args"),
+    ("bad_args_appt_invalid_action", "appointment_task", {**_APPT, "action": "bad"}, {}, "bad_args"),
     ("bad_args_appt_missing_op", "appointment_task", {"action": "validate_book", "request": "Book tomorrow at 4pm"}, {}, "bad_args"),
     ("bad_args_svc_missing_purpose", "service_task", {"operation_id": "op1", "request": "Prices"}, {}, "bad_args"),
     ("bad_args_svc_missing_op", "service_task", {"purpose": "catalog", "request": "Prices"}, {}, "bad_args"),
