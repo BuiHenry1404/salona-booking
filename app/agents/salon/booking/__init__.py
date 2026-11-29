@@ -3,7 +3,6 @@
 from app.agents.salon.booking.contracts import (
     BookingDecisionDict,
     BookingMutationDict,
-    EvidenceRef,
     ProposalInterruptResume,
     QueuedBookingRequest,
     TurnOutcomeDict,
@@ -12,7 +11,6 @@ from app.agents.salon.booking.contracts import (
 __all__ = [
     "BookingDecisionDict",
     "BookingMutationDict",
-    "EvidenceRef",
     "ProposalInterruptResume",
     "QueuedBookingRequest",
     "TurnOutcomeDict",

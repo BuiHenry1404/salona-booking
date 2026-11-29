@@ -334,17 +334,32 @@ async def test_replay_after_inactivity_does_not_offer_an_expired_queue(scope):
 
 @pytest.mark.parametrize("was_collecting", [False, True])
 async def test_insert_replays_against_checkpoint_before_controller_commit(scope, was_collecting):
-    from tests.salon.booking.test_controller import apply, evidence_item, mutation
+    from tests.salon.booking.test_controller import (
+        apply,
+        artifact,
+        get_service_result,
+        hold_result,
+        mutation,
+        parse_time_result,
+    )
     before = active(request("A", None)) if was_collecting else None
     checkpoint = {"booking_intent": before} if was_collecting else {}
-    evidence = {"svc_abcd_1": evidence_item("service", "get_service", {"service_id": "blk-45"})}
-    for index, hour in enumerate((10, 14), start=1):
-        evidence[f"hold_abcd_{index}"] = evidence_item("appointment", "hold_slot", moment(tomorrow_at(hour)))
+    m10 = moment(tomorrow_at(10))
+    m14 = moment(tomorrow_at(14))
+    artifacts = [
+        artifact("service", [get_service_result("blk-45")], purpose="catalog"),
+        artifact(
+            "appointment",
+            [parse_time_result(m10), hold_result(m10), parse_time_result(m14), hold_result(m14)],
+            action="validate_book",
+        ),
+    ]
     resolved = apply(
-        mutation("continue" if was_collecting else "open", action="set",
-                 services=["svc_abcd_1"], appointments=["hold_abcd_1"]),
-        mutation("open", action="set", services=["svc_abcd_1"], appointments=["hold_abcd_2"]),
-        intent=before, evidence=evidence, user_id=str(scope["user"].id), thread_id="main",
+        mutation("continue" if was_collecting else "open", service_action="set",
+                 service_ids=["blk-45"], time_action="set", start_at=m10["iso"]),
+        mutation("open", service_action="set", service_ids=["blk-45"],
+                 time_action="set", start_at=m14["iso"]),
+        intent=before, artifacts=artifacts, user_id=str(scope["user"].id), thread_id="main",
         asked_at=scope["asked_at"], turn_id="turn-2",
     )["booking_intent"]
     await prepare_proposal(resolved, previous_intent=before, **scope)

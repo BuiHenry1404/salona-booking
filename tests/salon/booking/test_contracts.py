@@ -13,14 +13,21 @@ from langgraph.graph import END, START, StateGraph
 from langgraph.types import Command, interrupt
 from pydantic import TypeAdapter, ValidationError
 
+import app.agents.salon.booking as booking_pkg
 from app.agents.checkpoint import make_serde
 from app.agents.salon.booking import (
+    BookingDecisionDict,
+    BookingMutationDict,
     ProposalInterruptResume,
     QueuedBookingRequest,
     TurnOutcomeDict,
+    contracts,
 )
 from app.agents.salon.orchestrator.state import SalonState
 from tests.fakes import scripted, tool_call
+
+_VIETNAMESE = set("àáảãạăắằẳẵặâấầẩẫậèéẻẽẹêếềểễệìíỉĩịòóỏõọôốồổỗộơớờởỡợùúủũụưứừửữựỳýỷỹỵđ")
+_FORBIDDEN_ADDRESS = {"con", "cô", "chú", "bác"}
 
 
 def _booking_outcome():
@@ -34,8 +41,11 @@ def _booking_outcome():
                     "kind": "book",
                     "service_wanted": True,
                     "service_action": "set",
-                    "service_refs": ["svc_ab12_1"],
-                    "appointment_refs": ["day_ab123_2", "hold_ab123456_123"],
+                    "service_ids": ["nail-son-gel"],
+                    "time_action": "set",
+                    "day": "2026-11-27",
+                    "start_at": "2026-11-27T15:00:00+07:00",
+                    "target_id": None,
                 },
             ],
             "clear_reason": None,
@@ -63,22 +73,96 @@ async def test_outcome_roundtrips():
     assert decoded == expected
 
 
+async def test_move_and_cancel_outcomes_roundtrip():
+    move_outcome = {
+        "reply": "Em dời lịch sang 3 giờ chiều mai nhé.",
+        "booking": {
+            "action": "apply",
+            "mutations": [
+                {
+                    "transition": "open",
+                    "kind": "move",
+                    "service_wanted": False,
+                    "service_action": "keep",
+                    "service_ids": [],
+                    "time_action": "set",
+                    "day": "2026-11-27",
+                    "start_at": "2026-11-27T15:00:00+07:00",
+                    "target_id": "appt-1",
+                },
+            ],
+            "clear_reason": None,
+        },
+    }
+    cancel_outcome = {
+        "reply": "Chị xác nhận hủy lịch này nhé.",
+        "booking": {
+            "action": "apply",
+            "mutations": [
+                {
+                    "transition": "open",
+                    "kind": "cancel",
+                    "service_wanted": False,
+                    "service_action": "clear",
+                    "service_ids": [],
+                    "time_action": "clear",
+                    "day": None,
+                    "start_at": None,
+                    "target_id": "appt-1",
+                },
+            ],
+            "clear_reason": None,
+        },
+    }
+    assert await _parse_outcome(deepcopy(move_outcome)) == move_outcome
+    assert await _parse_outcome(deepcopy(cancel_outcome)) == cancel_outcome
+
+
+def test_evidence_ref_removed_and_descriptions_are_pure_english():
+    assert not hasattr(booking_pkg, "EvidenceRef")
+    assert not hasattr(contracts, "EvidenceRef")
+    assert set(BookingMutationDict.__annotations__) == {
+        "transition", "kind", "service_wanted", "service_action", "service_ids",
+        "time_action", "day", "start_at", "target_id",
+    }
+
+    def _collect_descriptions(node):
+        if isinstance(node, dict):
+            found = [node["description"]] if isinstance(node.get("description"), str) else []
+            for value in node.values():
+                found.extend(_collect_descriptions(value))
+            return found
+        if isinstance(node, list):
+            return [desc for item in node for desc in _collect_descriptions(item)]
+        return []
+
+    schema = TypeAdapter(TurnOutcomeDict).json_schema()
+    descriptions = _collect_descriptions(schema)
+    assert len(descriptions) == 14
+    for text in descriptions:
+        assert text.strip()
+        assert not (set(text.lower()) & _VIETNAMESE), text
+        words = set("".join(ch.lower() if ch.isalpha() else " " for ch in text).split())
+        assert not (words & _FORBIDDEN_ADDRESS), text
+    for td in (BookingMutationDict, BookingDecisionDict, TurnOutcomeDict):
+        for field_name in td.__annotations__:
+            props = schema if td is TurnOutcomeDict else schema["$defs"][td.__name__]
+            assert props["properties"][field_name].get("description"), (td.__name__, field_name)
+
+
 @pytest.mark.parametrize(
     ("field", "value"),
     [
-        ("service_refs", ["service_ab12_1"]),
-        ("service_refs", ["svc_Ab12_1"]),
-        ("service_refs", ["svc_abc_1"]),
-        ("service_refs", ["svc_abcdefghi_1"]),
-        ("service_refs", ["svc_ab12_0"]),
-        ("service_refs", ["svc_ab12_01"]),
-        ("appointment_refs", ["hold_ab12_1_extra"]),
         ("kind", "reschedule"),
         ("transition", "update"),
         ("service_action", "remove"),
+        ("time_action", "remove"),
+        ("day", "tomorrow"),
+        ("day", "2026-02-30"),
+        ("day", "20261127"),
     ],
 )
-async def test_outcome_rejects_invalid_refs_and_enums(field, value):
+async def test_outcome_rejects_invalid_enums_and_days(field, value):
     outcome = _booking_outcome()
     outcome["booking"]["mutations"][0][field] = value
     with pytest.raises(StructuredOutputValidationError):
@@ -109,9 +193,37 @@ async def test_outcome_rejects_invalid_booking_decisions(booking):
     "mutation",
     [
         {"service_wanted": False},
-        {"kind": "move", "service_wanted": False, "service_action": "clear", "service_refs": []},
+        {"target_id": "appt-1"},
+        {"service_action": "keep", "service_ids": ["nail-son-gel"]},
+        {"service_action": "set", "service_ids": []},
+        {"service_action": "add", "service_ids": []},
+        {"service_action": "clear", "service_wanted": False, "service_ids": ["nail-son-gel"]},
+        {"time_action": "keep", "start_at": "2026-11-27T15:00:00+07:00"},
+        {"time_action": "clear", "start_at": "2026-11-27T15:00:00+07:00"},
+        {"time_action": "set", "start_at": None},
+        {"kind": "move", "service_wanted": False, "service_action": "clear", "service_ids": []},
+        {"kind": "move", "service_wanted": True},
         {"kind": "cancel", "service_wanted": False},
-        {"appointment_refs": ["hold_ab12_1", "hold_ab12_2"]},
+        {
+            "kind": "cancel", "service_wanted": True, "service_action": "clear", "service_ids": [],
+            "time_action": "clear", "day": None, "start_at": None,
+        },
+        {
+            "kind": "cancel", "service_wanted": False, "service_action": "keep", "service_ids": [],
+            "time_action": "clear", "day": None, "start_at": None,
+        },
+        {
+            "kind": "cancel", "service_wanted": False, "service_action": "clear", "service_ids": [],
+            "time_action": "keep", "day": None, "start_at": None,
+        },
+        {
+            "kind": "cancel", "service_wanted": False, "service_action": "clear", "service_ids": [],
+            "time_action": "clear", "day": "2026-11-27", "start_at": None,
+        },
+        {
+            "kind": "cancel", "service_wanted": False, "service_action": "clear", "service_ids": [],
+            "time_action": "clear", "day": None, "start_at": "2026-11-27T15:00:00+07:00",
+        },
     ],
 )
 async def test_outcome_rejects_invalid_mutation_combinations(mutation):
@@ -125,7 +237,7 @@ async def test_outcome_rejects_continuing_from_a_queued_request():
     outcome = _booking_outcome()
     first = outcome["booking"]["mutations"][0]
     outcome["booking"]["mutations"].append(
-        {**first, "transition": "continue", "appointment_refs": ["hold_ab12_4"]}
+        {**first, "transition": "continue", "start_at": "2026-11-27T17:00:00+07:00"}
     )
     with pytest.raises(StructuredOutputValidationError):
         await _parse_outcome(outcome)

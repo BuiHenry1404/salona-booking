@@ -8,7 +8,12 @@ from app.core.vi_format import format_vi_datetime
 from app.services.appointment import AppointmentService
 from app.services.proposal_validator import ProposalValidator
 from app.services.shop import ShopService
-from tests.salon.booking.test_controller import apply, evidence_item, mutation
+from tests.salon.booking.test_controller import (
+    apply,
+    artifact,
+    get_service_result,
+    mutation,
+)
 from tests.test_service_durations import future_local, make_user, seed_services
 
 
@@ -120,11 +125,11 @@ async def test_invalid_kept_service_requires_replacement(test_db):
     assert updated["asks"] == BookingIntentController.missing(updated) == ["service"]
     updated["expires_at"] = future_local(8, 30).isoformat()
     common = {"user_id": str(user.id), "asked_at": future_local(8)}
-    waiting = apply(mutation("continue", "move"), intent=updated, **common)["booking_intent"]
+    waiting = apply(mutation("continue", "move"), intent=updated, artifacts=[], **common)["booking_intent"]
     assert waiting["asks"] == ["service"]
-    evidence = {"svc_abcd_1": evidence_item("service", "get_service", {"service_id": "nail-son-gel"})}
-    repaired = apply(mutation("continue", "move", "set", ["svc_abcd_1"]), intent=waiting,
-                     evidence=evidence, **common)["booking_intent"]
+    artifacts = [artifact("service", [get_service_result("nail-son-gel")], purpose="catalog")]
+    repaired = apply(mutation("continue", "move", service_action="set", service_ids=["nail-son-gel"]),
+                     intent=waiting, artifacts=artifacts, **common)["booking_intent"]
     assert repaired["asks"] == []
     assert (await validate(test_db, user, repaired))["duration_minutes"] == 45
 
