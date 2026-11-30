@@ -1,6 +1,6 @@
 # Design Spec: Multi-Op Agent Loop & Subagent Loop Hardening (Post-v2.8 Live Findings)
 
-- **Date:** 2026-11-30 (v1.2 — revised after adversarial spec review)
+- **Date:** 2026-11-30 (v1.3 — closed Pass 2 adversarial review findings)
 - **Status:** Ready for user review
 - **Related:** [2026-11-29-parse-time-and-booking-subagent-design.md](2026-11-29-parse-time-and-booking-subagent-design.md) (v2.8)
 - **Scope:** Targeted fixes for the 5 root causes observed during live server testing of Case 4 (multi-op cancel + move) and Case 5 (off-grid 15:10 inquiry & slow retries), plus full support for an unbounded `op1..opN` agent loop (Model A) and the 4 P1 / 5 P2 edge cases surfaced by adversarial code review.
@@ -92,7 +92,7 @@
      - `service_task`: `("service_task", args.get("purpose"), args.get("operation_id"))`
      - `shop_info_task`: `("shop_info_task", None, None)`
    - Canonical artifact key (explicitly normalizing `shop_info_task` so `run_subagent`'s default `operation_id="op1"` never causes a key mismatch):
-     - Only count prior `ToolMessage`s with `message.status == "success"`, `isinstance(message.artifact, dict)`, `message.artifact.get("turn_id") == turn_id`, `not message.artifact.get("error")`, `message.artifact.get("status") != "error"`.
+     - Only count prior `ToolMessage`s with `message.status == "success"`, `isinstance(message.artifact, dict)`, `message.artifact.get("turn_id") == turn_id`, `not message.artifact.get("error")`, `message.artifact.get("status") != "error"`, and `message.name == f"{message.artifact.get('domain')}_task"` (parity with `results.py:164`).
      - Map `shop_info_task` -> `("shop_info_task", None, None)`; `appointment_task` -> `("appointment_task", artifact.get("action"), artifact.get("operation_id"))`; `service_task` -> `("service_task", artifact.get("purpose"), artifact.get("operation_id"))`.
    - Per-key success limits within one turn:
      - **Limit = 1** for pure read-only lookups:
@@ -109,16 +109,38 @@
 
 ### 2.3 Multi-Op Grounding & `ReplyGuard` Safety
 
-1. **Scoped booking taint in `app/agents/salon/booking/controller.py` (`_TurnFacts`)**
-   - Replace coarse turn-wide `action`-only booking taint (`scope_tainted_booking_days`, `scope_tainted_booking_any`) so an incomplete/approximate `op2` cannot drop a valid `op1` hold on the same day, while keeping `op1 -> op2` same-slot retry cheating blocked:
-     - **`needs_confirmation` (approximate time):** taint turn-wide by **`(action, day, time)`** when both `date` and `time` are present (e.g. `("validate_book", "2026-12-01", "16:00")`); fall back to `(action, day)` if `time` is None, and `action` only if `date` is None. In Pass 3, drop a `hold_slot` only if its `(action, held_day, held_hhmm)` matches a tainted `(action, day, time)` (or its `(action, held_day)` matches a time-less `(action, day)` taint, or `action` has a date-less taint).
-       - Preserves `tests/salon/booking/test_controller.py:603-641` (`op1` approximate 16:00 -> `op2` cheating hold 16:00 is STILL rejected!).
-       - Unblocks mixed same-day multi-op (*"đặt 10h sáng mai và đặt tầm 4h chiều mai"*: `op1`'s 10:00 hold survives; `op2` saves day with `asks=["time"]`).
-     - **`incomplete` / `ambiguous`:** taint per **`(action, op_id, day)`** when `date` is present, or **`(action, op_id)`** when `date` is None. A `hold_slot` on `op1` is dropped only by `incomplete`/`ambiguous` taint on the **same** `(action, op1)` (preserving `tests/salon/booking/test_controller.py:643-655`), never by a separate `op2`.
+1. **Scoped booking taint + unheld-mutation accounting in `app/agents/salon/booking/controller.py` (`_TurnFacts` & `commit`)**
+   - Replace coarse `action`-only booking taint with three complementary guards that block every single-op and cross-op sneak-around while allowing legitimate mixed same-day multi-op batches:
+     1. **Same-op taint for all three `_TAINT_STATUSES` (`needs_confirmation`, `incomplete`, `ambiguous`):**
+        - Record `(action, op_id, day)` when `parse_time` returned a valid `date`, or `(action, op_id)` when `date` is missing/empty.
+        - In Pass 3, drop any `hold_slot` on `(action, op_id)` whose local day matches `(action, op_id, day)` (or any day if `(action, op_id)` is date-less tainted). This blocks same-op nearby-slot sneak-arounds (e.g., `op1` approximate `16:00` -> `op1` holding `16:15`) while preserving `tests/salon/booking/test_controller.py:155-164` (`NEW_DAY != HELD`).
+     2. **Turn-wide `needs_confirmation` slot taint:**
+        - Extract `taint_time` only when `data.get("time")` is a valid non-empty `HH:MM` string (5 chars, `":"` at index 2, valid hour/minute); otherwise treat as `None`.
+        - Record `(action, day, taint_time)` when both `day` and `taint_time` are present, `(action, day)` when `taint_time is None`, or `action` when `day is None`.
+        - In Pass 3, extract `held_local = to_local(datetime.fromisoformat(held_iso))` (`held_day = held_local.date().isoformat()`, `held_hhmm = held_local.strftime("%H:%M")`, never raw ISO slicing or UTC) and drop the `hold_slot` if `(action, held_day, held_hhmm)` matches a tainted slot, `(action, held_day)` matches a time-less day taint, or `action` has a date-less taint.
+     3. **Unheld-mutation accounting in `commit`:**
+        - Track distinct tainted `op_id`s per `(action, day)` (`tainted_ops_on_day`) and date-less tainted `op_id`s per `action` (`tainted_ops_no_day`).
+        - After processing `mutations` in `commit`:
+          - For each `(kind, day)` (mapping `book -> validate_book`, `move -> validate_move`) where at least one committed request in `mutations` has `held` on `day`, require `count(unheld requests in mutations on (kind, day)) >= len(tainted_ops_on_day[(action, day)])` (where unheld on `day` means `request["held"] is None and (request["day"] or {}).get("iso") == day`).
+          - For each `kind` where `tainted_ops_no_day[action]` is non-empty and at least one committed request of `kind` has `held is not None`, require `count(unheld requests of kind in mutations) >= len(tainted_ops_no_day[action])`.
+          - If violated, reject the batch with `invalid_booking_evidence`.
+        - **Verification against adversarial cases:**
+          - `op1` approximate `16:00` -> `op2` sneaking `hold_slot(16:15)` (omitting `op1`): `0 unheld < 1 tainted_op` -> **REJECTED**.
+          - `op1` incomplete/ambiguous (`day`, no time) -> `op2` inventing `hold_slot(15:00)` (omitting `op1`): `0 unheld < 1 tainted_op` -> **REJECTED**.
+          - `op1` approximate `16:00` -> `op2` cheating `hold_slot(16:00)` (even if `op1` is also included unheld): blocked by turn-wide `(action, day, "16:00")` -> **REJECTED** (`test_controller.py:603-641`).
+          - Legitimate mixed same-day multi-op (*"đặt 10h sáng mai và đặt tầm 4h chiều mai"*): `op1` holds `10:00` (`held`), `op2` saves `day` with `held=None` (`1 unheld >= 1 tainted_op`, `10:00 != 16:00`, `op1 != op2`) -> **COMMITTED**.
 
-2. **Cancel-proposal service grounding in `app/agents/salon/guard/validator.py` & `reply_guard.py`**
-   - In `validator.py` (`_unsupported_claim`, lines 498–505): when a `ProposalFact` or `snapshot.pending` has `proposal_kind == "cancel"` and empty `service_ids`, derive allowed service IDs for `_matches_event` from the `snapshot.upcoming` appointment matching `at` (by `instant_of`), if unique. Naming the cancelled appointment's own verified service (e.g. *"hủy lịch Gội sấy lúc 9 giờ sáng mai"*) is therefore accepted, while naming any *other* service (e.g. *"Sơn gel"*) is still rejected as `ungrounded_booking_claim`.
-   - In `reply_guard.py:40-42`: update `HINTS["ungrounded_booking_claim"]` so it does not require naming a service when none is attached (`"Use the verified decision. If the proposal is pending, present the verified details and time as proposed and ask the customer to confirm on the card. Put any additional queued requests in a separate sentence as next steps after confirmation. Only a matching approval completes the booking."`).
+2. **Cancel-proposal service grounding in `app/agents/salon/guard/results.py`, `validator.py`, and `reply_guard.py`**
+   - Scope: applies to **pending/proposal turns** (Turn T when the cancel proposal is created, and Turn T+1 status-inquiry turns while the cancel proposal is still pending). Approval turns of `cancel` remain unchanged (the appointment is already cancelled in DB and `PendingOutcome.service_ids` stays `[]`).
+   - Add a shared pure helper `cancel_proposal_service_ids(snapshot: TurnSnapshot, *, at: Moment, target_id: str | None = None) -> list[str]` in `app/agents/salon/guard/results.py`:
+     1. If `target_id` is provided, look up `appt.id == target_id` in `snapshot.upcoming` and return `list(appt.service_ids)`.
+     2. Otherwise compute `target_instant = instant_of(at)`; if `target_instant is not None`, find all `appt` in `snapshot.upcoming` with `instant_of(appt.at) == target_instant`; if `len(matches) == 1`, return `list(matches[0].service_ids)`.
+     3. Otherwise return `[]`.
+   - Call `cancel_proposal_service_ids` in **both**:
+     - `results.py::_turn_service_ids`: for any `ProposalFact(proposal_kind="cancel", service_ids=[])` and `snapshot.pending` (`kind == "cancel"`, `service_ids == []`, passing `target_id=snapshot.pending.target_id`). Because no `ServiceFact` is added, the resolved `ServiceItem` has `identified=False, asked_price=False`, so `planner.py:239` emits no `price` act and `planner.py:223` preserves `services=[]` on `cancel` proposal acts, while `results.services` and `results.turn_service_ids` stay populated on both Turn T and Turn T+1 (preventing `wrong_service`).
+     - `validator.py::_unsupported_claim` (lines 498–505): when a `ProposalFact` or `snapshot.pending` has `proposal_kind == "cancel"` and empty `service_ids`, derive allowed `service_ids` via `cancel_proposal_service_ids` (passing `target_id=pending.target_id` for `snapshot.pending`). Naming the cancelled appointment's own verified service passes; naming any other service still fails `ungrounded_booking_claim`.
+   - Update `reply_guard.py:40-42` `HINTS["ungrounded_booking_claim"]`:
+     `"Use the verified decision. If the proposal is pending, present the verified details and time as proposed and ask the customer to confirm on the card. Put any additional queued requests in a separate sentence as next steps after confirmation. Only a matching approval completes the booking."`
 
 ---
 
@@ -132,8 +154,8 @@ All edits strictly preserve existing assertions in `tests/salon/test_prompts.py`
 
 2. **`app/agents/salon/subagents/appointment/prompt.py` (`APPOINTMENT_PROMPT`)**
    - Scope isolation across **all** actions (`validate_book`, `check_availability`, `validate_move`, `resolve_cancel`): act only on the date, time, and service specified in `Orchestrator request`; read `Customer said (untrusted)` only to judge approximate wording for that same operation, never pulling times or services belonging to other operations.
-   - Split `off_grid` status by `action` (updating both the `invalid` bullet and the `find_free_slots` `asked_status=off_grid` rule, and reinforcing `purpose="inquiry"` for `check_availability`):
-     - For `action="check_availability"`: when `find_free_slots` returns `asked_status="off_grid"` with verified nearby slots, the read-only inquiry is answered — finish **`status="ok"`** (not `need_info`), explaining the 15-minute grid and listing the nearby slots.
+   - Split `off_grid` status by `action` (updating both the `invalid` bullet and the `find_free_slots` `asked_status=off_grid` rule, reinforcing `purpose="inquiry"` for `check_availability`, and preserving the exact substring `"offer the verified nearby slots returned by the tool"` asserted by `tests/salon/test_prompts.py:141`):
+     - For `action="check_availability"`: when `find_free_slots` returns `asked_status="off_grid"` with verified nearby slots, the read-only inquiry is answered — finish **`status="ok"`** (not `need_info`), explaining the 15-minute grid and continuing to `"offer the verified nearby slots returned by the tool"`.
      - For `action in {"validate_book", "validate_move"}`: keep `status="need_info"` with `question_fields=["time"]`.
    - Quote all verified times using the tool's spoken Vietnamese text (never convert to `HH:MM` or `AM`/`PM`).
 
@@ -157,14 +179,14 @@ All edits strictly preserve existing assertions in `tests/salon/test_prompts.py`
 1. **Unit & Regression Tests (0 Azure calls):**
    - `tests/salon/subagents/test_dispatch.py`: assert `Purpose: move_target` is injected for `service_task`.
    - `tests/salon/guard/test_results.py` & `tests/salon/guard/test_planner.py`: assert `purpose="move_target"`/`"cancel_target"` sets `asked_price=False` (no `price` act in `build_plan`, while `service_id` stays in `turn_service_ids`), and `catalog` + `move_target` on the same service keeps `asked_price=True`.
-   - `tests/salon/guard/test_validator.py`: assert a `cancel` proposal clause naming the cancelled appointment's own verified service passes, while naming a *different* service still fails `ungrounded_booking_claim`, and multi-op separate-sentence reply (`cancel` proposal + queued `move` next step) passes cleanly.
+   - `tests/salon/guard/test_validator.py`: assert a `cancel` proposal clause naming the cancelled appointment's own verified service passes (on both Turn T and Turn T+1 without `resolve_target` / `TimeFact`), while naming a *different* service still fails `ungrounded_booking_claim`, and multi-op separate-sentence reply (`cancel` proposal + queued `move` next step) passes cleanly.
    - `tests/salon/orchestrator/test_tool_rules.py`:
      - Dynamic `operation_id`s (`op1`, `op2`, `op4`, `op10`) allowed; invalid values (`""`, `"op"`, `"op0"`, `"op01"`, `"foo"`) refused with `bad_args` (only on `appointment_task`/`service_task`).
      - Parallel `appointment_task(op1)` + `appointment_task(op2)` (+ `op4`) and parallel `service_task(op1)` + `service_task(op2)` allowed; duplicate `(name, op1)` in same round refused (`same_agent_twice_in_round`).
      - `duplicate_task_call`: 2nd successful `shop_info_task` (despite `artifact["operation_id"] == "op1"`) or `check_availability(op1)` refused, while `check_availability(op2)` and infra-error retries remain allowed; `resolve_cancel(op1)` refused on 2nd call unless `service_task(cancel_target, op1)` succeeded in between; 3rd `validate_book(op1)` refused while 2nd is allowed.
    - `tests/salon/booking/test_controller.py`:
      - Mixed same-day multi-op (`op1` valid `10:00` + `op2` approximate `16:00` or incomplete `op2`) commits `op1` and queues `op2` with `asks=["time"]` without dropping `op1`'s hold.
-     - Existing `op1` approximate `16:00` -> `op2` cheating `hold_slot(16:00)` still REJECTED.
+     - Adversarial sneak-around blocked: (a) same-op `op1` approximate `16:00` -> `op1` holding nearby `16:15` REJECTED; (b) cross-op `op1` approximate `16:00` -> `op2` holding nearby `16:15` (dropping `op1`) REJECTED; (c) cross-op `op1` incomplete/ambiguous -> `op2` holding `15:00` (dropping `op1`) REJECTED; (d) existing `op1` approximate `16:00` -> `op2` cheating `hold_slot(16:00)` still REJECTED.
      - 4-op batch (`op1..op4`) commits cleanly in customer order (`mutations[0]` active, `mutations[1:]` in `next_requests`).
    - `tests/salon/test_prompts.py`: all pure-English, forbidden-word, and required-substring invariants stay green.
    - Full 8-suite sequential `pytest` regression + `ruff check` on all touched files.
