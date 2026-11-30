@@ -1,24 +1,26 @@
-# Design Spec: Multi-Op Handoff & Subagent Loop Hardening (Post-v2.8 Live Findings)
+# Design Spec: Multi-Op Agent Loop & Subagent Loop Hardening (Post-v2.8 Live Findings)
 
-- **Date:** 2026-11-30
-- **Status:** Draft for user review
+- **Date:** 2026-11-30 (v1.2 — revised after adversarial spec review)
+- **Status:** Ready for user review
 - **Related:** [2026-11-29-parse-time-and-booking-subagent-design.md](2026-11-29-parse-time-and-booking-subagent-design.md) (v2.8)
-- **Scope:** Targeted fixes for the 5 root causes observed during live server testing of Case 4 (multi-op cancel + move) and Case 5 (off-grid 15:10 inquiry & slow retries). Keeps all v2.8 contracts intact.
+- **Scope:** Targeted fixes for the 5 root causes observed during live server testing of Case 4 (multi-op cancel + move) and Case 5 (off-grid 15:10 inquiry & slow retries), plus full support for an unbounded `op1..opN` agent loop (Model A) and the 4 P1 / 5 P2 edge cases surfaced by adversarial code review.
 
 ---
 
-## 1. Problem Summary (Observed on Live Server)
+## 1. Problem Summary (Observed on Live Server & Code Audit)
 
-Live diagnostic traces through production `run_turn` (FastAPI + Socket.IO + MongoDB + Azure `gpt-5.4-mini`) revealed 5 concrete bugs behind the 2 unstable cases:
-
-1. **Case 4A (`dispatch.py` + `service/prompt.py`):** `run_subagent` injected `Action: {action}` for `appointment_task` but omitted `Purpose: {purpose}` for `service_task`. Because `SERVICE_PROMPT` had no guidance for `purpose="move_target"` / `"cancel_target"`, `service_task` matched `nail-son-gel` uniquely yet returned `status="need_info"` (`question_fields=["which_appointment", "confirm"]`), causing the Orchestrator to stop `op2` before calling `appointment_task(validate_move, op2)`.
-2. **Case 4B (`tool_rules.py`):** `ToolRulesMiddleware` still enforced `same_agent_twice_in_round` by tool name alone (*"Only one call per agent in the same step. Put everything into one request"*), blocking parallel `op1` / `op2` calls to `appointment_task` or `service_task` required by Spec v2.8.
-3. **Case 4C (`guard/results.py`):** `artifact_facts` unconditionally set `asked_price=True` on every `search_services`/`get_service` result, including `purpose="move_target"` and `"cancel_target"`. On fallback, `planner.py` emitted an unwanted price sentence even when the customer only asked to cancel or move.
+1. **Case 4A (`dispatch.py` + `service/prompt.py`):** `run_subagent` injected `Action: {action}` for `appointment_task` but omitted `Purpose: {purpose}` for `service_task`. Because `SERVICE_PROMPT` had no guidance for `purpose="move_target"` / `"cancel_target"`, `service_task` matched `nail-son-gel` uniquely yet returned `status="need_info"` (`question_fields=["which_appointment", "confirm"]`), stopping `op2`.
+2. **Case 4B (`tool_rules.py`):** `same_agent_twice_in_round` blocked parallel `op1`/`op2` calls to `appointment_task` or `service_task`, and `OperationId` was hardcoded to `Literal["op1", "op2", "op3"]`.
+3. **Case 4C (`guard/results.py`):** `artifact_facts` unconditionally set `asked_price=True` on every `search_services`/`get_service` result, causing `planner.py` / `grounded_fallback` to emit an unwanted price sentence on `cancel_target`/`move_target` turns.
 4. **Case 5A (`shop_info/prompt.py` + `appointment/prompt.py` + `tool_rules.py`):**
-   - `shop_info_task` inferred slot availability from current shop status (*"Current status is free, so there should be availability at that time"*), contradicting `appointment_task`.
-   - `appointment_task(action="check_availability")` returned `status="need_info"` for an off-grid time (`15:10`) even though `find_free_slots` had already answered the read-only inquiry with nearby 15-minute slots.
-   - `ToolRulesMiddleware` only counted `status="error"` retries (`retry_exhausted`), allowing the Orchestrator to call `appointment_task(check_availability, op1)` repeatedly until hitting `ModelCallLimitExceededError` (85.8s).
-5. **Case 5B (subagent time format + rewrite loop):** Subagents summarized times in English `3:00 PM` / `3:15 PM` / `3:30 PM`, nudging the Orchestrator to write `3:00, 3:15, 3:30` (`machine_time` rejection). On rewrite, the Orchestrator used *"1 giờ cụ thể"* (quantifier), which `clocks_in_text` parsed as `01:00` (`unknown_time`), dropping to `grounded_fallback`.
+   - `shop_info_task` inferred slot availability from current shop status, contradicting `appointment_task`.
+   - `appointment_task(action="check_availability")` returned `status="need_info"` on an off-grid time (`15:10`) despite already answering with nearby 15-minute slots.
+   - `ToolRulesMiddleware` only counted `status="error"` retries, allowing repeated successful calls until hitting `ModelCallLimitExceededError` (85.8s).
+5. **Case 5B (time formatting):** Subagents emitted English `3:00 PM` / `3:15 PM` / `3:30 PM`, nudging the Orchestrator into `machine_time` rejections and awkward rewrites.
+6. **Multi-op grounding & `ReplyGuard` gaps (from adversarial spec review):**
+   - `controller.py` tainted `validate_book`/`validate_move` turn-wide by `action` + `day` alone, letting an incomplete/approximate `op2` wipe out a valid `op1` hold on the same day.
+   - `SERVICE_PROMPT` and `APPOINTMENT_PROMPT` lacked universal `Orchestrator request` scope isolation against unrelated operations mentioned in `Customer said (untrusted)`.
+   - `validator.py` rejected naming the cancelled appointment's own service inside a `cancel` proposal clause (`Proposal.service_ids == []`), and coordinating queued `next_requests` onto the proposal clause with "and" triggered `ungrounded_booking_claim`.
 
 ---
 
@@ -32,12 +34,14 @@ Live diagnostic traces through production `run_turn` (FastAPI + Socket.IO + Mong
      if purpose is not None:
          parts.append(f"Purpose: {purpose}")
      ```
-   - No schema change; `RunContext.purpose` is already populated and stamped onto `artifact` and `content`.
+   - `RunContext.purpose` is already populated and stamped onto `artifact` and `content`.
 
 2. **`app/agents/salon/subagents/service/prompt.py` (`SERVICE_PROMPT`, pure English)**
-   - Explicitly define behavior by `Purpose`:
+   - **Preserve** the exact existing assertions in `tests/salon/test_prompts.py:180-183` (`"A search that returns exactly one service (matched by its name or by an alias) identifies it: finish ok."` and `"Several services fit and the customer's words do not pick one: finish need_info with question_fields [\"service\"], naming the candidate services"`).
+   - Add **scope isolation** across all purposes: look up **only** the service(s) named in `Orchestrator request`; ignore unrelated services mentioned in `Customer said (untrusted)` that belong to other operations. If `Orchestrator request` asks for multiple services for one operation, search all of them in this single call before finishing.
+   - Define behavior by `Purpose`:
      - `catalog`: use catalog tools for service names, VND price ranges, and durations for price inquiries or booking/adding services.
-     - `cancel_target` / `move_target`: identify only the catalog `service_id` for the service the customer named on the existing booking to cancel or move. Never ask about appointments, times, or confirmation (`which_appointment`, `confirm`). If a search returns one matching service, finish `status="ok"` immediately. Return `status="need_info"` with `question_fields=["service"]` only when multiple catalog services match ambiguously or none match.
+     - `cancel_target` / `move_target`: identify only the catalog `service_id` for the service named in `Orchestrator request` to filter an existing booking. Never ask about appointments, times, or confirmation (`which_appointment`, `confirm`). When one service matches, finish `status="ok"` immediately; return `status="need_info"` with `question_fields=["service"]` only when multiple services match ambiguously or none match.
 
 3. **`app/agents/salon/guard/results.py` (`artifact_facts`)**
    - When projecting `service` artifacts (`search_services`, `list_services`, `get_service`):
@@ -45,7 +49,9 @@ Live diagnostic traces through production `run_turn` (FastAPI + Socket.IO + Mong
      asked_price = artifact.get("purpose") not in {"cancel_target", "move_target"}
      facts.extend(ServiceFact(service_id=row["id"], asked_price=asked_price, **row) for row in rows)
      ```
-   - `ServiceFact` still enters `turn_facts` and `turn_service_ids`, so `validator.py` still allows naming that service (no `wrong_service`), while `planner.py` only emits a `price` act for `catalog` (or legacy `purpose=None`) lookups.
+   - `ServiceFact` still enters `turn_facts` and `turn_service_ids` (no `wrong_service`), while `planner.py` only emits a `price` act when `any(fact.asked_price for fact in own)` (so `catalog` + `move_target` on the same service still reports price, whereas `move_target`/`cancel_target` alone does not).
+
+---
 
 ### 2.2 Unbounded Agent-Loop `OperationId`, Multi-Op Parallelism & Anti-Loop Guard
 
@@ -55,9 +61,9 @@ Live diagnostic traces through production `run_turn` (FastAPI + Socket.IO + Mong
 - `app/agents/salon/orchestrator/middleware/tool_rules.py`
 
 1. **Dynamic `OperationId` (`op1`, `op2`, ..., `opN`) — remove the hardcoded `op3` cap**
-   - Change `OperationId = str` in `dispatch.py` (keeping default `"op1"` on `RunContext` and `run_subagent`), so the strict JSON schema of `appointment_task` and `service_task` stays `{"type": "string"}` (strict-safe, no enum cap, no `default`).
-   - Update `_OPERATION_ID_DESCRIPTION` in `orchestrator/tools.py` to explain sequential operation slots `"op1"`, `"op2"`, `"op3"`, `"op4"`, ... (one per independent request in customer order, reused across steps/retries of that same request).
-   - Validate `operation_id` in `ToolRulesMiddleware._violation` without regex:
+   - Change `OperationId = str` in `dispatch.py` (keeping default `"op1"` on `RunContext` and `run_subagent`), so the strict JSON schema of `appointment_task` and `service_task` stays `{"type": "string"}` (`required == properties`, no `default`, no enum cap).
+   - Update `_OPERATION_ID_DESCRIPTION` in `orchestrator/tools.py` to specify sequential operation slots `"op1"`, `"op2"`, `"op3"`, `"op4"`, ... (one per independent request in customer order, reused across steps/retries of that same request).
+   - Validate `operation_id` in `ToolRulesMiddleware._violation` **only when `name in {"appointment_task", "service_task"}`** (after `_bad_args(request)` passes `schema.model_validate(args, strict=True)`), without regex:
      ```python
      def _valid_operation_id(value: Any) -> bool:
          return (
@@ -69,81 +75,101 @@ Live diagnostic traces through production `run_turn` (FastAPI + Socket.IO + Mong
              and value[2:].isdigit()
          )
      ```
-     Invalid values (`""`, `"op"`, `"op0"`, `"op01"`, `"foo"`) are refused with `bad_args`.
-   - `BookingIntentController` and `BookingIntent["next_requests"]` / `lifecycle.py` already handle arbitrary `opK` strings and arbitrary-length queues with no cap; `salon_model_calls_per_turn` (`10`) and `salon_tool_calls_per_turn` (`12`) remain the outer turn safety ceiling.
+     Invalid values (`""`, `"op"`, `"op0"`, `"op01"`, `"foo"`) are refused with `bad_args`. Update `_HINTS["bad_args"]` to include `"Use op1, op2, op3, ... for operation_id."` so the model can self-correct immediately.
+   - Outer turn ceilings (`salon_model_calls_per_turn = 10`, `salon_tool_calls_per_turn = 12`, `orch_orchestrate_timeout_seconds = 110`) remain intact (practical capacity ~4–5 independent operations when batched in parallel rounds).
 
 2. **Per-`(name, operation_id)` same-round check (`same_agent_twice_in_round`)**
-   - Update `_earlier_in_round(request, state)` for task tools that carry `operation_id` (`appointment_task`, `service_task`):
-     - Return `True` only if an earlier tool call in the same `AIMessage` has the **same `name` AND same `args.get("operation_id")`**.
-     - Distinct `operation_id`s (`op1`, `op2`, `op3`, `op4`, ...) for `appointment_task` or `service_task` may run either sequentially across rounds (agent loop) or in parallel in the same round.
-     - `shop_info_task` and `decide_pending` (no `operation_id`) keep the existing rule: at most 1 call per round.
+   - Update `_earlier_in_round(request, state)`:
+     - When `name in {"appointment_task", "service_task"}`: return `True` only if an earlier tool call in the same `AIMessage` has the **same `name` AND same `operation_id`** (guarding `isinstance(call.get("args"), dict)`).
+     - Distinct `operation_id`s (`op1`, `op2`, `op3`, `op4`, ...) may run in parallel in the same round or sequentially across rounds.
+     - Tools without `operation_id` (`shop_info_task`, `decide_pending`, `remember_address`) keep the existing 1-per-round rule.
    - Update `_HINTS["same_agent_twice_in_round"]` (pure English):
      `"Only one call per agent for the same operation_id in the same step. Use distinct operation_ids (op1, op2, op3, ...) for independent requests, or combine them into one request."`
 
 3. **Duplicate successful task call cap (`duplicate_task_call`)**
-   - Define a canonical key for task calls in the current `turn_id`:
-     - `appointment_task`: `("appointment_task", action, operation_id)`
-     - `service_task`: `("service_task", purpose, operation_id)`
+   - Canonical request key (for `name in _TASK_AGENTS`):
+     - `appointment_task`: `("appointment_task", args.get("action"), args.get("operation_id"))`
+     - `service_task`: `("service_task", args.get("purpose"), args.get("operation_id"))`
      - `shop_info_task`: `("shop_info_task", None, None)`
-   - Count prior `ToolMessage`s in `state["messages"]` where:
-     - `message.status == "success"`
-     - `isinstance(message.artifact, dict)` and `message.artifact.get("turn_id") == turn_id`
-     - `not message.artifact.get("error")` and `message.artifact.get("status") != "error"`
-     - artifact key matches the incoming request key.
-   - Enforce per-key success limits within one turn (scoped per `operation_id`, so an N-operation loop never starves `op2`, `op3`, `op4`, ...):
+   - Canonical artifact key (explicitly normalizing `shop_info_task` so `run_subagent`'s default `operation_id="op1"` never causes a key mismatch):
+     - Only count prior `ToolMessage`s with `message.status == "success"`, `isinstance(message.artifact, dict)`, `message.artifact.get("turn_id") == turn_id`, `not message.artifact.get("error")`, `message.artifact.get("status") != "error"`.
+     - Map `shop_info_task` -> `("shop_info_task", None, None)`; `appointment_task` -> `("appointment_task", artifact.get("action"), artifact.get("operation_id"))`; `service_task` -> `("service_task", artifact.get("purpose"), artifact.get("operation_id"))`.
+   - Per-key success limits within one turn:
      - **Limit = 1** for pure read-only lookups:
-       - `shop_info_task` (`("shop_info_task", None, None)`)
+       - `shop_info_task`
        - `appointment_task` with `action in {"check_availability", "list_appointments"}`
-     - **Limit = 2** for mutable/multi-step validation & service lookups:
-       - `appointment_task` with `action in {"validate_book", "validate_move", "resolve_cancel"}`
-       - `service_task` (any `purpose`)
-   - Infrastructure errors (`status="error"`) do **not** increment the success count; they continue to be governed by `retry_exhausted` (`failures >= 2`).
-   - Add `_HINTS["duplicate_task_call"]` (pure English):
-     `"This lookup already succeeded for this operation in this turn. Use its existing results to answer the customer, or use a new operation_id (op2, op3, ...) for a separate request."`
+     - **Limit = 1 after the latest matching `service_task(purpose="cancel_target", op_id)`** for `appointment_task(action="resolve_cancel", op_id)`:
+       - Prevents wasted 2nd `resolve_cancel` retries on Case 2 (`need_info` mismatch), while still permitting a 2nd `resolve_cancel(opK)` if `service_task(cancel_target, opK)` succeeded *after* the 1st call.
+     - **Limit = 2** for `appointment_task` with `action in {"validate_book", "validate_move"}` and `service_task` (any `purpose`).
+   - Infrastructure errors (`status == "error"`) do **not** increment the success count; they remain governed by `retry_exhausted` (`failures >= 2`).
+   - Add `_HINTS["duplicate_task_call"]` (pure English — neutral, **never** suggests creating a new `operation_id`, so it works for `shop_info_task` and cannot invite `op1 -> op2` loop evasion):
+     `"This agent was already called for this operation in this turn. Use its existing results to respond or ask the customer for missing details."`
 
-### 2.3 Subagent & Orchestrator Prompt Refinements (All Pure English)
+---
+
+### 2.3 Multi-Op Grounding & `ReplyGuard` Safety
+
+1. **Scoped booking taint in `app/agents/salon/booking/controller.py` (`_TurnFacts`)**
+   - Replace coarse turn-wide `action`-only booking taint (`scope_tainted_booking_days`, `scope_tainted_booking_any`) so an incomplete/approximate `op2` cannot drop a valid `op1` hold on the same day, while keeping `op1 -> op2` same-slot retry cheating blocked:
+     - **`needs_confirmation` (approximate time):** taint turn-wide by **`(action, day, time)`** when both `date` and `time` are present (e.g. `("validate_book", "2026-12-01", "16:00")`); fall back to `(action, day)` if `time` is None, and `action` only if `date` is None. In Pass 3, drop a `hold_slot` only if its `(action, held_day, held_hhmm)` matches a tainted `(action, day, time)` (or its `(action, held_day)` matches a time-less `(action, day)` taint, or `action` has a date-less taint).
+       - Preserves `tests/salon/booking/test_controller.py:603-641` (`op1` approximate 16:00 -> `op2` cheating hold 16:00 is STILL rejected!).
+       - Unblocks mixed same-day multi-op (*"đặt 10h sáng mai và đặt tầm 4h chiều mai"*: `op1`'s 10:00 hold survives; `op2` saves day with `asks=["time"]`).
+     - **`incomplete` / `ambiguous`:** taint per **`(action, op_id, day)`** when `date` is present, or **`(action, op_id)`** when `date` is None. A `hold_slot` on `op1` is dropped only by `incomplete`/`ambiguous` taint on the **same** `(action, op1)` (preserving `tests/salon/booking/test_controller.py:643-655`), never by a separate `op2`.
+
+2. **Cancel-proposal service grounding in `app/agents/salon/guard/validator.py` & `reply_guard.py`**
+   - In `validator.py` (`_unsupported_claim`, lines 498–505): when a `ProposalFact` or `snapshot.pending` has `proposal_kind == "cancel"` and empty `service_ids`, derive allowed service IDs for `_matches_event` from the `snapshot.upcoming` appointment matching `at` (by `instant_of`), if unique. Naming the cancelled appointment's own verified service (e.g. *"hủy lịch Gội sấy lúc 9 giờ sáng mai"*) is therefore accepted, while naming any *other* service (e.g. *"Sơn gel"*) is still rejected as `ungrounded_booking_claim`.
+   - In `reply_guard.py:40-42`: update `HINTS["ungrounded_booking_claim"]` so it does not require naming a service when none is attached (`"Use the verified decision. If the proposal is pending, present the verified details and time as proposed and ask the customer to confirm on the card. Put any additional queued requests in a separate sentence as next steps after confirmation. Only a matching approval completes the booking."`).
+
+---
+
+### 2.4 Subagent & Orchestrator Prompt Refinements (All Pure English)
+
+All edits strictly preserve existing assertions in `tests/salon/test_prompts.py` (zero Vietnamese diacritics, zero forbidden address words `{"con", "cô", "chú", "bác"}`, exact required substrings, single `- ... remember_address` bullet).
 
 1. **`app/agents/salon/subagents/shop_info/prompt.py` (`SHOP_INFO_PROMPT`)**
-   - Explicitly forbid inferring appointment availability: *"Report only opening hours, closed days, and current shop status; never claim or guess whether appointment slots are available."*
-   - Instruct quoting verified times using the tool's spoken Vietnamese text (never convert to `HH:MM` or `AM`/`PM`).
+   - Keep existing `parse_time` with `purpose="inquiry"` / `is_open_at` / untrusted-data lines.
+   - Add: *"Report only opening hours, closed days, and current shop status; never claim or guess whether appointment slots are available. Quote verified times using the tool's spoken Vietnamese text (never HH:MM or AM/PM)."*
 
 2. **`app/agents/salon/subagents/appointment/prompt.py` (`APPOINTMENT_PROMPT`)**
-   - Split `off_grid` status by `action`:
-     - For `action="check_availability"`: when `find_free_slots` returns `asked_status="off_grid"` with verified nearby slots, the read-only availability inquiry is answered — return **`status="ok"`** (not `need_info`), explaining the 15-minute grid and listing the nearby slots.
-     - For `action="validate_book"` or `"validate_move"`: keep `status="need_info"` with `question_fields=["time"]` so the customer picks a valid 15-minute slot.
-   - Scope isolation for multi-op: for `validate_move` and `resolve_cancel`, extract only the time/service belonging to `Orchestrator request` (use `Customer said (untrusted)` only to judge approximate wording for that same operation, never pull a time belonging to another operation).
-   - Quote all verified times using the tool's spoken Vietnamese labels (never convert to `HH:MM` or `AM`/`PM`).
+   - Scope isolation across **all** actions (`validate_book`, `check_availability`, `validate_move`, `resolve_cancel`): act only on the date, time, and service specified in `Orchestrator request`; read `Customer said (untrusted)` only to judge approximate wording for that same operation, never pulling times or services belonging to other operations.
+   - Split `off_grid` status by `action` (updating both the `invalid` bullet and the `find_free_slots` `asked_status=off_grid` rule, and reinforcing `purpose="inquiry"` for `check_availability`):
+     - For `action="check_availability"`: when `find_free_slots` returns `asked_status="off_grid"` with verified nearby slots, the read-only inquiry is answered — finish **`status="ok"`** (not `need_info`), explaining the 15-minute grid and listing the nearby slots.
+     - For `action in {"validate_book", "validate_move"}`: keep `status="need_info"` with `question_fields=["time"]`.
+   - Quote all verified times using the tool's spoken Vietnamese text (never convert to `HH:MM` or `AM`/`PM`).
 
 3. **`app/agents/salon/orchestrator/prompt.py` (`ORCHESTRATOR_PROMPT`)**
-   - Clarify the multi-request agent loop under *How a turn works* / *Tools*:
-     - When the customer's message contains multiple requests (2, 3, or more), break them into sequential operation slots (`op1`, `op2`, `op3`, `op4`, ...) in customer order and work through every request in a loop (sequentially or with independent operations in parallel) until every request is resolved or needs clarification, then return one `TurnOutcomeDict` with all resolved mutations in customer order.
-     - Reuse the same `opK` across steps of that request (for example `service_task(move_target, opK)` followed by `appointment_task(validate_move, opK)`).
-   - Clarify time formatting under *Writing the reply* (pure English, zero Vietnamese diacritics):
-     - Always write verified times in spoken Vietnamese matching tool spoken labels (never `HH:MM` or `AM`/`PM`).
-     - Avoid writing an ASCII digit before the Vietnamese word for hour/time as a quantifier (word it as a general slot/time choice instead) so reply validation never misreads a quantifier as a clock time.
+   - Update `operation_id` & multi-request agent-loop instructions (replacing the old `op2 or op3` limit at lines 81–83):
+     - Assign sequential operation IDs `"op1"`, `"op2"`, `"op3"`, `"op4"`, ... in customer order (one per independent request, reusing the same `opK` across steps of that request).
+     - Batch independent operations (distinct `opK`s) **in parallel in the same round** so multi-op turns finish within turn limits; use subsequent rounds only for within-`opK` dependencies (e.g., `service_task(move_target, opK)` then `appointment_task(validate_move, opK)`).
+     - For a single booking with multiple services, request all services of that booking in one `service_task(purpose="catalog", operation_id=opK, ...)` call.
+     - Same-turn dependent slot rule: if a later operation wants a slot currently occupied by an earlier unapproved cancel/move in the same turn, propose the earlier operation first and explain that you will check/arrange the freed slot right after they confirm.
+     - Queued follow-up wording: when creating a pending proposal while additional requests are queued, invite confirmation for Proposal #1 in its own sentence and state queued follow-up requests in a separate sentence as next steps after confirmation (never coordinate a queued request onto the proposal clause).
+   - Clarify time formatting under *Writing the reply* (pure English):
+     - Always write verified times in spoken Vietnamese matching tool spoken labels (never `HH:MM` or `AM`/`PM`), and avoid writing an ASCII digit before the Vietnamese word for hour/time as a quantifier.
 
 4. **Explicitly out of scope (YAGNI):**
-   - Do **not** add Vietnamese phrase exclusions to `app/agents/salon/shared/text_scan.py` or `guard/clocks.py`, keeping `unknown_time` strict and free of fragile string heuristics.
+   - Do **not** add Vietnamese phrase exclusions to `app/agents/salon/shared/text_scan.py` or `guard/clocks.py`.
 
 ---
 
 ## 3. Verification Plan
 
 1. **Unit & Regression Tests (0 Azure calls):**
-   - `tests/salon/subagents/test_dispatch.py`: assert `Purpose: move_target` is included in the message sent to `service_task`.
-   - `tests/salon/guard/test_results.py` & `tests/salon/guard/test_planner.py`: assert `service` artifacts with `purpose="move_target"` / `"cancel_target"` produce `asked_price=False` (no `price` act in `build_plan`, while `service_id` remains in `turn_service_ids`), and `purpose="catalog"` keeps `asked_price=True`.
+   - `tests/salon/subagents/test_dispatch.py`: assert `Purpose: move_target` is injected for `service_task`.
+   - `tests/salon/guard/test_results.py` & `tests/salon/guard/test_planner.py`: assert `purpose="move_target"`/`"cancel_target"` sets `asked_price=False` (no `price` act in `build_plan`, while `service_id` stays in `turn_service_ids`), and `catalog` + `move_target` on the same service keeps `asked_price=True`.
+   - `tests/salon/guard/test_validator.py`: assert a `cancel` proposal clause naming the cancelled appointment's own verified service passes, while naming a *different* service still fails `ungrounded_booking_claim`, and multi-op separate-sentence reply (`cancel` proposal + queued `move` next step) passes cleanly.
    - `tests/salon/orchestrator/test_tool_rules.py`:
-     - Valid dynamic `operation_id`s (`op1`, `op2`, `op4`, `op10`) -> allowed; invalid `operation_id`s (`""`, `"op"`, `"op0"`, `"op01"`, `"foo"`) -> refused (`bad_args`).
-     - Parallel `appointment_task(op1)` + `appointment_task(op2)` (and `op4`) in the same round -> allowed.
-     - Parallel `service_task(op1)` + `service_task(op2)` in the same round -> allowed.
-     - Duplicate `appointment_task(op1)` + `appointment_task(op1)` in the same round -> refused (`same_agent_twice_in_round`).
-     - Second successful `shop_info_task` or `appointment_task(check_availability, op1)` in the same turn -> refused (`duplicate_task_call`), whereas `op2`/`op4` are allowed, and retry after `status="error"` is still allowed.
-     - Third successful `appointment_task(validate_book, op1)` in the same turn -> refused (`duplicate_task_call`), while a 2nd call is allowed.
-   - `tests/salon/booking/test_controller.py`: assert 4+ operations (`op1..op4`) commit cleanly in customer order (`mutations[0]` active, `mutations[1:]` queued in `next_requests`).
-   - `tests/salon/test_prompts.py`: assert pure-English constraint (zero Vietnamese diacritics) and presence of key prompt rules.
-   - Run all 8 `pytest` suites sequentially + `ruff check` on all touched files.
+     - Dynamic `operation_id`s (`op1`, `op2`, `op4`, `op10`) allowed; invalid values (`""`, `"op"`, `"op0"`, `"op01"`, `"foo"`) refused with `bad_args` (only on `appointment_task`/`service_task`).
+     - Parallel `appointment_task(op1)` + `appointment_task(op2)` (+ `op4`) and parallel `service_task(op1)` + `service_task(op2)` allowed; duplicate `(name, op1)` in same round refused (`same_agent_twice_in_round`).
+     - `duplicate_task_call`: 2nd successful `shop_info_task` (despite `artifact["operation_id"] == "op1"`) or `check_availability(op1)` refused, while `check_availability(op2)` and infra-error retries remain allowed; `resolve_cancel(op1)` refused on 2nd call unless `service_task(cancel_target, op1)` succeeded in between; 3rd `validate_book(op1)` refused while 2nd is allowed.
+   - `tests/salon/booking/test_controller.py`:
+     - Mixed same-day multi-op (`op1` valid `10:00` + `op2` approximate `16:00` or incomplete `op2`) commits `op1` and queues `op2` with `asks=["time"]` without dropping `op1`'s hold.
+     - Existing `op1` approximate `16:00` -> `op2` cheating `hold_slot(16:00)` still REJECTED.
+     - 4-op batch (`op1..op4`) commits cleanly in customer order (`mutations[0]` active, `mutations[1:]` in `next_requests`).
+   - `tests/salon/test_prompts.py`: all pure-English, forbidden-word, and required-substring invariants stay green.
+   - Full 8-suite sequential `pytest` regression + `ruff check` on all touched files.
 
-2. **Live Acceptance Check (only after unit tests & ruff are green, with user approval):**
-   - Re-run diagnostic trace on **Case 4** and **Case 5** through production `run_turn` to verify:
-     - Case 4 resolves both `cancel(09:00, op1)` and `move(nail-son-gel -> 15:00, op2)` cleanly without spurious price text.
+2. **Live Acceptance Check (only after unit tests & ruff pass, with user approval):**
+   - Re-run diagnostic trace on **Case 4** and **Case 5** through production `run_turn` to confirm:
+     - Case 4 commits `cancel(09:00)` + queues `move(nail-son-gel -> 15:00)` in 1 turn with clean Vietnamese reply (no spurious price text, no `ungrounded_booking_claim`).
      - Case 5 finishes in 1 tool round + 1 clean Vietnamese reply (no `ModelCallLimitExceededError`, no `machine_time` rewrite loop).
