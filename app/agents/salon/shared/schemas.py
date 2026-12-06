@@ -92,6 +92,13 @@ class PendingView(BaseModel):
     unclear_count: int
 
 
+class PromotionFailure(BaseModel):
+    kind: str
+    when: str
+    reason: str
+    nearest: list[Moment] = []
+
+
 class PendingOutcome(BaseModel):
     change: Optional[Literal["time", "service", "both"]] = None
     outcome: PendingOutcomeName
@@ -105,3 +112,4 @@ class PendingOutcome(BaseModel):
     # Dịch vụ của đề xuất được quyết định — sau khi duyệt, đề xuất hết
     # `pending` nên snapshot không còn nó; câu "đã đặt" đọc dịch vụ từ đây.
     service_ids: list[str] = []
+    promotion_failures: list[PromotionFailure] = []

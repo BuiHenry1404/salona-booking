@@ -94,3 +94,61 @@ class ProposalRepository:
             {"$inc": {"unclear_count": 1}}, return_document=ReturnDocument.AFTER, session=session,
         )
         return Proposal(**doc) if doc else None
+
+    async def append_next_request(
+        self,
+        user_id: str,
+        proposal_id: str,
+        queued_request: dict,
+        *,
+        thread_id: str,
+        commit_turn_id: str,
+    ) -> Proposal | None:
+        """Atomically push a queued request onto Card #1 once per intent_id."""
+        intent_id = queued_request.get("intent_id")
+        doc = await self.collection.find_one_and_update(
+            {
+                **_owned(user_id, thread_id, proposal_id),
+                "status": "pending",
+                "recovery.commit_turn_id": commit_turn_id,
+                "recovery.request.next_requests.intent_id": {"$ne": intent_id},
+            },
+            {
+                "$push": {"recovery.request.next_requests": queued_request},
+                "$set": {"updated_at": now_utc()},
+            },
+            return_document=ReturnDocument.AFTER,
+        )
+        return Proposal(**doc) if doc else None
+
+    async def unreported_expired_with_queue(
+        self,
+        user_id: str,
+        *,
+        thread_id: str,
+    ) -> list[Proposal]:
+        """Expired proposals whose queued follow-up requests have not yet been reported dropped."""
+        docs = await self.collection.find(
+            {
+                **_scope(user_id, thread_id),
+                "status": "expired",
+                "recovery.dropped_reported": {"$ne": True},
+                "recovery.request.next_requests.0": {"$exists": True},
+            },
+            sort=[("created_at", 1), ("_id", 1)],
+        ).to_list(length=20)
+        return [Proposal(**d) for d in docs]
+
+    async def mark_dropped_reported(
+        self,
+        user_id: str,
+        proposal_id: str,
+        *,
+        thread_id: str,
+    ) -> bool:
+        """Mark an expired queued proposal's dropped follow-up requests as reported."""
+        res = await self.collection.update_one(
+            {**_owned(user_id, thread_id, proposal_id), "recovery.dropped_reported": {"$ne": True}},
+            {"$set": {"recovery.dropped_reported": True, "updated_at": now_utc()}},
+        )
+        return res.modified_count == 1

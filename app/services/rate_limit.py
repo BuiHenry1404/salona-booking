@@ -17,15 +17,25 @@ class RateLimitService:
         self.db = db
         self.collection = db["rate_limits"]
 
-    async def hit(self, key: str, window_seconds: int = 3600, *, session=None) -> None:
+    async def hit(
+        self,
+        key: str,
+        window_seconds: int = 3600,
+        *,
+        session=None,
+        turn_id: str | None = None,
+    ) -> None:
         """Ghi một dấu, không kiểm gì. `session`: dấu thuộc transaction của
         caller — transaction abort thì dấu cũng mất (ghi lịch qua chat, Task 3.6)."""
         now = now_utc()
-        await self.collection.insert_one({
+        doc: dict = {
             "key": key,
             "created_at": now,
             "expires_at": now + timedelta(seconds=window_seconds),
-        }, session=session)
+        }
+        if turn_id is not None:
+            doc["turn_id"] = turn_id
+        await self.collection.insert_one(doc, session=session)
 
     async def _count(self, key: str, window_seconds: int, *, session=None) -> int:
         window_start = now_utc() - timedelta(seconds=window_seconds)
@@ -102,7 +112,7 @@ class RateLimitService:
                     upsert=True, session=tx,
                 )
                 await self.check(key, limit, window_seconds, session=tx)
-                await self.hit(key, window_seconds, session=tx)
+                await self.hit(key, window_seconds, session=tx, turn_id=turn_id)
 
             async with await self.db.client.start_session() as tx:
                 await tx.with_transaction(admit)
@@ -110,6 +120,25 @@ class RateLimitService:
         await self.hit(key, window_seconds, session=session)
         if await self._count(key, window_seconds, session=session) > limit:
             raise RateLimitedError()
+
+    async def refund(self, key: str, *, turn_id: str) -> bool:
+        """Undo a turn-scoped quota admission (e.g. server Composer Lock refusal)."""
+        refunded = False
+
+        async def _undo(tx):
+            nonlocal refunded
+            res = await self.collection.delete_one({"key": key, "turn_id": turn_id}, session=tx)
+            if res.deleted_count:
+                refunded = True
+                await self.db.salon_turns.update_one(
+                    {"turn_id": turn_id},
+                    {"$unset": {"quota_accepted": ""}},
+                    session=tx,
+                )
+
+        async with await self.db.client.start_session() as tx:
+            await tx.with_transaction(_undo)
+        return refunded
 
 
 def too_fast_message(retry_after_seconds: int) -> str:

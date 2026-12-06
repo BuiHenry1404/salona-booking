@@ -33,6 +33,7 @@ class AssemblyRecovery(BaseModel):
     request: dict
     commit_turn_id: str | None = None
     previous_digest: str | None = None
+    dropped_reported: bool = False
 
 
 class Proposal(BaseDocument):

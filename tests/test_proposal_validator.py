@@ -109,7 +109,7 @@ async def test_cancel_rechecks_target(test_db, change):
         assert result["start_at"] == result["previous_at"] == future_local(9).isoformat()
     else:
         assert result == {"status": "invalid", "invalid_fields": ["target_id"],
-                          "invalid_service_ids": [], "nearest": []}
+                          "invalid_service_ids": [], "held_reason": None, "nearest": []}
 
 
 async def test_invalid_kept_service_requires_replacement(test_db):

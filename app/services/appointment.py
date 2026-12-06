@@ -1,5 +1,6 @@
+from collections.abc import Sequence
 from datetime import date, datetime, timedelta
-from typing import Dict, List, Literal, Optional, Sequence, Tuple
+from typing import Dict, List, Literal, Optional, Tuple
 
 from motor.motor_asyncio import AsyncIOMotorDatabase
 from pydantic import BaseModel, Field
@@ -314,9 +315,15 @@ class AppointmentService:
         )
 
     async def find_free_slots(
-        self, day: date, limit: int = 12, ignore_appointment_id: Optional[str] = None,
-        *, duration_minutes: Optional[int] = None, hours: Optional[ShopHours] = None,
+        self,
+        day: date,
+        limit: int = 12,
+        ignore_appointment_id: Optional[str] = None,
+        *,
+        duration_minutes: Optional[int] = None,
+        hours: Optional[ShopHours] = None,
         after: Optional[datetime] = None,
+        ignore_appointment_ids: Sequence[str] = (),
     ) -> List[datetime]:
         """Free booking windows on the local day. Keep duration_minutes for existing callers.
 
@@ -326,7 +333,9 @@ class AppointmentService:
         """
         start, end = local_day_bounds(day)
         day_keys = slot_keys_for(start, int((end - start).total_seconds() // 60))
-        taken = await self.repo.occupied_keys(day_keys, ignore_appointment_id)
+        taken = await self.repo.occupied_keys(
+            day_keys, ignore_appointment_id, ignore_ids=ignore_appointment_ids,
+        )
         cutoff = after if after is not None else now_utc()
         if hours is None:
             hours = await self.shop.get_hours()

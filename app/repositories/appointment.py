@@ -1,3 +1,4 @@
+from collections.abc import Sequence
 from datetime import datetime
 from typing import List, Optional
 
@@ -69,11 +70,24 @@ class AppointmentRepository(BaseRepository[Appointment]):
         doc = await self.collection.find_one(query)
         return Appointment(**doc) if doc else None
 
-    async def occupied_keys(self, keys: list[str], ignore_id: Optional[str] = None) -> set[str]:
+    async def occupied_keys(
+        self,
+        keys: list[str],
+        ignore_id: Optional[str] = None,
+        *,
+        ignore_ids: Sequence[str] = (),
+    ) -> set[str]:
         """Read the same active, stored keys that Mongo's partial unique index enforces."""
-        query = {"status": "booked", "slot_keys": {"$in": keys}}
-        if ObjectId.is_valid(ignore_id):
-            query["_id"] = {"$ne": ObjectId(ignore_id)}
+        query: dict = {"status": "booked", "slot_keys": {"$in": keys}}
+        oids = [
+            ObjectId(item)
+            for item in ([ignore_id, *ignore_ids] if ignore_id else list(ignore_ids))
+            if item and ObjectId.is_valid(item)
+        ]
+        if len(oids) == 1:
+            query["_id"] = {"$ne": oids[0]}
+        elif len(oids) > 1:
+            query["_id"] = {"$nin": oids}
         return set(await self.collection.distinct("slot_keys", query))
 
     async def cancel(self, appointment_id: str, *, session=None) -> bool:
