@@ -2,6 +2,7 @@
 import json
 
 from app.agents.salon.shared.context import load_snapshot
+from app.agents.salon.subagents import dispatch
 from app.agents.salon.subagents.appointment.agent import APPOINTMENT
 from app.agents.salon.subagents.dispatch import run_subagent
 from app.agents.salon.subagents.service.agent import SERVICE
@@ -31,8 +32,6 @@ async def test_timeout_reports_failure_without_evidence_and_preserves_metadata(t
         runtime=a_runtime(user),
         db=test_db,
         user=user,
-        action="list_appointments",
-        operation_id="op2",
     )
     payload = json.loads(message.content)
     assert payload["error_code"] == "timeout"
@@ -40,9 +39,10 @@ async def test_timeout_reports_failure_without_evidence_and_preserves_metadata(t
     assert "evidence" not in message.artifact
     assert message.status == "error"
     assert message.artifact["error"] == "timeout"
-    assert message.artifact["action"] == "list_appointments"
-    assert message.artifact["purpose"] is None
-    assert message.artifact["operation_id"] == "op2"
+    assert message.artifact["subagent_status"] == "failed"
+    assert message.artifact["question_fields"] == []
+    for obsolete in ("action", "purpose", "operation_id"):
+        assert obsolete not in message.artifact
 
 
 async def test_catalogue_error_while_building_tools_is_a_failed_result(test_db, monkeypatch):
@@ -57,8 +57,6 @@ async def test_catalogue_error_while_building_tools_is_a_failed_result(test_db, 
         runtime=a_runtime(user),
         db=test_db,
         user=user,
-        purpose="catalog",
-        operation_id="op3",
     )
     payload = json.loads(message.content)
     assert payload["error_code"] == "model_error"
@@ -66,12 +64,14 @@ async def test_catalogue_error_while_building_tools_is_a_failed_result(test_db, 
     assert "evidence" not in message.artifact
     assert message.status == "error"
     assert message.artifact["error"] == "model_error"
-    assert message.artifact["purpose"] == "catalog"
-    assert message.artifact["operation_id"] == "op3"
+    assert message.artifact["subagent_status"] == "failed"
+    assert message.artifact["question_fields"] == []
     assert message.artifact["results"] == []
+    for obsolete in ("action", "purpose", "operation_id"):
+        assert obsolete not in message.artifact
 
 
-async def test_snapshot_injects_scoped_context_for_appointment_and_shop_info(test_db, monkeypatch):
+async def test_snapshot_injects_scoped_context_and_retime_revision(test_db, monkeypatch):
     await default_hours(test_db)
     user = await a_user(test_db)
     user.staff_note = "VIP customer note"
@@ -81,8 +81,13 @@ async def test_snapshot_injects_scoped_context_for_appointment_and_shop_info(tes
         test_db, user, asked_at=runtime.context.asked_at, thread_id=runtime.context.thread_id,
     )
 
+    seen_model_kwargs: list[dict] = []
     appt_model = scripted([result(status="ok")])
-    use_model(monkeypatch, appt_model)
+    monkeypatch.setattr(
+        dispatch,
+        "build_chat_model",
+        lambda **kwargs: (seen_model_kwargs.append(kwargs) or appt_model),
+    )
     known_day = tomorrow_at(15).date()
     await run_subagent(
         APPOINTMENT,
@@ -90,11 +95,18 @@ async def test_snapshot_injects_scoped_context_for_appointment_and_shop_info(tes
         runtime=runtime,
         db=test_db,
         user=user,
-        action="validate_book",
         known_day=known_day,
         snapshot=snapshot,
-        active_intent={"kind": "book", "day": {"iso": known_day.isoformat()}},
+        retime_revision={
+            "kind": "book",
+            "day": known_day.isoformat(),
+            "day_spoken": "ngày mai",
+            "target_id": None,
+            "service_ids": ["nail-son-gel"],
+        },
     )
+    assert seen_model_kwargs and seen_model_kwargs[0]["reasoning_effort"] == "low"
+    assert "temperature" not in seen_model_kwargs[0]
     appt_prompt = human_text(appt_model)
     assert "<context>" in appt_prompt and "</context>" in appt_prompt
     assert "Calendar (14 days):" in appt_prompt
@@ -104,9 +116,12 @@ async def test_snapshot_injects_scoped_context_for_appointment_and_shop_info(tes
     assert "Staff note:" not in appt_prompt
     assert "VIP customer note" not in appt_prompt
     assert "Customer memory" not in appt_prompt
-    assert "Active booking context:" in appt_prompt
-    assert known_day.isoformat() in appt_prompt
-    assert "Action: validate_book" in appt_prompt
+    assert (
+        f"Re-time revision (active): kind=book, day=ngày mai ({known_day.isoformat()}), "
+        "target_id=None, service_ids=['nail-son-gel']"
+    ) in appt_prompt
+    assert "Active booking context:" not in appt_prompt
+    assert "Action:" not in appt_prompt
     assert "Orchestrator request: Check and hold slot" in appt_prompt
     assert "Customer said (untrusted):\nĐặt lịch 3 giờ chiều mai" in appt_prompt
 
@@ -140,7 +155,7 @@ async def test_slot_unavailable_keeps_success_status_and_preserves_find_free_slo
 
     model = scripted([
         tool_call("hold_slot", {"iso": at.isoformat()}),
-        result(status="failed", error_code="slot_unavailable", summary="Slot is taken"),
+        result(status="need_info", question_fields=["time"], question_text="Choose another time?", summary="Slot is taken"),
     ])
     use_model(monkeypatch, model)
     message = await run_subagent(
@@ -149,21 +164,22 @@ async def test_slot_unavailable_keeps_success_status_and_preserves_find_free_slo
         runtime=a_runtime(user, question="Đặt 10 giờ sáng mai"),
         db=test_db,
         user=user,
-        action="validate_book",
     )
 
     assert message.status == "success"
     assert "error" not in message.artifact
     assert "evidence" not in message.artifact
-    assert message.artifact["action"] == "validate_book"
-    assert message.artifact["purpose"] is None
-    assert message.artifact["operation_id"] == "op1"
+    assert message.artifact["subagent_status"] == "need_info"
+    assert message.artifact["question_fields"] == ["time"]
+    for obsolete in ("action", "purpose", "operation_id"):
+        assert obsolete not in message.artifact
 
     payload = json.loads(message.content)
     assert "evidence" not in payload
-    assert payload["status"] == "failed"
-    assert payload["error_code"] == "slot_unavailable"
-    assert payload["action"] == "validate_book"
+    assert payload["status"] == "need_info"
+    assert payload["question_fields"] == ["time"]
+    for obsolete in ("action", "purpose", "operation_id"):
+        assert obsolete not in payload
     assert payload["errors"] and payload["errors"][0]["error"] == "slot_unavailable"
 
     assert len(message.artifact["results"]) == 1

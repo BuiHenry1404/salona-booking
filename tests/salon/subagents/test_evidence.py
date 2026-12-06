@@ -1,9 +1,8 @@
-"""Contract tests for typed specialist actions, parse_time v2.8, and guard artifact projection."""
+"""Contract tests for 1-arg specialist dispatch, parse_time v2.8, and guard artifact projection."""
 import asyncio
 import json
 from datetime import timedelta
 
-import pytest
 from langchain_core.messages import HumanMessage
 
 from app.agents.salon.guard.results import artifact_facts, current_artifacts
@@ -34,8 +33,6 @@ async def invoke(
     monkeypatch,
     question="",
     *,
-    action=None,
-    purpose=None,
     known_day=None,
 ):
     use_model(monkeypatch, model)
@@ -45,8 +42,6 @@ async def invoke(
         runtime=a_runtime(user, question=question),
         db=db,
         user=user,
-        action=action,
-        purpose=purpose,
         known_day=known_day,
     )
     assert len([m for m in model.calls[0] if isinstance(m, HumanMessage)]) == 1
@@ -63,67 +58,36 @@ async def test_parallel_results_are_independent(test_db, monkeypatch):
     pending = iter(models)
     monkeypatch.setattr(dispatch, "build_chat_model", lambda **kw: next(pending))
     first, second = await asyncio.gather(*(
-        run_subagent(SERVICE, request="List services", runtime=a_runtime(user), db=test_db,
-                     user=user, purpose="catalog", operation_id=op)
-        for op in ("op1", "op2")
+        run_subagent(SERVICE, request="List services", runtime=a_runtime(user), db=test_db, user=user)
+        for _ in range(2)
     ))
     for model in models:
         assert len([m for m in model.calls[0] if isinstance(m, HumanMessage)]) == 1
-    assert first.artifact["operation_id"] == "op1"
-    assert second.artifact["operation_id"] == "op2"
     for message in (first, second):
         assert "evidence" not in message.artifact
+        assert "operation_id" not in message.artifact
+        assert message.artifact["subagent_status"] == "ok"
+        assert message.artifact["question_fields"] == []
         assert len(message.artifact["results"][0]["result"]["services"]) == 4
         assert "invented-id" not in json.dumps(message.artifact)
 
 
-@pytest.mark.parametrize("action", ["check_availability", "list_appointments", "resolve_cancel", None])
-async def test_non_booking_actions_reject_hold_slot(test_db, monkeypatch, action):
-    await default_hours(test_db)
-    user = await a_user(test_db)
-    at = tomorrow_at(10)
-    model = scripted([tool_call("hold_slot", {"iso": at.isoformat()}), result(status="ok")])
-    msg = await invoke(
-        test_db, user, APPOINTMENT, "Check availability", model, monkeypatch,
-        question="Ngày mai 10 giờ sáng còn trống không?", action=action,
-    )
-    payload = json.loads(msg.content)
-    assert payload["errors"] == [{"error": "explicit_hold_required"}]
-    assert msg.artifact["results"] == []
-
-
-async def test_validate_book_allows_hold_slot_on_natural_vietnamese(test_db, monkeypatch):
+async def test_hold_slot_works_without_action_on_natural_vietnamese(test_db, monkeypatch):
     await default_hours(test_db)
     user = await a_user(test_db)
     at = tomorrow_at(16)
     model = scripted([tool_call("hold_slot", {"iso": at.isoformat()}), result(status="ok")])
     msg = await invoke(
         test_db, user, APPOINTMENT, "Validate booking slot", model, monkeypatch,
-        question="Thôi đổi sang 4 giờ chiều mai đi em", action="validate_book",
+        question="Thôi đổi sang 4 giờ chiều mai đi em",
     )
     assert msg.status == "success"
-    assert msg.artifact["action"] == "validate_book"
+    assert msg.artifact["subagent_status"] == "ok"
+    assert "action" not in msg.artifact
     assert [entry["result"]["held"]["iso"] for entry in msg.artifact["results"]] == [at.isoformat()]
 
 
-@pytest.mark.parametrize("action", ["validate_book", "check_availability", "list_appointments", None])
-async def test_non_target_actions_reject_resolve_target(test_db, monkeypatch, action):
-    await default_hours(test_db)
-    user = await a_user(test_db)
-    await AppointmentService(test_db).create(user, tomorrow_at(10), None)
-    model = scripted([tool_call("resolve_target", {}), result(status="ok")])
-    msg = await invoke(
-        test_db, user, APPOINTMENT, "Book appointment", model, monkeypatch,
-        question="Đặt lịch 10 giờ sáng mai", action=action,
-    )
-    assert json.loads(msg.content)["errors"] == [{"error": "target_not_requested"}]
-    assert msg.artifact["results"] == []
-
-
-@pytest.mark.parametrize("action", ["validate_move", "resolve_cancel"])
-async def test_target_actions_allow_resolve_target_and_return_all_upcoming_on_zero_matches(
-    test_db, monkeypatch, action,
-):
+async def test_resolve_target_returns_all_upcoming_on_zero_matches(test_db, monkeypatch):
     await default_hours(test_db)
     user = await a_user(test_db)
     other = await a_user(test_db, phone="0987654321")
@@ -144,7 +108,7 @@ async def test_target_actions_allow_resolve_target_and_return_all_upcoming_on_ze
     ])
     msg = await invoke(
         test_db, user, APPOINTMENT, "Resolve target", model, monkeypatch,
-        question="Lịch 8 giờ sáng mai", action=action,
+        question="Lịch 8 giờ sáng mai",
     )
     resolved = msg.artifact["results"][0]["result"]
     assert resolved["candidates"] == []
@@ -168,13 +132,15 @@ async def test_hold_slot_on_own_slot_requires_replaces_appointment_id(test_db, m
         test_db, user, APPOINTMENT, "Validate move",
         scripted([
             tool_call("hold_slot", {"iso": at.isoformat()}),
-            result(status="failed", error_code="slot_unavailable"),
+            result(status="ok"),
         ]),
-        monkeypatch, question="Dời sang 3 giờ 15 chiều mai", action="validate_move",
+        monkeypatch, question="Dời sang 3 giờ 15 chiều mai",
     )
     assert without_replace.status == "success"
     err = json.loads(without_replace.content)["errors"][0]
     assert err["error"] == "slot_unavailable"
+    assert err["blocked_by_own_appointment"] is True
+    assert "propose_cancel" in err["note"]
     assert err["availability"]["asked_status"] == "yours"
     assert err["availability"]["yours"]["id"] == str(own.id)
     assert without_replace.artifact["results"][0]["source_tool"] == "find_free_slots"
@@ -185,7 +151,7 @@ async def test_hold_slot_on_own_slot_requires_replaces_appointment_id(test_db, m
             tool_call("hold_slot", {"iso": at.isoformat(), "replaces_appointment_id": str(own.id)}),
             result(status="ok"),
         ]),
-        monkeypatch, question="Dời sang 3 giờ 15 chiều mai", action="validate_move",
+        monkeypatch, question="Dời sang 3 giờ 15 chiều mai",
     )
     held = with_replace.artifact["results"][0]["result"]["held"]
     assert held["iso"] == at.isoformat()
@@ -201,13 +167,15 @@ async def test_hold_slot_on_taken_slot_preserves_availability_for_guard_results(
 
     model = scripted([
         tool_call("hold_slot", {"iso": taken.isoformat()}),
-        result(status="failed", error_code="slot_unavailable", summary="Slot is taken"),
+        result(status="need_info", question_fields=["time"], question_text="Pick another time?", summary="Slot is taken"),
     ])
     msg = await invoke(
         test_db, user, APPOINTMENT, "Validate booking slot", model, monkeypatch,
-        question="Đặt ngày mai 10 giờ sáng", action="validate_book",
+        question="Đặt ngày mai 10 giờ sáng",
     )
     assert msg.status == "success"
+    assert msg.artifact["subagent_status"] == "need_info"
+    assert msg.artifact["question_fields"] == ["time"]
     assert [entry["source_tool"] for entry in msg.artifact["results"]] == ["find_free_slots"]
 
     facts = artifact_facts(current_artifacts([msg], msg.artifact["turn_id"]))
@@ -226,7 +194,7 @@ async def test_parse_time_context_day_approximate_and_bare_hour_disambiguation(t
     inherited = await invoke(
         test_db, user, APPOINTMENT, "Check availability",
         scripted([tool_call("parse_time", {"hour": 3}), result(status="ok")]),
-        monkeypatch, question="3 giờ", action="check_availability", known_day=known,
+        monkeypatch, question="3 giờ", known_day=known,
     )
     parsed_inherited = inherited.artifact["results"][0]["result"]
     assert parsed_inherited["status"] == "valid"
@@ -238,12 +206,14 @@ async def test_parse_time_context_day_approximate_and_bare_hour_disambiguation(t
     no_day = await invoke(
         test_db, user, APPOINTMENT, "Check availability",
         scripted([tool_call("parse_time", {"hour": 3}), result(status="need_info",
-                  question_fields=["date"], question_text="Which day?")]),
-        monkeypatch, question="3 giờ", action="check_availability",
+                  question_fields=["day"], question_text="Which day?")]),
+        monkeypatch, question="3 giờ",
     )
     parsed_no_day = no_day.artifact["results"][0]["result"]
     assert parsed_no_day["status"] == "incomplete"
     assert parsed_no_day["missing_fields"] == ["day"]
+    assert no_day.artifact["subagent_status"] == "need_info"
+    assert no_day.artifact["question_fields"] == ["day"]
 
     # approximate=True returns needs_confirmation with iso=None and emits no asked TimeFact.
     approx = await invoke(
@@ -253,7 +223,7 @@ async def test_parse_time_context_day_approximate_and_bare_hour_disambiguation(t
                                        "hour": 3, "part_of_day": "chieu", "approximate": True}),
             result(status="need_info", question_fields=["time"], question_text="Exact time?"),
         ]),
-        monkeypatch, question="Khoảng 3 giờ chiều mai", action="check_availability",
+        monkeypatch, question="Khoảng 3 giờ chiều mai",
     )
     parsed_approx = approx.artifact["results"][0]["result"]
     assert parsed_approx["status"] == "needs_confirmation"
@@ -266,7 +236,7 @@ async def test_parse_time_context_day_approximate_and_bare_hour_disambiguation(t
         test_db, user, APPOINTMENT, "Check availability",
         scripted([tool_call("parse_time", {"date_kind": "relative_day", "relative_day": "tomorrow", "hour": 3}),
                   result(status="ok")]),
-        monkeypatch, question="Ngày mai 3 giờ", action="check_availability",
+        monkeypatch, question="Ngày mai 3 giờ",
     )
     assert morning_only.artifact["results"][0]["result"]["iso"] == tomorrow_at(3).isoformat()
 
@@ -275,7 +245,7 @@ async def test_parse_time_context_day_approximate_and_bare_hour_disambiguation(t
         test_db, user, APPOINTMENT, "Check availability",
         scripted([tool_call("parse_time", {"date_kind": "relative_day", "relative_day": "tomorrow", "hour": 3}),
                   result(status="need_info", question_fields=["part_of_day"], question_text="Morning or afternoon?")]),
-        monkeypatch, question="Ngày mai 3 giờ", action="check_availability",
+        monkeypatch, question="Ngày mai 3 giờ",
     )
     parsed_both = both_windows.artifact["results"][0]["result"]
     assert parsed_both["status"] == "ambiguous"

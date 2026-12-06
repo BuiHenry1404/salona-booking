@@ -18,6 +18,7 @@ from app.core.vi_format import format_vi_datetime
 from app.models.appointment import Appointment
 from app.models.shop import ShopHours
 from app.services.appointment import AppointmentService
+from app.services.service_catalog import ServiceCatalogService
 from app.services.shop import ShopService, fits_before_closing
 
 WHOLE_DAY = 200
@@ -83,6 +84,7 @@ def make_appointment_tools(ctx: RunContext) -> list[BaseTool]:
     user = ctx.user
     appointments = AppointmentService(ctx.db)
     shop = ShopService(ctx.db)
+    catalog = ServiceCatalogService(ctx.db)
 
     def _ref_now() -> datetime:
         return ensure_aware(ctx.reference_datetime) if ctx.reference_datetime is not None else now_utc()
@@ -162,20 +164,28 @@ def make_appointment_tools(ctx: RunContext) -> list[BaseTool]:
     async def resolve_target(
         selected_iso: Annotated[str | None, Field(
             description="Optional full ISO datetime copied from parse_time(purpose='target_booking') THIS turn. "
-                        "Whenever the customer mentions an existing appointment's time (even if already shown in <context> Upcoming), "
-                        "you MUST call parse_time(..., purpose='target_booking') first—never copy an ISO straight from <context>.",
+                        "Takes precedence over selected_day when both are provided. Never pass the destination "
+                        "time of a move here.",
+        )] = None,
+        selected_day: Annotated[str | None, Field(
+            description="Optional YYYY-MM-DD copied from parse_time(purpose='target_booking').date when "
+                        "only the day of an existing booking was stated (ignored if selected_iso is given).",
         )] = None,
         selected_service_id: Annotated[str | None, Field(
-            description="Optional service_id copied from service_task(purpose='cancel_target' or 'move_target') THIS turn when the customer explicitly identified an existing booking by service.",
+            description="Optional exact service_id if already verified.",
+        )] = None,
+        service_query: Annotated[str | None, Field(
+            description="Optional customer service wording (keep original Vietnamese) when the customer "
+                        "identifies an existing booking by service name. Ignored if selected_service_id is set.",
         )] = None,
     ) -> str:
-        """Resolve an existing appointment for validate_move or resolve_cancel actions. Always includes all_upcoming."""
-        if ctx.action not in {"validate_move", "resolve_cancel"}:
-            return _dumps({"error": "target_not_requested"})
+        """Resolve an existing upcoming booked appointment for move or cancel. Always includes all_upcoming."""
         upcoming = await appointments.upcoming_for(user)
         all_upcoming = [_candidate(a) for a in upcoming]
         matched = list(upcoming)
         applied_filters: list[str] = []
+        service_matches: list[dict] | None = None
+
         if selected_iso is not None:
             try:
                 selected = datetime.fromisoformat(selected_iso.strip())
@@ -185,9 +195,28 @@ def make_appointment_tools(ctx: RunContext) -> list[BaseTool]:
                 return _dumps({"error": "invalid_selection"})
             matched = [a for a in matched if ensure_aware(a.start_at) == ensure_aware(selected)]
             applied_filters.append("iso")
+        elif selected_day is not None:
+            try:
+                day_val = date.fromisoformat(selected_day.strip())
+            except ValueError:
+                return _dumps({"error": "invalid_selection"})
+            matched = [a for a in matched if to_local(a.start_at).date() == day_val]
+            applied_filters.append("day")
+
+        cleaned_query = (service_query or "").strip() or None
         if selected_service_id is not None:
             matched = [a for a in matched if selected_service_id in a.service_ids]
             applied_filters.append("service")
+        elif cleaned_query is not None:
+            found = await catalog.search(cleaned_query)
+            service_matches = [{"id": s.id, "name": s.name} for s in found]
+            applied_filters.append("service_query")
+            if not found:
+                matched = []
+            else:
+                found_ids = {s.id for s in found}
+                matched = [a for a in matched if found_ids.intersection(a.service_ids)]
+
         candidates = [_candidate(a) for a in matched]
         selected_by: str | None = (
             "+".join(applied_filters)
@@ -201,6 +230,7 @@ def make_appointment_tools(ctx: RunContext) -> list[BaseTool]:
             "applied_filters": applied_filters,
             "selected_by": selected_by,
             "selected_service_id": selected_service_id,
+            "service_matches": service_matches,
         })
 
     @tool
@@ -212,9 +242,7 @@ def make_appointment_tools(ctx: RunContext) -> list[BaseTool]:
             description="For moves: appointment_id of the booking being moved.",
         )] = None,
     ) -> str:
-        """Validate exact slot availability for validate_book or validate_move actions."""
-        if ctx.action not in {"validate_book", "validate_move"}:
-            return _dumps({"error": "explicit_hold_required"})
+        """Validate exact slot availability for a new booking or move destination."""
         try:
             at = datetime.fromisoformat(iso.strip())
         except ValueError:
@@ -224,7 +252,16 @@ def make_appointment_tools(ctx: RunContext) -> list[BaseTool]:
         local = to_local(at)
         checked = await _check_day(local.date().isoformat(), local.isoformat(), replaces_appointment_id)
         if checked.get("asked_status") != "free":
-            return _dumps({"error": checked.get("error", "slot_unavailable"), "availability": checked})
+            out: dict = {"error": checked.get("error", "slot_unavailable"), "availability": checked}
+            if checked.get("asked_status") == "yours":
+                out["blocked_by_own_appointment"] = True
+                out["note"] = (
+                    "Slot is currently occupied by your own appointment (availability.yours). "
+                    "If the customer is cancelling or moving that blocking appointment in this same turn, "
+                    "still call propose_book/propose_move alongside propose_cancel/propose_move so the "
+                    "dependent request queues automatically."
+                )
+            return _dumps(out)
         return _dumps({"held": {**_moment(local), "replaces_appointment_id": replaces_appointment_id}})
 
     return [parse_time, find_free_slots, list_my_appointments, resolve_target, hold_slot]

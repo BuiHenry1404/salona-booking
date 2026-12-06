@@ -68,6 +68,7 @@ class SubagentResult(BaseModel):
         return self
 
 
+# Transitional type aliases kept until orchestrator/tools.py removes them in Task 5/6.
 AppointmentAction = Literal[
     "check_availability",
     "validate_book",
@@ -86,9 +87,6 @@ class RunContext:
     request: str
     question: str = ""
     domain: AgentName | None = None
-    action: AppointmentAction | None = None
-    purpose: ServicePurpose | None = None
-    operation_id: OperationId = "op1"
     reference_datetime: datetime | None = None
     timezone: str = "Asia/Ho_Chi_Minh"
     known_day: date | None = None
@@ -142,7 +140,9 @@ async def tools_for(spec: SubagentSpec, ctx: RunContext) -> list[BaseTool]:
 
 def _build_agent(spec: SubagentSpec, tools: list[BaseTool], middleware: Sequence[AgentMiddleware]):
     return create_agent(
-        model=build_chat_model(tags=[spec.name], streaming=False, max_retries=0),
+        model=build_chat_model(
+            tags=[spec.name], streaming=False, max_retries=0, reasoning_effort="low",
+        ),
         tools=tools,
         system_prompt=spec.prompt,
         middleware=[
@@ -237,12 +237,10 @@ async def run_subagent(
     db: AsyncIOMotorDatabase,
     user: User,
     middleware: Sequence[AgentMiddleware] = (),
-    action: AppointmentAction | None = None,
-    purpose: ServicePurpose | None = None,
-    operation_id: OperationId = "op1",
     known_day: date | None = None,
     snapshot: TurnSnapshot | None = None,
-    active_intent: dict | None = None,
+    retime_revision: dict | None = None,
+    **_deprecated: Any,
 ) -> ToolMessage:
     context = runtime.context
     reference_datetime = to_local(context.asked_at)
@@ -252,9 +250,6 @@ async def run_subagent(
         request=request,
         question=context.question,
         domain=spec.name,
-        action=action,
-        purpose=purpose,
-        operation_id=operation_id,
         reference_datetime=reference_datetime,
         timezone="Asia/Ho_Chi_Minh",
         known_day=known_day,
@@ -273,21 +268,24 @@ async def run_subagent(
         parts.append(_context_block(
             spec, snapshot, asked_at=context.asked_at, reference_datetime=reference_datetime,
         ))
-    if spec.name == "appointment" and (active_intent is not None or known_day is not None):
-        booking_ctx: dict[str, Any] = {}
-        if known_day is not None:
-            booking_ctx["known_day"] = known_day.isoformat()
-        if active_intent is not None:
-            booking_ctx["active_intent"] = active_intent
-        parts.append(f"Active booking context: {json.dumps(booking_ctx, ensure_ascii=False)}")
-    if action is not None:
-        parts.append(f"Action: {action}")
+    if spec.name == "appointment" and retime_revision is not None:
+        rev_line = (
+            f"Re-time revision (active): kind={retime_revision['kind']}, "
+            f"day={retime_revision.get('day_spoken') or retime_revision['day']} ({retime_revision['day']}), "
+            f"target_id={retime_revision.get('target_id')}, "
+            f"service_ids={retime_revision.get('service_ids', [])}"
+        )
+        parts.append(rev_line)
     parts.append(f"Orchestrator request: {request}")
     parts.extend([UNTRUSTED_LABEL, context.question])
 
     result, messages, error = await _invoke(
-        make_agent, HumanMessage("\n".join(parts)), timeout=settings.orch_task_timeout_seconds,
-        context=ctx, log_extra={"agent": spec.name, "turn_id": context.turn_id})
+        make_agent,
+        HumanMessage("\n".join(parts)),
+        timeout=settings.orch_task_timeout_seconds,
+        context=ctx,
+        log_extra={"agent": spec.name, "turn_id": context.turn_id},
+    )
     results = []
     errors = []
     for message in messages:
@@ -305,23 +303,19 @@ async def run_subagent(
             continue
         results.append({"source_tool": message.name, "result": data})
 
+    summary = result.model_dump() if result else {"status": "failed", "error_code": error, "question_fields": []}
     artifact: dict[str, Any] = {
         "turn_id": context.turn_id,
         "domain": spec.name,
-        "action": action,
-        "purpose": purpose,
-        "operation_id": operation_id,
+        "subagent_status": summary.get("status"),
+        "question_fields": list(summary.get("question_fields") or []),
         "results": results,
     }
     if error is not None:
         artifact["error"] = error
-    summary = result.model_dump() if result else {"status": "failed", "error_code": error}
     content = {
         **summary,
         "agent": spec.name,
-        "action": action,
-        "purpose": purpose,
-        "operation_id": operation_id,
         "results": results,
         "errors": errors,
     }
