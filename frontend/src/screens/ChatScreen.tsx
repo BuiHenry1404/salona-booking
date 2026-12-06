@@ -44,6 +44,7 @@ export function ChatScreen() {
     return () => clearTimeout(timer);
   }, [expiresAt]);
   const proposalExpired = !(now < expiresAt);
+  const composerLocked = Boolean(interrupt) && !proposalExpired && !interruptStale;
   // Transcript NỐI THÊM vào ô nhập (không gửi ngay) — khách muốn xem lại và
   // sửa trước khi gửi. Nối tại ranh giới bằng đúng MỘT khoảng trắng: bỏ
   // whitespace thừa ở đuôi draft, trim transcript phòng thủ, draft toàn
@@ -59,17 +60,24 @@ export function ChatScreen() {
   );
 
   useEffect(() => {
+    if (composerLocked && speech.listening) {
+      speech.stop();
+    }
+  }, [composerLocked, speech.listening, speech.stop]);
+
+  useEffect(() => {
     // CSS reduced-motion không kiểm soát được behavior JS — hỏi trực tiếp.
     const reduce = window.matchMedia?.("(prefers-reduced-motion: reduce)")?.matches;
     bottomRef.current?.scrollIntoView({ behavior: reduce ? "auto" : "smooth" });
   }, [messages, steps, phase]);
 
   const sendDraft = useCallback(() => {
+    if (composerLocked) return;
     const text = draft.trim();
     if (!text) return;
     send(text); // offline thì hook tự xếp hàng đợi — UI không chặn
     setDraft("");
-  }, [draft, send]);
+  }, [composerLocked, draft, send]);
 
   // Enter = gửi, Shift+Enter = xuống dòng, đang gõ IME = không gửi (Enter
   // lúc này là chọn chữ gợi ý). Form submit và Enter dùng CHUNG sendDraft.
@@ -129,13 +137,20 @@ export function ChatScreen() {
         <ToolProgress steps={steps} />
 
         {interrupt && (
-          <ConfirmButtons
-            interrupt={interrupt}
-            onConfirm={(action) => confirm(action, interrupt.id)}
-            expired={proposalExpired}
-            offline={!connected}
-            disabled={phase !== "idle" || interruptStale}
-          />
+          <>
+            <ConfirmButtons
+              interrupt={interrupt}
+              onConfirm={(action) => confirm(action, interrupt.id)}
+              expired={proposalExpired}
+              offline={!connected}
+              disabled={phase !== "idle" || interruptStale}
+            />
+            {composerLocked && (
+              <p className="confirm-lock-hint" role="status">
+                Anh chị bấm một nút trên thẻ để tiếp tục ạ.
+              </p>
+            )}
+          </>
         )}
 
         {phase === "thinking" && (
@@ -172,6 +187,7 @@ export function ChatScreen() {
           className="chat__input"
           rows={2}
           value={draft}
+          disabled={composerLocked}
           placeholder="Anh chị nhắn ở đây…"
           onChange={(e) => setDraft(e.target.value)}
           onKeyDown={onKeyDown}
@@ -181,6 +197,7 @@ export function ChatScreen() {
           <button
             type="button"
             className={speech.listening ? "iconbtn iconbtn--on" : "iconbtn"}
+            disabled={composerLocked}
             onClick={speech.toggle}
             aria-label={speech.listening ? "Dừng nói" : "Nói thay vì gõ"}
           >
@@ -190,7 +207,7 @@ export function ChatScreen() {
             </svg>
           </button>
         )}
-        <button type="submit" className="iconbtn iconbtn--send" disabled={!draft.trim()}>
+        <button type="submit" className="iconbtn iconbtn--send" disabled={composerLocked || !draft.trim()}>
           Gửi
         </button>
       </form>

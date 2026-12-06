@@ -7,7 +7,6 @@ from langchain_core.messages import (
     AIMessage,
     BaseMessage,
     HumanMessage,
-    RemoveMessage,
     ToolMessage,
 )
 
@@ -23,18 +22,12 @@ from app.agents.salon.shared.artifacts import (
 
 _PROPOSE_TOOL_NAMES = frozenset({"propose_book", "propose_move", "propose_cancel"})
 
-# Transitional aliases/stubs kept ONLY until Task 7 deletes reply_guard.py and migrates turn/run.py.
-GUARD_HINT_MARK = VERIFY_HINT_MARK
-is_guard_hint = is_verify_hint
-
 __all__ = [
     "BUTTON_MARK",
-    "GUARD_HINT_MARK",
     "SUMMARY_SOURCE",
     "VERIFY_HINT_MARK",
     "allow_propose_on_retry",
     "call_ids",
-    "clean_model_output",
     "current_question",
     "current_turn_start",
     "final_reply",
@@ -42,7 +35,6 @@ __all__ = [
     "hint_codes",
     "is_button",
     "is_customer_text",
-    "is_guard_hint",
     "is_summary",
     "is_verify_hint",
     "opens_turn",
@@ -50,7 +42,6 @@ __all__ = [
     "previous_segments",
     "rewrite_propose_already_ran",
     "turn_openers",
-    "waiting_for_tools",
 ]
 
 
@@ -146,18 +137,3 @@ def allow_propose_on_retry(messages: Sequence[BaseMessage], *, turn_id: str, cod
         and not has_turn_prop
         and not rewrite_propose_already_ran(messages)
     )
-
-
-def waiting_for_tools(state: dict) -> bool:
-    """Transitional stub until Task 7 deletes reply_guard.py."""
-    return False
-
-
-def clean_model_output(messages: Sequence[BaseMessage]) -> list[RemoveMessage]:
-    """Transitional stub until Task 7 migrates turn/run.py and deletes reply_guard.py."""
-    segment = messages[current_turn_start(messages):]
-    return [
-        RemoveMessage(id=m.id)
-        for m in segment
-        if m.id is not None and (is_verify_hint(m) or (isinstance(m, AIMessage) and not m.tool_calls))
-    ]

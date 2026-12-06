@@ -109,9 +109,10 @@ class TestChatRateLimit:
 
     @staticmethod
     def _model(monkeypatch):
-        from tests.salon.orchestrator.test_turn_commit import outcome
+        from langchain_core.messages import AIMessage
+
         from tests.salon.turn.test_run import orchestrator
-        return orchestrator(monkeypatch, [outcome()] * 20).calls
+        return orchestrator(monkeypatch, [AIMessage("Dạ vâng ạ.")] * 20).calls
 
     async def test_a_normal_conversation_is_never_touched(
         self, service, test_db, monkeypatch
@@ -385,14 +386,15 @@ async def test_registered_chat_events_echo_their_request_id(test_db, monkeypatch
 async def test_registered_chat_replays_authoritative_thread_day_across_midnight(test_db, monkeypatch):
     from datetime import datetime, timezone
 
+    from langchain_core.messages import AIMessage
+
     from app.agents.salon.turn import run as run_module
-    from tests.salon.orchestrator.test_turn_commit import outcome
     from tests.salon.subagents import a_user, default_hours
     from tests.salon.turn.test_run import orchestrator
 
     await default_hours(test_db)
     user = await a_user(test_db)
-    model = orchestrator(monkeypatch, [outcome(), outcome(), outcome()])
+    model = orchestrator(monkeypatch, [AIMessage("Dạ vâng ạ.")] * 3)
     service = SocketIOService(test_db)
     send = service.sio.handlers["/"]["send_message"]
     service.sid_to_user["first"] = service.sid_to_user["remount"] = str(user.id)
@@ -436,15 +438,16 @@ async def test_registered_chat_replays_authoritative_thread_day_across_midnight(
 
 @pytest.mark.parametrize("still_connected", [True, False])
 async def test_registered_chat_reports_reordered_supersession_to_live_sockets(test_db, monkeypatch, still_connected):
+    from langchain_core.messages import AIMessage
+
     from app.services.rate_limit import RateLimitService
     from tests.fakes import Hang
-    from tests.salon.orchestrator.test_turn_commit import outcome
     from tests.salon.subagents import a_user, default_hours
     from tests.salon.turn.test_run import orchestrator, wait_until
 
     await default_hours(test_db)
     user = await a_user(test_db)
-    model = orchestrator(monkeypatch, [outcome(), Hang(), outcome()])
+    model = orchestrator(monkeypatch, [AIMessage("Dạ vâng ạ."), Hang(), AIMessage("Dạ vâng ạ.")])
     service = SocketIOService(test_db)
     handlers = service.sio.handlers["/"]
     send = handlers["send_message"]
@@ -519,12 +522,13 @@ async def test_cancelling_a_registered_chat_handler_does_not_emit_a_superseded_e
 
 
 async def test_duplicate_sockets_join_and_replay_one_turn(service, test_db, monkeypatch):
+    from langchain_core.messages import AIMessage
+
     from tests.fakes import Hang
-    from tests.salon.orchestrator.test_turn_commit import outcome
     from tests.salon.turn.test_run import orchestrator, wait_until
 
     user = await AuthService(test_db).create_user("0912345678", "matkhau123", "Cô Lan")
-    model = orchestrator(monkeypatch, [Hang(0.2, outcome())])
+    model = orchestrator(monkeypatch, [Hang(0.2, AIMessage("Dạ vâng ạ."))])
     first = asyncio.create_task(service.handle_message("one", user, "Chào", "m"))
     await wait_until(lambda: bool(model.calls))
     await asyncio.gather(first, service.handle_message("two", user, "Chào", "m"))
@@ -550,15 +554,16 @@ class TestCompleteProposalContract:
     ):
         from datetime import datetime
 
-        from langchain_core.messages import AIMessage, ToolMessage
+        from langchain_core.messages import AIMessage
 
         from app.agents.salon.memory import long_term
         from app.agents.salon.orchestrator import agent as agent_module
         from app.agents.salon.orchestrator import middleware as middleware_pkg
+        from app.agents.salon.orchestrator import verify as verify_module
+        from app.agents.salon.orchestrator.verify import TruthVerdict
         from app.core.clock import now_utc, to_local
         from app.services.proposal import ProposalService
         from tests.fakes import scripted, tool_call
-        from tests.salon.orchestrator.test_turn_commit import booking, outcome
         from tests.salon.subagents import (
             a_user,
             default_hours,
@@ -569,28 +574,13 @@ class TestCompleteProposalContract:
         )
 
         iso15, s15 = moment(tomorrow_at(15))["iso"], moment(tomorrow_at(15))["spoken"]
-        # Nhãn ngắn do code dựng cho mốc "mai" (`results.short_label`, live run 5
-        # fix) — khác `s15` (ngày đầy đủ), dùng riêng cho `when_spoken` dưới.
         s15_short = "3 giờ chiều mai"
         offer_text = f"Dạ em đã tạo đề xuất đặt lịch {s15_short} để chị Lan xác nhận ạ."
-        hours_text = "Dạ tiệm mở cửa từ 8 giờ sáng tới 7 giờ tối ạ."
-
-        def offer(messages):
-            held = next(m for m in messages if isinstance(m, ToolMessage) and m.name == "appointment_task")
-            slot = next(
-                entry["result"]["held"]
-                for entry in held.artifact["results"]
-                if entry["source_tool"] == "hold_slot"
-            )
-            return outcome(offer_text, booking(time_action="set", start_at=slot["iso"]))
 
         orchestrator = scripted([
-            tool_call("appointment_task", {
-                "action": "validate_book",
-                "operation_id": "op1",
-                "request": "HOLD exact requested slot tomorrow at 3pm.",
-            }), offer,
-            tool_call("shop_info_task", {"request": "Opening hours."}), outcome(hours_text),
+            tool_call("appointment_task", {"request": "HOLD exact requested slot tomorrow at 3pm."}),
+            tool_call("propose_book", {"start_at": iso15, "service_ids": []}),
+            AIMessage(offer_text),
         ], tags=("orchestrate",))
         subagent = scripted([
             tool_call("parse_time", {
@@ -601,12 +591,13 @@ class TestCompleteProposalContract:
                 "purpose": "booking_slot",
             }),
             tool_call("hold_slot", {"iso": iso15}), result(status="ok"),
-            tool_call("get_shop_hours", {}), result(status="ok"),
         ], tags=("subagent",))
         monkeypatch.setattr(agent_module, "build_chat_model", lambda **kw: orchestrator)
         use_model(monkeypatch, subagent)
         summary = scripted([AIMessage("The customer chatted.")] * 10, tags=("summary",))
         monkeypatch.setattr(middleware_pkg, "build_chat_model", lambda **kw: summary)
+        monkeypatch.setattr(verify_module, "build_chat_model",
+                            lambda **kw: scripted([TruthVerdict(ok=True)] * 10, tags=("verifier",)))
         monkeypatch.setattr(long_term, "build_chat_model",
                             lambda **kw: scripted([], tags=("memory",)))
 
@@ -633,12 +624,13 @@ class TestCompleteProposalContract:
         assert proposal["when_spoken"] == s15
         assert datetime.fromisoformat(proposal["expires_at"]) > now_utc()
 
-        # Lượt 2: hỏi chuyện khác → đề xuất vẫn chờ, nút vẫn hiện.
+        # Lượt 2: gõ tin khác khi thẻ đang mở → Composer Lock từ chối bằng code, giữ nguyên thẻ & interrupt.
         await service.handle_message(sid="s1", user=user, message="tiệm mở cửa mấy giờ vậy em")
-        inquiry = last_complete()
-        assert inquiry["answer"] == hours_text and inquiry["proposal"] == proposal
-        assert inquiry["interrupt"]["value"] == first["interrupt"]["value"]
-        assert inquiry["interrupt"]["id"] != first["interrupt"]["id"]
+        locked = last_complete()
+        assert "bấm một nút trên thẻ" in locked["answer"]
+        assert locked["proposal"] == proposal
+        assert locked["interrupt"] == first["interrupt"]
+        assert await test_db.rate_limits.count_documents({"key": f"chat:user:{user.id}"}) == 1
 
         # Lượt 3: bấm nút → đề xuất đã duyệt/từ chối, nút biến mất.
         await service.handle_button(sid="s1", user=user,
@@ -648,14 +640,12 @@ class TestCompleteProposalContract:
         decided = await ProposalService(test_db).get(user, proposal["id"], thread_id=thread_id)
         assert decided.status == ("approved" if decision == "yes" else "rejected")
         assert orchestrator.replies == [] and subagent.replies == []
-        # Mỗi lượt mở bằng `turn_started`, đóng bằng đúng một `complete`; không
-        # còn `token` — câu tới khách chỉ đi qua `complete`.
         events = service.sio.events()
         assert events.count("turn_started") == 3 and events.count("complete") == 3
         assert "token" not in events
-        # Tool lên màn hình luôn kèm nhãn tiếng Việt, không bao giờ tên kỹ thuật.
         shown = [d for e, d, _ in service.sio.sent if e in ("tool_started", "tool_finished")]
         assert "hold_slot" in {d["name"] for d in shown}
+        assert "propose_book" in {d["name"] for d in shown}
         for data in shown:
             assert data["label"] == TOOL_LABELS[data["name"]]
             assert "_" not in data["label"]
@@ -663,14 +653,20 @@ class TestCompleteProposalContract:
 
 @pytest.mark.parametrize("id_field", ["message_id", "client_message_id"])
 async def test_registered_native_payload_uses_client_scope_and_replays(test_db, monkeypatch, id_field):
-    from tests.salon.orchestrator.test_turn_commit import outcome
+    from langchain_core.messages import AIMessage
+
+    from app.agents.salon.orchestrator import verify as verify_module
+    from app.agents.salon.orchestrator.verify import TruthVerdict
+    from tests.fakes import scripted
     from tests.salon.subagents import a_user, default_hours
     from tests.salon.turn.test_run import a_proposal, orchestrator
 
     await default_hours(test_db)
     user = await a_user(test_db)
     proposal = await a_proposal(test_db, user)
-    model = orchestrator(monkeypatch, [outcome()])
+    monkeypatch.setattr(verify_module, "build_chat_model",
+                        lambda **kw: scripted([TruthVerdict(ok=True)] * 5, tags=("verifier",)))
+    model = orchestrator(monkeypatch, [AIMessage("Dạ vâng ạ.")])
     service = SocketIOService(test_db)
     handlers = service.sio.handlers["/"]
     service.sid_to_user["first"] = service.sid_to_user["return"] = str(user.id)

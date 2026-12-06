@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any, AsyncIterator, Awaitable, Literal, Optional
@@ -16,30 +17,26 @@ from langgraph.types import Command
 from motor.motor_asyncio import AsyncIOMotorDatabase
 
 from app.agents.salon.booking.lifecycle import reconcile
-from app.agents.salon.guard.results import artifact_facts, current_artifacts
-from app.agents.salon.guard.templates import (
-    BUTTON_STALE_REPLY,
-    button_reply,
-    grounded_fallback,
-)
+from app.agents.salon.guard.templates import BUTTON_STALE_REPLY, button_reply
 from app.agents.salon.memory.long_term import consolidate_memory
 from app.agents.salon.memory.store import get_store
 from app.agents.salon.orchestrator.agent import recursion_limit
 from app.agents.salon.orchestrator.graph import build_salon_graph
 from app.agents.salon.orchestrator.middleware.budget import LlmBudgetExceeded
-from app.agents.salon.orchestrator.middleware.reply_guard import reply_inputs_for
 from app.agents.salon.orchestrator.middleware.turn_start import broken_message_ids
-from app.agents.salon.orchestrator.middleware.turns import (
-    BUTTON_MARK,
-    clean_model_output,
-    has_calls,
-)
+from app.agents.salon.orchestrator.middleware.turns import BUTTON_MARK, has_calls
 from app.agents.salon.orchestrator.state import SalonContext, SalonGraphState
-from app.agents.salon.shared.context import SnapshotHolder
+from app.agents.salon.orchestrator.verify import code_fallback_reply
+from app.agents.salon.shared.artifacts import (
+    artifact_facts,
+    current_artifacts,
+    is_verify_hint,
+)
+from app.agents.salon.shared.context import SnapshotHolder, address_phrase
 from app.agents.salon.shared.schemas import PendingOutcome, TurnFact
 from app.agents.salon.turn.events import AgentEvent, current_interrupt, tool_event
 from app.agents.salon.turn.ledger import EndedBy, TurnLedger
-from app.core.clock import now_ms, now_utc, to_local
+from app.core.clock import ensure_aware, now_ms, now_utc, to_local
 from app.core.config import settings
 from app.core.errors import RateLimitedError
 from app.core.langfuse import get_callbacks, get_trace_metadata
@@ -48,6 +45,7 @@ from app.core.text import single_line
 from app.core.vi_format import format_vi_datetime
 from app.models.user import User
 from app.repositories.conversation_thread import ConversationThreadRepository
+from app.repositories.proposal import ProposalRepository
 from app.services.conversation_thread import ConversationThreadService
 from app.services.proposal import ProposalService
 from app.services.rate_limit import RateLimitService, too_fast_message
@@ -103,6 +101,7 @@ class _Turn:
     holder: SnapshotHolder
     agent: CompiledStateGraph
     config: dict
+    mark_protected: Callable[[], None] | None = None
 
     @property
     def ids(self) -> dict[str, str]:
@@ -116,7 +115,8 @@ class _Turn:
     def context(self, *, question: str) -> SalonContext:
         return SalonContext(user_id=str(self.user.id), turn_id=self.turn_id,
                             thread_id=self.thread_id, asked_at=self.asked_at,
-                            question=question, preset=None)
+                            question=question, preset=None,
+                            mark_protected=self.mark_protected)
 
 
 # ---------------------------------------------------------------------------
@@ -218,18 +218,21 @@ async def _fallback(turn: _Turn, opener: HumanMessage, context: SalonContext, *,
     if not segment:
         messages.append(opener)
     state["messages"] = messages
-    results, plan = await reply_inputs_for(turn.db, turn.holder, state, context)
-    if not (limit or results.turn_facts or results.pending_outcome or results.snapshot.pending or results.active_asks):
+    facts = artifact_facts(current_artifacts(segment, turn.turn_id))
+    live_prop = await ProposalRepository(turn.db).outstanding(str(turn.user.id), thread_id=turn.thread_id)
+    has_live = live_prop is not None and live_prop.status == "pending" and ensure_aware(live_prop.expires_at) > now_utc()
+    if not (limit or facts or state.get("pending_outcome") or has_live or state.get("dropped_notices")):
         return None
-    text = grounded_fallback(results, plan)
+    text = await code_fallback_reply(turn.db, turn.holder, state, context)
     drop = set(broken_message_ids(segment))
-    drop.update(m.id for m in clean_model_output(segment))
+    drop.update(m.id for m in segment if m.id is not None and (is_verify_hint(m) or (isinstance(m, AIMessage) and not m.tool_calls)))
     messages = [m for m in messages if m.id not in drop]
     messages.append(AIMessage(text, id=f"reply-{turn.turn_id}", additional_kwargs=dict(CODE_SOURCE)))
     state["messages"] = messages
-    await turn.agent.aupdate_state(turn.config, state, as_node="orchestrator")
+    state["verify_route"] = "done"
+    await turn.agent.aupdate_state(turn.config, state, as_node="verify_reply")
     await turn.agent.ainvoke({"prepare_only": True}, turn.config, context=context)
-    return _Answer(text, "code", "limit" if limit else "fallback", results.turn_facts)
+    return _Answer(text, "code", "limit" if limit else "fallback", facts)
 
 
 async def _current_input(turn: _Turn, record: dict, context: SalonContext):
@@ -276,7 +279,7 @@ async def _current_input(turn: _Turn, record: dict, context: SalonContext):
             # Old checkpoints may contain visible history. Only the scoped DB row
             # can establish an unbound legacy gate for a fresh typed request.
             if candidate and candidate.status == "pending":
-                bootstrap = (str(candidate.id) == legacy if legacy else candidate.assembly_key is None)
+                bootstrap = not legacy or str(candidate.id) == legacy
                 if bootstrap:
                     target = str(candidate.id)
         if recover or bootstrap:
@@ -324,18 +327,26 @@ async def _checkpoint_answer(turn: _Turn, record: dict, context: SalonContext, o
     receipt = PendingOutcome.model_validate(record["decision"])
     if receipt.proposal_id != record.get("execution_proposal_id") and turn.kind == "button":
         raise _Rejected("conflict")
+    current = current_interrupt(snapshot)
+    original_gate = current and current["id"] == record.get("execution_interrupt_id")
+    unfinished = not current and snapshot.values.get("turn_id") in (None, turn.turn_id)
+    patch: dict = {}
+    if original_gate or unfinished:
+        patch = await reconcile(snapshot.values, db=turn.db, user=turn.user, thread_id=turn.thread_id,
+                                holder=turn.holder, asked_at=turn.asked_at, recovery_turn_id=turn.turn_id)
+        if patch.get("pending_outcome"):
+            receipt = PendingOutcome.model_validate(patch["pending_outcome"])
+        else:
+            fresh_rec = await turn.ledger.record(turn.turn_id)
+            if fresh_rec and fresh_rec.decision:
+                receipt = fresh_rec.decision
     data = await turn.holder.current()
     address = data.customer.address_phrase
     if receipt.outcome == "superseded":
         reply = f"{address[:1].upper() + address[1:]} muốn chọn khung giờ nào?"
     else:
         reply = button_reply(receipt, address=address, shop_phone=settings.shop_phone, today=data.today)
-    current = current_interrupt(snapshot)
-    original_gate = current and current["id"] == record.get("execution_interrupt_id")
-    unfinished = not current and snapshot.values.get("turn_id") in (None, turn.turn_id)
     if original_gate or unfinished:
-        patch = await reconcile(snapshot.values, db=turn.db, user=turn.user, thread_id=turn.thread_id,
-                                holder=turn.holder, asked_at=turn.asked_at, recovery_turn_id=turn.turn_id)
         messages = list(snapshot.values.get("messages", []))
         if not _segment(messages, opener.id):
             if turn.kind == "button":
@@ -469,7 +480,7 @@ async def _open_gate(db, user, thread_id, day):
     graph = build_salon_graph(db, user, holder)
     config = {"configurable": {"thread_id": thread_id}, "recursion_limit": recursion_limit(graph)}
     snapshot = await graph.aget_state(config)
-    if not current_interrupt(snapshot) and candidate.assembly_key is None:
+    if not current_interrupt(snapshot):
         # A process cut can leave a customer's decision or other dispatch
         # in the checkpoint. Its reserved writer owns recovery.
         previous_id = snapshot.values.get("resume_turn_id") or snapshot.values.get("turn_id")
@@ -572,7 +583,7 @@ async def _supersede(turn: _Turn, running: _Running, record: dict):
         _ACTIVE_TURNS[thread_id] = running
 
 
-def _build_turn(db, user, ledger, record):
+def _build_turn(db, user, ledger, record, *, mark_protected: Callable[[], None] | None = None):
     turn_id, thread_id, asked_at = record["turn_id"], record["thread_id"], record["asked_at"]
     holder = SnapshotHolder(db, user, asked_at=asked_at, thread_id=thread_id)
     agent = build_salon_graph(db, user, holder)
@@ -580,7 +591,7 @@ def _build_turn(db, user, ledger, record):
     return _Turn(db, user, turn_id, thread_id, asked_at, record["kind"], ledger, holder, agent, {
         "configurable": {"thread_id": thread_id}, "recursion_limit": recursion_limit(agent),
         "callbacks": get_callbacks(), "metadata": {**metadata, "salon_turn_id": turn_id},
-    })
+    }, mark_protected=mark_protected)
 
 
 async def _publish(turn: _Turn, record: dict, answer: _Answer, current, proposal, answered_at: datetime) -> AgentEvent:
@@ -623,13 +634,16 @@ async def _unpublished(turn: _Turn, record: dict) -> AgentEvent | None:
 
 
 async def _execute(db, user, ledger, record, running, events) -> AgentEvent:
+    def _mark_protected() -> None:
+        running.protected = True
+
     turn_id, thread_id = record["turn_id"], record["thread_id"]
     record = await ledger.reservation(turn_id)
     if record.get("complete"):
         return AgentEvent("complete", record["complete"])
     turn = None
     if record.get("dispatch_mode"):
-        turn = _build_turn(db, user, ledger, record)
+        turn = _build_turn(db, user, ledger, record, mark_protected=_mark_protected)
         recovered = await _unpublished(turn, record)
         if recovered:
             return recovered
@@ -655,12 +669,28 @@ async def _execute(db, user, ledger, record, running, events) -> AgentEvent:
     if not record.get("dispatch_mode"):
         await threads.repository.touch(thread_id, last_turn_at=record["asked_at"])
     running.admitted.set()
-    turn = turn or _build_turn(db, user, ledger, record)
+    turn = turn or _build_turn(db, user, ledger, record, mark_protected=_mark_protected)
     await _supersede(turn, running, record)
     try:
         events.put_nowait(AgentEvent("turn_started"))
         if previous:
             await _consolidate(db, user, previous, turn.asked_at, turn.ids)
+        # Composer lock (spec §3.4.2): a typed message never resumes a live card
+        # gate. A record already bound for dispatch is a retry of admitted work.
+        if record["kind"] == "typed" and not record.get("dispatch_mode"):
+            pre_snap = await turn.agent.aget_state(turn.config)
+            cur_int, cur_prop = await _live_projections(db, user, turn.thread_id, pre_snap)
+            if cur_int is not None and cur_prop is not None:
+                await RateLimitService(db).refund(f"chat:user:{user.id}", turn_id=turn.turn_id)
+                running.protected = True
+                addr = address_phrase(user)
+                refusal = _Answer(
+                    text=f"Dạ {addr} bấm một nút trên thẻ xác nhận đang mở giúp em để tiếp tục ạ.",
+                    source="code",
+                    ended_by="answer",
+                    facts=[],
+                )
+                return await _publish(turn, record, refusal, cur_int, cur_prop, now_ms())
         try:
             answer = await _graph_turn(turn, record, events)
         except _Rejected as exc:
@@ -673,7 +703,12 @@ async def _execute(db, user, ledger, record, running, events) -> AgentEvent:
             return AgentEvent("error", {"message": TURN_ERROR_MESSAGE})
         running.protected = True
         current, proposal = (None, None) if answer.ended_by == "stale_button" else await _projections(turn)
-        return await _publish(turn, record, answer, current, proposal, now_ms())
+        event = await _publish(turn, record, answer, current, proposal, now_ms())
+        if record["kind"] == "typed":
+            post_snap = await turn.agent.aget_state(turn.config)
+            for exp_id in ((post_snap.values or {}).get("dropped_proposal_ids") or []):
+                await ProposalRepository(db).mark_dropped_reported(str(user.id), exp_id, thread_id=turn.thread_id)
+        return event
     finally:
         if _ACTIVE_TURNS.get(thread_id) is running:
             del _ACTIVE_TURNS[thread_id]

@@ -98,6 +98,7 @@ beforeEach(() => {
   shop.loading = false;
   speech.supported = true;
   speech.listening = false;
+  speech.stop = vi.fn();
   speech.toggle = vi.fn();
   speechOnTranscript = null;
   authFullName = "Cô Lan";
@@ -451,5 +452,57 @@ describe("ChatScreen", () => {
     renderChat();
     expect(screen.getByRole("button", { name: "Đồng ý" })).toBeDisabled();
     expect(screen.getByText(/chờ chút rồi bấm lại/i)).toBeInTheDocument();
+  });
+
+  it("locks textarea, mic, and send buttons while a pending card is unexpired, unlocks on stale or expiry", () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date("2026-12-04T09:00:00+07:00"));
+    stream.interrupt = {
+      ...booking,
+      value: { ...booking.value, expires_at: "2026-12-04T09:00:05+07:00" },
+    };
+    const view = renderChat();
+    const input = screen.getByRole("textbox") as HTMLTextAreaElement;
+    const micBtn = screen.getByRole("button", { name: "Nói thay vì gõ" }) as HTMLButtonElement;
+    const sendBtn = screen.getByRole("button", { name: "Gửi" }) as HTMLButtonElement;
+
+    act(() => speechOnTranscript?.("đổi giờ"));
+    expect(input).toHaveValue("đổi giờ");
+    expect(input.disabled).toBe(true);
+    expect(micBtn.disabled).toBe(true);
+    expect(sendBtn.disabled).toBe(true);
+    expect(screen.getByText(/bấm một nút trên thẻ/i)).toBeInTheDocument();
+
+    fireEvent.keyDown(input, { key: "Enter" });
+    fireEvent.submit(input.closest("form")!);
+    expect(stream.send).not.toHaveBeenCalled();
+
+    act(() => {
+      vi.advanceTimersByTime(6000);
+    });
+    expect(input.disabled).toBe(false);
+    expect(micBtn.disabled).toBe(false);
+    expect(sendBtn.disabled).toBe(false);
+    expect(screen.queryByText(/bấm một nút trên thẻ/i)).not.toBeInTheDocument();
+
+    vi.setSystemTime(new Date("2026-12-04T09:00:00+07:00"));
+    stream.interrupt = {
+      ...booking,
+      value: { ...booking.value, expires_at: "2026-12-04T09:00:10+07:00" },
+    };
+    stream.interruptStale = true;
+    view.rerender(<MemoryRouter><ChatScreen /></MemoryRouter>);
+    expect(input.disabled).toBe(false);
+    expect(micBtn.disabled).toBe(false);
+    expect(sendBtn.disabled).toBe(false);
+    expect(screen.queryByText(/bấm một nút trên thẻ/i)).not.toBeInTheDocument();
+    vi.useRealTimers();
+  });
+
+  it("stops active speech capture when composer becomes locked", () => {
+    speech.listening = true;
+    stream.interrupt = booking;
+    renderChat();
+    expect(speech.stop).toHaveBeenCalledTimes(1);
   });
 });
