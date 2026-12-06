@@ -173,9 +173,13 @@ async def _snapshot(db: AsyncIOMotorDatabase, user_id: str, since: datetime,
     if ledger:
         checkpoint = await get_checkpointer().aget_tuple({"configurable": {"thread_id": thread_id}})
         values = checkpoint.checkpoint["channel_values"] if checkpoint else {}
-        intent = values.get("booking_intent") or {}
         if values.get("turn_id") == turn_id:
-            record.booking_asks = list(intent.get("asks", []))
+            qfs: list[str] = []
+            for m in values.get("messages") or []:
+                art = getattr(m, "artifact", None)
+                if isinstance(art, dict) and art.get("turn_id") == turn_id:
+                    qfs.extend(art.get("question_fields") or [])
+            record.booking_asks = list(dict.fromkeys(qfs))
     user_doc = await db["users"].find_one({"_id": ObjectId(user_id)}, {"self_address": 1})
     record.self_address = (user_doc or {}).get("self_address")
     record.source = ledger.get("answer_source") if ledger else None
@@ -202,7 +206,8 @@ async def run_scenario(db: AsyncIOMotorDatabase, scenario: Scenario, *,
                 record = TurnRecord(action=action, error="không có đề xuất chờ để bấm nút")
                 run.turns.append(TurnResult(record, check_turn(record, turn.expect, ctx)))
                 continue
-            question = ResumeAction("approve" if turn.press == "yes" else "reject")
+            question = ResumeAction(
+                {"yes": "approve", "no": "reject", "change_time": "change_time"}[turn.press])
 
         record = TurnRecord(action=action)
         turn_id = None

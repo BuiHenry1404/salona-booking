@@ -89,10 +89,10 @@
     ]
   },
   {
-    "id": "book-and-approve-by-text",
-    "title": "Đặt lịch rồi đồng ý bằng chữ (qua Decision Gate), có lịch",
+    "id": "book-and-approve-by-button",
+    "title": "Đặt lịch rồi đồng ý bằng nút (Composer Lock buộc dùng nút khi đề xuất đang chờ)",
     "source": "scripts/test_live_10_turns.py kịch bản A, lượt 7-8",
-    "tags": ["booking", "decide-text"],
+    "tags": ["booking", "decide-button"],
     "customer": {"full_name": "Nguyễn Thị Lan"},
     "turns": [
       {
@@ -104,7 +104,7 @@
         "expect": {"renewed_interrupt": true, "no_proposal": true, "no_booking": true, "price_of": ["Sơn gel"]}
       },
       {
-        "say": "ừ đặt đi em",
+        "press": "yes",
         "expect": {"booked": {"day": {"offset": 1}, "time": "09:00"}}
       }
     ]

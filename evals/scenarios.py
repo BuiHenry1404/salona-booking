@@ -14,7 +14,7 @@ from typing import Literal, Optional
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
-from app.agents.salon.booking.contracts import BookingAsk
+from app.agents.salon.shared.schemas import QuestionField
 
 DATA_DIR = Path(__file__).parent / "data"
 
@@ -97,7 +97,7 @@ class TurnExpect(_Strict):
     no_booking: Optional[bool] = None               # khách không có lịch nào
     renewed_interrupt: bool | None = None   # new gate for the same proposal and thread
     no_pending: Optional[bool] = None               # không còn đề xuất nào đang chờ
-    booking_ask: Optional[BookingAsk] = None
+    booking_ask: Optional[QuestionField] = None
     self_address: Optional[str] = None              # `users.self_address` đã ghi (vd "chú")
     price_of: Optional[list[str]] = None            # câu có một số tiền trong khoảng giá
     asks: Optional[bool] = None                     # câu có / không có dấu "?"
@@ -105,7 +105,7 @@ class TurnExpect(_Strict):
 
 class Turn(_Strict):
     say: Optional[str] = None
-    press: Optional[Literal["yes", "no"]] = None    # nút trên đề xuất chờ mới nhất
+    press: Optional[Literal["yes", "no", "change_time"]] = None    # nút trên đề xuất chờ mới nhất
     expect: TurnExpect = Field(default_factory=TurnExpect)
 
     @model_validator(mode="after")

@@ -36,7 +36,7 @@ class TurnRecord:
     seconds: float = 0.0
     proposals_created: list[ProposalSeen] = field(default_factory=list)
     booked: list[str] = field(default_factory=list)      # "YYYY-MM-DDTHH:MM"
-    booking_asks: list[str] = field(default_factory=list)     # missing fields on the current booking intent
+    booking_asks: list[str] = field(default_factory=list)     # question_fields from this turn's tool artifacts
     renewed_interrupt: bool = False
     pending: int = 0                                     # số đề xuất đang chờ
     self_address: Optional[str] = None                   # `users.self_address`

@@ -64,9 +64,9 @@
   },
   {
     "id": "reject-by-text",
-    "title": "Từ chối đề xuất bằng chữ: không có lịch, không còn đề xuất chờ",
+    "title": "Từ chối đề xuất bằng nút (Composer Lock buộc dùng nút khi đề xuất đang chờ): không có lịch, không còn đề xuất chờ",
     "source": "tự dựng (Decision Gate, chiều từ chối)",
-    "tags": ["booking", "decide-text"],
+    "tags": ["booking", "decide-button"],
     "customer": {"full_name": "Nguyễn Thị Lan"},
     "turns": [
       {
@@ -74,16 +74,16 @@
         "expect": {"proposal": {"day": {"offset": 1}, "time": "11:00", "services": ["Cắt da, sửa móng"]}}
       },
       {
-        "say": "thôi để hôm khác em ạ",
+        "press": "no",
         "expect": {"no_booking": true, "no_pending": true}
       }
     ]
   },
   {
     "id": "change-time-while-pending",
-    "title": "Đang có đề xuất chờ, khách đổi giờ: đề xuất mới đúng giờ mới, chưa đặt gì",
-    "source": "tự dựng (pending_undecided / decide_pending)",
-    "tags": ["booking", "decide-text"],
+    "title": "Đang có đề xuất chờ: gõ chữ bị Composer Lock từ chối, bấm nút Chọn giờ khác rồi gõ giờ mới mới tạo đề xuất mới",
+    "source": "tự dựng (pending_undecided / change_time)",
+    "tags": ["booking", "decide-button"],
     "customer": {"full_name": "Nguyễn Thị Lan"},
     "turns": [
       {
@@ -92,6 +92,14 @@
       },
       {
         "say": "à đổi sang 10 giờ đi em",
+        "expect": {"no_proposal": true, "no_pending": false, "renewed_interrupt": false}
+      },
+      {
+        "press": "change_time",
+        "expect": {"no_proposal": true, "no_pending": true}
+      },
+      {
+        "say": "10 giờ đi em",
         "expect": {
           "proposal": {"day": {"offset": 1}, "time": "10:00", "services": ["Sơn thường"]},
           "no_booking": true

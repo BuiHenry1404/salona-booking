@@ -13,8 +13,8 @@ from motor.motor_asyncio import AsyncIOMotorClient
 from app.agents import checkpoint
 from app.agents.salon import ResumeAction, run_turn
 from app.agents.salon.memory import store
-from app.agents.salon.orchestrator.middleware.turns import OUTCOME_TOOL, current_turn_start
-from app.agents.salon.shared.text_scan import scan_day_offsets, scan_money, scan_times
+from app.agents.salon.orchestrator.middleware.turns import current_turn_start
+from app.agents.salon.shared.text_scan import scan_day_offsets, scan_times
 from app.core.clock import now_utc, to_local
 from app.core.config import settings
 from app.core.logging import configure_logging
@@ -58,13 +58,15 @@ async def evidence(db):
         "checkpoints", "checkpoint_writes", "salon_memories")}
 
 
-async def has_structured_booking(book):
-    """Find the acknowledged model output that committed this turn's proposal."""
+async def has_proposed_booking(book):
+    """Find the committed `propose_book` receipt and its plain-text model reply for this turn."""
     turn_id = book["turn_id"]
     config = {"configurable": {"thread_id": book["thread_id"]}}
     async for item in checkpoint.get_checkpointer().alist(config, filter={"salon_turn_id": turn_id}):
         namespace = item.config["configurable"].get("checkpoint_ns", "")
-        if not re.fullmatch(r"orchestrator:[^|:]+", namespace):
+        if namespace != "":
+            # `prepare_approval` (and `booking_commit_result`) live on the outer
+            # `SalonGraph`, never inside the nested `orchestrator:<id>` subgraph.
             continue
         state = item.checkpoint["channel_values"]
         commit = state.get("booking_commit_result") or {}
@@ -73,16 +75,16 @@ async def has_structured_booking(book):
             continue
         messages = state.get("messages", [])
         segment = messages[current_turn_start(messages):]
-        if len(segment) < 3 or not isinstance(segment[0], HumanMessage) or segment[0].id != f"turn-{turn_id}":
+        if len(segment) < 2 or not isinstance(segment[0], HumanMessage) or segment[0].id != f"turn-{turn_id}":
             continue
-        model, receipt = segment[-2:]
-        structured = state.get("structured_response") or {}
-        booking = structured.get("booking") or {}
-        if (isinstance(model, AIMessage) and isinstance(receipt, ToolMessage) and receipt.status == "success"
-                and receipt.name == OUTCOME_TOOL and booking.get("action") == "apply" and structured.get("reply")
-                and any(m["kind"] == "book" for m in booking["mutations"])
-                and any(call["name"] == OUTCOME_TOOL and call["id"] == receipt.tool_call_id
-                        and call["args"] == structured for call in model.tool_calls)):
+        proposed = any(
+            isinstance(m, ToolMessage) and m.name == "propose_book" and m.status == "success"
+            and isinstance(m.artifact, dict) and m.artifact.get("turn_id") == turn_id
+            and m.artifact.get("status") == "proposed"
+            for m in segment
+        )
+        reply = segment[-1]
+        if proposed and isinstance(reply, AIMessage) and not reply.tool_calls and (reply.text or "").strip():
             return True
     return False
 
@@ -124,24 +126,22 @@ async def flow(db):
     awaiting = rf"\bcho (?:{customer} )?(?:xac nhan|dong y)\b"
     require(any(re.search(pattern, answer) for pattern in (proposed, invitation, awaiting)),
             "Booking reply omitted that the proposal is awaiting customer confirmation")
+    # Composer Lock (spec §3.4): a typed message never resumes a live card gate,
+    # whatever its content — the same card stays open, untouched, for a button.
     question = "Sơn gel giá bao nhiêu và tiệm mấy giờ đóng cửa em?"
-    second, inquiry_tools, _ = await execute(db, user, question, "inquiry", first)
-    require(second["thread_id"] == first["thread_id"] and second["interrupt"]
-            and second["interrupt"]["id"] != first["interrupt"]["id"]
-            and second["interrupt"]["value"]["proposal_id"] == second["proposal"]["id"] == proposal_id,
-            "Side inquiry did not renew the same proposal's gate")
+    second, inquiry_tools, _ = await execute(db, user, question, "locked", first)
+    require(second["thread_id"] == first["thread_id"] and second["interrupt"] == first["interrupt"]
+            and second["proposal"] is not None and second["proposal"]["id"] == proposal_id
+            and not inquiry_tools,
+            "Composer Lock did not refuse the typed message while Card #1 is pending")
+    require("bấm một nút trên thẻ" in second["answer"], "Composer Lock refusal missing the expected wording")
     catalog_tools = {"get_service", "search_services", "list_services"}
-    require({"service_task", "appointment_task", "hold_slot"} <= set(booked_tools)
-            and catalog_tools.intersection(booked_tools) and catalog_tools.intersection(inquiry_tools)
-            and {"shop_info_task", "service_task", "get_shop_hours"} <= set(inquiry_tools),
+    require({"service_task", "appointment_task", "hold_slot", "propose_book"} <= set(booked_tools)
+            and catalog_tools.intersection(booked_tools),
             "Expected specialist tools did not finish")
-    require(120000 in scan_money(second["answer"]), "Side inquiry omitted the catalog price")
-    require(any((hour == 19 or hour == 7 and period in {"chiều", "tối"}) and minute in {None, 0}
-                for hour, period, minute in scan_times(second["answer"])),
-            "Side inquiry omitted the closing time")
     require(await db.appointments.count_documents(owner) == 0, "An appointment exists before approval")
     require(await db.proposals.find_one({"_id": proposal["_id"], **owner}) == proposal,
-            "Side inquiry changed the pending proposal")
+            "The locked typed turn changed the pending proposal")
     action = ResumeAction("approve")
     third, approval_tools, _ = await execute(db, user, action, "approve", second)
     require(third["interrupt"] is None and not approval_tools, "Direct approval invoked tools or re-paused")
@@ -157,27 +157,18 @@ async def flow(db):
     book_result, inquiry_result, approval_result = [
         (rows[item["turn_id"]]["answer_source"], rows[item["turn_id"]]["ended_by"])
         for item in (first, second, third)]
-    require(inquiry_result == ("llm", "answer") and approval_result == ("code", "button"),
-            "Expected a guarded model inquiry reply and a direct code confirmation")
+    require(inquiry_result == ("code", "answer") and approval_result == ("code", "button"),
+            "Expected a Composer Lock refusal and a direct code confirmation")
     require(book_result in {("llm", "answer"), ("code", "fallback")}, "Unexpected booking turn completion")
-    require(await has_structured_booking(first), "Missing successful structured booking for the original turn")
+    require(await has_proposed_booking(first), "Missing committed propose_book receipt for the original turn")
     if book_result == ("code", "fallback"):
         clocks = scan_times(first["answer"])
         require(all(word in answer for word in ("de xuat", "son gel", "xac nhan"))
                 and scan_day_offsets(first["answer"]) == [1] and clocks
                 and all((hour == 15 or hour == 3 and period == "chiều") and minute in {None, 0}
                         for hour, period, minute in clocks), "Fallback omitted the requested pending service or slot")
-    inquiry_facts = rows[second["turn_id"]]["facts"]
-    require(any(fact["kind"] == "service" and fact["service_id"] == "nail-son-gel"
-                and fact["price_min"] == fact["price_max"] == 120000 for fact in inquiry_facts),
-            "Inquiry is missing fresh catalog price evidence")
-    require(any(fact["kind"] == "time" and fact["role"] == "shop_close"
-                for fact in inquiry_facts), "Inquiry is missing fresh closing-time evidence")
     require(rows[first["turn_id"]].get("decision") is None, "Booking unexpectedly recorded a decision")
-    audit = rows[second["turn_id"]].get("decision")
-    require(audit is None or (audit.get("outcome") == "kept" and audit.get("kind") == "book"
-                              and audit.get("proposal_id") == proposal_id and audit.get("appointment_id") is None),
-            "Side inquiry recorded an unexpected decision")
+    require(rows[second["turn_id"]].get("decision") is None, "Locked typed turn unexpectedly recorded a decision")
     approval = rows[third["turn_id"]].get("decision") or {}
     require(approval.get("outcome") == "approved" and approval.get("kind") == "book"
             and approval.get("proposal_id") == proposal_id
