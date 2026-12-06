@@ -10,6 +10,7 @@ from app.agents.salon.booking.controller import build_retime_revision
 from app.agents.salon.booking.lifecycle import (
     evaluate_option_b_drop_notice,
     format_expired_drop_notice,
+    reconcile,
     submit_proposal,
 )
 from app.agents.salon.shared.context import SnapshotHolder
@@ -17,6 +18,7 @@ from app.core.clock import TZ, now_utc, to_local
 from app.models.service import Service
 from app.repositories.proposal import ProposalRepository
 from app.services.appointment import AppointmentService
+from app.services.proposal import ProposalService
 from app.services.service_catalog import ServiceCatalogService
 from app.services.shop import ShopService
 from tests.salon.subagents import a_user, seed_mock_catalogue
@@ -534,3 +536,159 @@ async def test_build_retime_revision_formats_book_and_move_proposals(test_db):
     assert rev["service_ids"] == []
     assert rev["target_id"] == "appt-1"
     assert rev["previous_at"] is not None and rev["source_proposal_id"] == str(prop.id)
+
+
+@pytest.mark.asyncio
+async def test_submit_proposal_defaults_previous_digest_for_crash_recovery(test_db):
+    user = await a_user(test_db)
+    await seed_mock_catalogue(test_db)
+    now = to_local(now_utc())
+    d1 = _future_day(2)
+    dt_10 = datetime(d1.year, d1.month, d1.day, 10, 0, tzinfo=TZ)
+    holder = SnapshotHolder(test_db, user, asked_at=now, thread_id="th-dig")
+    msgs = [
+        HumanMessage("Đặt sơn gel 10h"),
+        _appt_msg([{"source_tool": "parse_time", "result": {
+            "status": "valid", "purpose": "booking_slot",
+            "iso": dt_10.isoformat(), "date": d1.isoformat(), "time": "10:00", "spoken": "10 giờ sáng",
+        }}], turn_id="turn-dig"),
+        _svc_msg([{"source_tool": "get_service", "result": {"service": {"id": "nail-son-gel", "name": "Sơn gel"}}}], turn_id="turn-dig"),
+    ]
+    c1, _ = await submit_proposal(
+        db=test_db, user=user, thread_id="th-dig", turn_id="turn-dig", asked_at=now,
+        holder=holder, messages=msgs, retime_revision=None,
+        kind="book", start_at=dt_10.isoformat(), service_ids=["nail-son-gel"],
+    )
+    assert c1["status"] == "proposed"
+
+    # Simulate crash recovery when checkpoint state had booking_intent=None
+    patch = await reconcile(
+        {"booking_intent": None}, db=test_db, user=user, thread_id="th-dig",
+        holder=holder, asked_at=now, recovery_turn_id="turn-dig",
+    )
+    assert patch["booking_commit_result"] == {"status": "committed", "proposal_id": c1["proposal_id"]}
+    assert patch["booking_committed_turn_id"] == "turn-dig"
+
+
+@pytest.mark.asyncio
+async def test_replay_after_approved_cancel_and_move_returns_proposal_closed_before_mutable_checks(test_db):
+    user = await a_user(test_db)
+    await seed_mock_catalogue(test_db)
+    now = to_local(now_utc())
+    d1 = _future_day(2)
+    dt_10 = datetime(d1.year, d1.month, d1.day, 10, 0, tzinfo=TZ)
+    dt_12 = datetime(d1.year, d1.month, d1.day, 12, 0, tzinfo=TZ)
+    appts = AppointmentService(test_db)
+    proposals = ProposalService(test_db)
+
+    # (a) propose_cancel(A): pending replay -> proposed; after approve (A cancelled) -> proposal_closed, NOT unverified_target
+    a_cancel = await appts.create(user, dt_10, None, service_ids=["nail-son-gel"])
+    holder_can = SnapshotHolder(test_db, user, asked_at=now, thread_id="th-rep-can")
+    msgs_can = [
+        HumanMessage("Hủy lịch sơn gel"),
+        _appt_msg([{"source_tool": "resolve_target", "result": {"target": {"appointment_id": str(a_cancel.id)}}}], turn_id="t-can"),
+    ]
+    c_can, _ = await submit_proposal(
+        db=test_db, user=user, thread_id="th-rep-can", turn_id="t-can", asked_at=now,
+        holder=holder_can, messages=msgs_can, retime_revision=None,
+        kind="cancel", target_id=str(a_cancel.id),
+    )
+    assert c_can["status"] == "proposed"
+
+    c_can_pend, _ = await submit_proposal(
+        db=test_db, user=user, thread_id="th-rep-can", turn_id="t-can", asked_at=now,
+        holder=holder_can, messages=msgs_can, retime_revision=None,
+        kind="cancel", target_id=str(a_cancel.id),
+    )
+    assert c_can_pend["status"] == "proposed" and c_can_pend["proposal_id"] == c_can["proposal_id"]
+
+    res_can = await proposals.approve(user, c_can["proposal_id"], thread_id="th-rep-can", turn_at=now + timedelta(seconds=2))
+    assert res_can.outcome == "approved"
+
+    c_can_closed, a_can_closed = await submit_proposal(
+        db=test_db, user=user, thread_id="th-rep-can", turn_id="t-can", asked_at=now,
+        holder=holder_can, messages=msgs_can, retime_revision=None,
+        kind="cancel", target_id=str(a_cancel.id),
+    )
+    assert c_can_closed["error"] == "proposal_closed" and c_can_closed["status"] == "approved"
+    assert a_can_closed["status"] == "refused"
+
+    # (b) propose_move(A -> 12:00): after approval -> proposal_closed (NOT unverified_target or same_time)
+    a_move = await appts.create(user, dt_10, None, service_ids=["toc-cat-nu"])
+    holder_mv = SnapshotHolder(test_db, user, asked_at=now, thread_id="th-rep-mv")
+    msgs_mv = [
+        HumanMessage("Dời cắt tóc sang 12h"),
+        _appt_msg([
+            {"source_tool": "resolve_target", "result": {"target": {"appointment_id": str(a_move.id)}}},
+            {"source_tool": "parse_time", "result": {
+                "status": "valid", "purpose": "booking_slot",
+                "iso": dt_12.isoformat(), "date": d1.isoformat(), "time": "12:00", "spoken": "12 giờ trưa",
+            }},
+        ], turn_id="t-mv"),
+    ]
+    c_mv, _ = await submit_proposal(
+        db=test_db, user=user, thread_id="th-rep-mv", turn_id="t-mv", asked_at=now,
+        holder=holder_mv, messages=msgs_mv, retime_revision=None,
+        kind="move", target_id=str(a_move.id), start_at=dt_12.isoformat(), service_ids=[],
+    )
+    assert c_mv["status"] == "proposed"
+
+    res_mv = await proposals.approve(user, c_mv["proposal_id"], thread_id="th-rep-mv", turn_at=now + timedelta(seconds=2))
+    assert res_mv.outcome == "approved"
+    # Even if target_id still pointed to a booked appointment at 12:00 (same_time check), by_commit_turn wins
+    await test_db.appointments.update_one({"_id": a_move.id}, {"$set": {"status": "booked", "start_at": dt_12}})
+
+    c_mv_closed, a_mv_closed = await submit_proposal(
+        db=test_db, user=user, thread_id="th-rep-mv", turn_id="t-mv", asked_at=now,
+        holder=holder_mv, messages=msgs_mv, retime_revision=None,
+        kind="move", target_id=str(a_move.id), start_at=dt_12.isoformat(), service_ids=[],
+    )
+    assert c_mv_closed["error"] == "proposal_closed" and c_mv_closed["status"] == "approved"
+    assert a_mv_closed["status"] == "refused"
+
+    # (c) Service deactivated after Card #1 + queued #2 created: pending replay still resolves service name;
+    #     after expiry, replay returns proposal_closed (NOT unknown_service)
+    dt_14 = datetime(d1.year, d1.month, d1.day, 14, 0, tzinfo=TZ)
+    dt_16 = datetime(d1.year, d1.month, d1.day, 16, 0, tzinfo=TZ)
+    holder_svc = SnapshotHolder(test_db, user, asked_at=now, thread_id="th-rep-svc")
+    msgs_svc = [
+        HumanMessage("Đặt sơn gel 14h và 16h"),
+        _appt_msg([
+            {"source_tool": "parse_time", "result": {"status": "valid", "purpose": "booking_slot", "iso": dt_14.isoformat(), "date": d1.isoformat(), "time": "14:00", "spoken": "2 giờ chiều"}},
+            {"source_tool": "parse_time", "result": {"status": "valid", "purpose": "booking_slot", "iso": dt_16.isoformat(), "date": d1.isoformat(), "time": "16:00", "spoken": "4 giờ chiều"}},
+        ], turn_id="t-svc"),
+        _svc_msg([{"source_tool": "get_service", "result": {"service": {"id": "nail-son-gel", "name": "Sơn gel"}}}], turn_id="t-svc"),
+    ]
+    c_s1, _ = await submit_proposal(
+        db=test_db, user=user, thread_id="th-rep-svc", turn_id="t-svc", asked_at=now,
+        holder=holder_svc, messages=msgs_svc, retime_revision=None,
+        kind="book", start_at=dt_14.isoformat(), service_ids=["nail-son-gel"],
+    )
+    c_s2, _ = await submit_proposal(
+        db=test_db, user=user, thread_id="th-rep-svc", turn_id="t-svc", asked_at=now,
+        holder=holder_svc, messages=msgs_svc, retime_revision=None,
+        kind="book", start_at=dt_16.isoformat(), service_ids=["nail-son-gel"],
+    )
+    assert c_s1["status"] == "proposed" and c_s2["status"] == "queued"
+
+    await test_db.services.update_one({"id": "nail-son-gel"}, {"$set": {"active": False}})
+    c_s1_pend, _ = await submit_proposal(
+        db=test_db, user=user, thread_id="th-rep-svc", turn_id="t-svc", asked_at=now,
+        holder=holder_svc, messages=msgs_svc, retime_revision=None,
+        kind="book", start_at=dt_14.isoformat(), service_ids=["nail-son-gel"],
+    )
+    assert c_s1_pend["status"] == "proposed" and c_s1_pend["services"] == ["Sơn gel"]
+    c_s2_pend, _ = await submit_proposal(
+        db=test_db, user=user, thread_id="th-rep-svc", turn_id="t-svc", asked_at=now,
+        holder=holder_svc, messages=msgs_svc, retime_revision=None,
+        kind="book", start_at=dt_16.isoformat(), service_ids=["nail-son-gel"],
+    )
+    assert c_s2_pend["status"] == "queued" and c_s2_pend["services"] == ["Sơn gel"]
+
+    await test_db.proposals.update_one({"thread_id": "th-rep-svc"}, {"$set": {"expires_at": now - timedelta(minutes=1)}})
+    c_s2_exp, _ = await submit_proposal(
+        db=test_db, user=user, thread_id="th-rep-svc", turn_id="t-svc", asked_at=now,
+        holder=holder_svc, messages=msgs_svc, retime_revision=None,
+        kind="book", start_at=dt_16.isoformat(), service_ids=["nail-son-gel"],
+    )
+    assert c_s2_exp["error"] == "proposal_closed" and c_s2_exp["status"] == "expired"

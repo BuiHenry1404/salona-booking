@@ -267,8 +267,21 @@ def _spoken_when(intent: dict) -> str:
     return ((intent.get("held") or intent.get("previous_at") or intent.get("day") or {}).get("spoken")) or ""
 
 
-async def _service_names(appts: AppointmentService, service_ids: list[str] | None, target_appt) -> list[str]:
-    ids = list(service_ids) if service_ids else (list(target_appt.service_ids) if target_appt else [])
+async def _service_names(
+    appts: AppointmentService,
+    service_ids: list[str] | None,
+    target_appt=None,
+    *,
+    target_id: str | None = None,
+) -> list[str]:
+    ids = list(service_ids) if service_ids else []
+    if not ids:
+        if target_appt is not None:
+            ids = list(target_appt.service_ids)
+        elif target_id:
+            appt = await appts.repo.get_by_id(target_id)
+            if appt is not None:
+                ids = list(appt.service_ids)
     if not ids:
         return []
     found = await appts.catalog.repo.find_by_ids(ids)
@@ -279,13 +292,8 @@ async def _queue_summary(appts: AppointmentService, items: Sequence[dict]) -> li
     out = []
     for q in items:
         when = (q.get("held") or q.get("previous_at") or {}).get("spoken")
-        ids = list(q.get("service_ids") or [])
-        if not ids and q.get("target_id"):
-            appt = await appts.repo.get_by_id(q["target_id"])
-            if appt:
-                ids = list(appt.service_ids)
-        found = await appts.catalog.repo.find_by_ids(ids) if ids else {}
-        out.append({"kind": q.get("kind"), "when": when, "services": [found[s].name for s in ids if s in found]})
+        names = await _service_names(appts, q.get("service_ids"), target_id=q.get("target_id"))
+        out.append({"kind": q.get("kind"), "when": when, "services": names})
     return out
 
 
@@ -743,6 +751,50 @@ class _Lifecycle:
                 logger.warning("pending_proposal_exists_invariant", extra={"turn_id": turn_id, "proposal_id": str(live_any.id)})
                 return _refusal(turn_id, kind, "pending_proposal_exists", at=moment, target_id=target_id)
 
+            # Check 0: by_commit_turn replay/closed check BEFORE mutable DB checks (Check 3 & 4)
+            existing = await self.proposals.repo.by_commit_turn(str(self.user.id), thread_id=self.thread_id, turn_id=turn_id)
+            existing_queue: list[dict] = []
+            if existing is not None:
+                existing = await self.normalized(str(existing.id))
+                if existing is None:
+                    return _refusal(
+                        turn_id, kind, "proposal_closed", at=moment, target_id=target_id,
+                        extra={"status": "missing"},
+                    )
+                existing_queue = (existing.recovery.request.get("next_requests") if existing.recovery else []) or []
+                if existing.intent_id == intent_id:
+                    if existing.status != "pending":
+                        return _refusal(
+                            turn_id, kind, "proposal_closed", at=moment, target_id=target_id,
+                            extra={"status": existing.status},
+                        )
+                    svc_names = await _service_names(appts, existing.service_ids, target_id=existing.appointment_id)
+                    inherited = await _queue_summary(appts, existing_queue)
+                    return _proposed_response(
+                        turn_id=turn_id, proposal=existing, svc_names=svc_names, inherited_summary=inherited,
+                    )
+                if existing.status != "pending":
+                    return _refusal(
+                        turn_id, kind, "proposal_closed", at=moment, target_id=target_id,
+                        extra={"status": existing.status},
+                    )
+                for idx, q in enumerate(existing_queue):
+                    if q.get("intent_id") == intent_id:
+                        svc_names = await _service_names(appts, q.get("service_ids"), target_id=q.get("target_id"))
+                        at_dict = q.get("held") or q.get("previous_at")
+                        return _queued_response(
+                            turn_id=turn_id,
+                            after_proposal_id=str(existing.id),
+                            position=idx + 2,
+                            kind=q["kind"],
+                            at=at_dict,
+                            when=(at_dict or {}).get("spoken") or "",
+                            svc_names=svc_names,
+                            service_ids=list(q.get("service_ids") or []),
+                            target_id=q.get("target_id"),
+                            depends_on=q.get("depends_on"),
+                        )
+
             # Check 3: target grounding (DB ownership + resolve_target override rule + retime_revision immunity)
             target_appt = None
             prev_moment: dict | None = None
@@ -829,35 +881,6 @@ class _Lifecycle:
                     extra={"status": fresh.status if fresh else "missing"},
                 )
 
-            # Load existing Card #1 created in this turn (if any)
-            existing = await self.proposals.repo.by_commit_turn(str(self.user.id), thread_id=self.thread_id, turn_id=turn_id)
-            if existing is not None:
-                existing = await self.normalized(str(existing.id))
-                if existing is None or existing.status != "pending":
-                    return _refusal(
-                        turn_id, kind, "proposal_closed", at=moment, target_id=target_id,
-                        extra={"status": existing.status if existing else "missing"},
-                    )
-
-            # Check 0b: Replay check for an already-queued item on Card #1 BEFORE duplicate checks
-            existing_queue = (existing.recovery.request.get("next_requests") if (existing and existing.recovery) else []) or []
-            for idx, q in enumerate(existing_queue):
-                if q.get("intent_id") == intent_id:
-                    svc_names = await _service_names(appts, q.get("service_ids"), target_appt)
-                    at_dict = q.get("held") or q.get("previous_at")
-                    return _queued_response(
-                        turn_id=turn_id,
-                        after_proposal_id=str(existing.id),
-                        position=idx + 2,
-                        kind=q["kind"],
-                        at=at_dict,
-                        when=(at_dict or {}).get("spoken") or "",
-                        svc_names=svc_names,
-                        service_ids=list(q.get("service_ids") or []),
-                        target_id=q.get("target_id"),
-                        depends_on=q.get("depends_on"),
-                    )
-
             # Collision items include active_rev's queue; freed_targets only includes committed this-turn Card #1 + its queue
             collision_items: list[dict] = []
             turn_committed_items: list[dict] = []
@@ -928,7 +951,7 @@ class _Lifecycle:
                 recovery = {
                     "request": {**candidate, "next_requests": inherited},
                     "commit_turn_id": turn_id,
-                    "previous_digest": previous_digest,
+                    "previous_digest": previous_digest if previous_digest is not None else _digest(None),
                     "dropped_reported": False,
                 }
                 try:
