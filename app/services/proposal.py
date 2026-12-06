@@ -9,7 +9,7 @@ import hashlib
 import json
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
-from typing import List, Literal, Optional, Tuple
+from typing import Literal, Optional
 
 from motor.motor_asyncio import AsyncIOMotorDatabase
 from pymongo.errors import DuplicateKeyError
@@ -28,8 +28,6 @@ logger = get_logger(__name__)
 # Như cờ pending của A: quá 10 phút thì "ừ" nhiều khả năng là chuyện khác.
 PROPOSAL_MAX_AGE_MINUTES = 10
 APPROVING_STALE_SECONDS = 60
-# Lần thứ hai liên tiếp không rõ ý → bỏ đề xuất, không hỏi lại mãi.
-UNCLEAR_LIMIT = 2
 
 TARGET_CHANGED = "Lịch này vừa thay đổi"
 
@@ -53,7 +51,7 @@ class ApprovalResult:
     reason: Optional[str] = None
     # Chỉ có khi duyệt trong transaction: báo tin chủ tiệm đã HOÃN, caller gửi
     # bằng `app.services.appointment.send_notices` sau khi commit.
-    notices: List[Tuple[str, Appointment]] = field(default_factory=list)
+    notices: list[tuple[str, Appointment]] = field(default_factory=list)
 
 
 class ApprovalFailed(Exception):
@@ -274,7 +272,7 @@ class ProposalService:
         hạn như `get`): khối bối cảnh chỉ cần biết nó đã bị từ chối hay chưa."""
         return await self.repo.latest_for_user(str(user.id), thread_id=thread_id)
 
-    async def closed_earlier_today(self, user: User, before: datetime, *, thread_id: str) -> List[Proposal]:
+    async def closed_earlier_today(self, user: User, before: datetime, *, thread_id: str) -> list[Proposal]:
         """Task 15 review: đề xuất của khách, CÙNG NGÀY giờ VN, TẠO TRƯỚC
         `before`, đã đóng mà khách KHÔNG chốt (rejected/superseded/expired) —
         `confirm.py` suy `confirm_fact["context"]` từ danh sách này."""
@@ -290,16 +288,3 @@ class ProposalService:
         return await self.repo.transition(proposal_id, "pending", status, user_id=str(user.id),
                                           thread_id=thread_id, match={"expires_at": {"$gt": now_utc()}},
                                           session=session)
-
-    async def mark_unclear(self, user: User, proposal_id: str, *, thread_id: str,
-                           session=None) -> Optional[Proposal]:
-        """Một lần không rõ ý: vẫn pending (bot hỏi lại một câu). Lần thứ
-        `UNCLEAR_LIMIT` liên tiếp: rejected."""
-        proposal = await self.repo.increment_unclear(str(user.id), proposal_id, thread_id=thread_id, session=session)
-        if proposal is None:
-            return None
-        if proposal.unclear_count >= UNCLEAR_LIMIT:
-            if await self.reject(user, proposal_id, thread_id=thread_id, session=session):
-                return proposal.model_copy(update={"status": "rejected"})
-            return None
-        return proposal

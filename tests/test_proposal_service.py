@@ -13,8 +13,11 @@ from app.core.clock import TZ, now_utc
 from app.services import proposal as proposal_module
 from app.services.appointment import AppointmentService
 from app.services.auth import AuthService
-from app.services.proposal import (APPROVING_STALE_SECONDS,
-                                   PROPOSAL_MAX_AGE_MINUTES, ProposalService)
+from app.services.proposal import (
+    APPROVING_STALE_SECONDS,
+    PROPOSAL_MAX_AGE_MINUTES,
+    ProposalService,
+)
 from tests.proposal_fixtures import prepare_proposal
 
 pytestmark = pytest.mark.asyncio
@@ -274,17 +277,6 @@ async def test_supersede_marks_only_a_pending_proposal(test_db):
     assert (await service.get(user, str(p.id), thread_id="main")).status == "superseded"
 
 
-async def test_unclear_twice_rejects(test_db):
-    user = await a_user(test_db)
-    service = ProposalService(test_db)
-    p = await prepare_proposal(test_db, user, "book", tomorrow_at(15), thread_id="main")
-
-    first = await service.mark_unclear(user, str(p.id), thread_id="main")
-    assert first.status == "pending" and first.unclear_count == 1
-    second = await service.mark_unclear(user, str(p.id), thread_id="main")
-    assert second.status == "rejected" and second.unclear_count == 2
-
-
 async def test_a_stale_approving_claim_reads_as_failed(test_db):
     """Tiến trình chết giữa claim và ghi: `approving` treo quá 60 giây coi là
     `failed` lúc đọc — không ai duyệt lại được, không ghi thêm."""
@@ -418,6 +410,7 @@ async def test_same_assembly_key_race(test_db):
 
 async def test_different_keys_racing_in_one_thread_conflict(test_db):
     import asyncio
+
     from app.services.proposal import PendingProposalConflict
 
     user = await a_user(test_db)
@@ -443,7 +436,6 @@ async def test_thread_scoped_transitions(test_db):
     assert not await service.reject(user, foreign, thread_id="a")
     assert not await service.supersede(user, foreign, thread_id="a")
     assert not await service.mark_failed(user, foreign, "full", thread_id="a")
-    assert await service.mark_unclear(user, foreign, thread_id="a") is None
     assert (await service.approve(user, foreign, thread_id="a", turn_at=later())).reason == "not_found"
     assert (await service.get(user, foreign, thread_id="b")).unclear_count == 0
     assert await service.reject(user, foreign, thread_id="b")
@@ -463,7 +455,7 @@ async def test_indexes_allow_unscoped_legacy_proposals(test_db):
     assert await ProposalService(test_db).latest(user, thread_id="a") is None
 
 
-@pytest.mark.parametrize("close", ["reject", "supersede", "mark_unclear"])
+@pytest.mark.parametrize("close", ["reject", "supersede"])
 async def test_expiry_precedes_pending_transitions(test_db, close):
     user = await a_user(test_db)
     service = ProposalService(test_db)

@@ -87,14 +87,6 @@ class ProposalRepository:
         })
         return [Proposal(**doc) async for doc in cursor]
 
-    async def increment_unclear(self, user_id: str, proposal_id: str, *, thread_id: str,
-                                session=None) -> Proposal | None:
-        doc = await self.collection.find_one_and_update(
-            {**_owned(user_id, thread_id, proposal_id), "status": "pending", "expires_at": {"$gt": now_utc()}},
-            {"$inc": {"unclear_count": 1}}, return_document=ReturnDocument.AFTER, session=session,
-        )
-        return Proposal(**doc) if doc else None
-
     async def append_next_request(
         self,
         user_id: str,

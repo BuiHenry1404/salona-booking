@@ -9,9 +9,9 @@ from app.agents.salon.booking.lifecycle import prepare_proposal, reconcile
 from app.agents.salon.orchestrator.decide import (
     apply_decision,
     decide_and_advance,
-    veto,
 )
-from app.agents.salon.shared.context import SnapshotHolder
+from app.agents.salon.shared.context import SnapshotHolder, pending_view
+from app.agents.salon.shared.schemas import PendingOutcome
 from app.agents.salon.turn.ledger import TurnLedger
 from app.core.clock import now_utc
 from app.services.appointment import AppointmentService
@@ -192,15 +192,6 @@ async def test_change_from_cleared_intent_replays(scope, mode):
     recovered = await recover(state, scope)
     assert recovered["booking_intent"] is None
     assert recovered["retime_revision"] == rev
-
-
-async def test_change_service_same_time(scope):
-    await prepare(active(request("one", 15)), scope)
-    pending = (await scope["holder"].current()).pending
-    for mode in ("time", "service", "both"):
-        checked = veto("change", None, "Đổi sang sơn thường, vẫn giữ 3 giờ", pending, scope["asked_at"],
-                       change=mode)
-        assert checked.reject_code == (None if mode == "service" else "same_time_as_pending")
 
 
 async def test_same_intent_id_different_assembly_conflicts(scope):
@@ -432,12 +423,17 @@ async def test_terminal_creation_receipt_recovers_queue(scope, was_collecting, s
     assert await scope["db"].salon_turns.count_documents({"decision.outcome": outcome}) == 1
 
 
-@pytest.mark.parametrize("label,outcome", [("none", "kept"), ("unclear", "clarify")])
-async def test_replayed_nonterminal_decision_clears_expired_queue(scope, label, outcome):
-    parked = (await prepare(active(request("A", 10), request("B", 14)), scope))["booking_intent"]
+@pytest.mark.parametrize("outcome", ["kept", "clarify"])
+async def test_replayed_nonterminal_decision_clears_expired_queue(scope, outcome):
+    await prepare(active(request("A", 10), request("B", 14)), scope)
     proposal = await latest(scope)
-    recorded = await decision(scope, parked, str(proposal.id), label)
-    assert recorded["pending_outcome"]["outcome"] == outcome
+    ledger = TurnLedger(scope["db"])
+    await ledger.start(turn_id="decision", thread_id=scope["thread_id"], user_id=str(scope["user"].id),
+                       asked_at=scope["asked_at"], kind="typed")
+    await ledger.set_decision("decision", PendingOutcome(
+        outcome=outcome, proposal_id=str(proposal.id), kind=proposal.kind,
+        at=pending_view(proposal).at, service_ids=list(proposal.service_ids or []),
+    ))
     await scope["db"].proposals.update_one({"_id": proposal.id}, {"$set": {"expires_at": now_utc()}})
 
     for _ in range(2):
@@ -450,11 +446,17 @@ async def test_replayed_nonterminal_decision_clears_expired_queue(scope, label, 
     assert (await TurnLedger(scope["db"]).record("decision")).decision.outcome == outcome
 
 
-@pytest.mark.parametrize("label", ["none", "unclear"])
-async def test_replayed_nonterminal_decision_preserves_unrelated_projection(scope, label):
-    parked = (await prepare(active(request("A", 10), request("queued", 14)), scope))["booking_intent"]
+@pytest.mark.parametrize("outcome", ["kept", "clarify"])
+async def test_replayed_nonterminal_decision_preserves_unrelated_projection(scope, outcome):
+    await prepare(active(request("A", 10), request("queued", 14)), scope)
     first = await latest(scope)
-    await decision(scope, parked, str(first.id), label)
+    ledger = TurnLedger(scope["db"])
+    await ledger.start(turn_id="decision", thread_id=scope["thread_id"], user_id=str(scope["user"].id),
+                       asked_at=scope["asked_at"], kind="typed")
+    await ledger.set_decision("decision", PendingOutcome(
+        outcome=outcome, proposal_id=str(first.id), kind=first.kind,
+        at=pending_view(first).at, service_ids=list(first.service_ids or []),
+    ))
     await scope["db"].proposals.update_one({"_id": first.id}, {"$set": {"expires_at": now_utc()}})
 
     other = active(dict(request("B", 16), progress_turn_id="later"))

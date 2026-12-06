@@ -1,6 +1,5 @@
-"""TDD cho `app/agents/salon/orchestrator/decide.py` (Task 8) — `veto()` (hạ
-cấp nhãn, không model) và `apply_decision()` (cổng ghi duy nhất, một
-transaction cho ghi lịch + quyết định ledger)."""
+"""TDD cho `app/agents/salon/orchestrator/decide.py` — `apply_decision()` (cổng ghi
+duy nhất, một transaction cho ghi lịch + ledger) và `decide_and_advance()`."""
 from __future__ import annotations
 
 import asyncio
@@ -9,14 +8,21 @@ from datetime import datetime, timedelta
 
 import pytest
 
-from app.agents.salon.orchestrator.decide import Veto, apply_decision, veto
-from app.agents.salon.shared.schemas import Moment, PendingView
+from app.agents.salon.booking.lifecycle import (
+    prepare_proposal as prepare_booking_proposal,
+)
+from app.agents.salon.guard.templates import button_reply
+from app.agents.salon.orchestrator.decide import apply_decision, decide_and_advance
+from app.agents.salon.shared.context import SnapshotHolder
+from app.agents.salon.shared.schemas import Moment, PendingOutcome, PendingView
 from app.agents.salon.turn.ledger import TurnLedger
 from app.core.clock import TZ, now_utc, to_local
 from app.core.vi_format import format_vi_datetime
+from app.services.appointment import AppointmentService
 from app.services.auth import AuthService
 from app.services.proposal import PROPOSAL_MAX_AGE_MINUTES, ProposalService
 from tests.proposal_fixtures import prepare_proposal
+from tests.salon.subagents import default_hours, seed_services
 
 
 async def a_user(db, phone="0912345678", name="Chị Lan"):
@@ -44,13 +50,13 @@ def _pending_view(proposal) -> PendingView:
     )
 
 
-async def _turn(db, *, asked_at=None, thread_id="main"):
+async def _turn(db, *, asked_at=None, thread_id="main", user_id="unused", kind="typed"):
     """Mở một lượt ledger cho `apply_decision` ghi quyết định vào."""
     ledger = TurnLedger(db)
     turn_id = str(uuid.uuid4())
     asked_at = asked_at or now_utc()
     await ledger.start(
-        turn_id=turn_id, user_id="unused", thread_id=thread_id, asked_at=asked_at, kind="typed",
+        turn_id=turn_id, user_id=user_id, thread_id=thread_id, asked_at=asked_at, kind=kind,
     )
     return ledger, turn_id, asked_at
 
@@ -59,80 +65,6 @@ def later(asked_at=None):
     """Mốc của LƯỢT SAU (approve chỉ hợp lệ ở lượt sau lượt đề xuất)."""
     base = asked_at or now_utc()
     return base + timedelta(seconds=5)
-
-
-# ---------------------------------------------------------------------------
-# veto()
-# ---------------------------------------------------------------------------
-
-
-@pytest.mark.parametrize(
-    "label, question, pending_hour, protected_hours, expected_label, expected_extra",
-    [
-        # approve + giờ khác đề xuất (9h) -> change
-        ("approve", "thôi đổi qua 3 giờ chiều đi", 9, (), "change", {"reason": "other_time"}),
-        # approve + giờ nêu lại trùng một mốc trong protected -> giữ approve
-        ("approve", "ừ 2 giờ chiều đi", 9, (14,), "approve", {}),
-        # change + nhắc lại ĐÚNG giờ đề xuất (9h) -> từ chối same_time_as_pending
-        ("change", "ừ đúng rồi 9 giờ sáng đó", 9, (), "change",
-         {"reject_code": "same_time_as_pending"}),
-        # reject -> giữ nguyên (không đụng tới)
-        ("reject", "thôi khỏi", 9, (), "reject", {}),
-        # Review round 1 #1: buổi CÓ dấu ("tối") từ scan_times phải tra đúng
-        # trong _to_24h (chỉ nhận khoá KHÔNG dấu) — "9 giờ tối" (21h) khác hẳn
-        # đề xuất 9h sáng, không được lọt qua thành approve.
-        ("approve", "ok 9 giờ tối", 9, (), "change", {"reason": "other_time"}),
-        ("approve", "ừ 3 giờ sáng nhé", 15, (), "change", {"reason": "other_time"}),
-        # Nói "tối" mà KHÔNG trùng giờ đề xuất (9h sáng) -> vẫn là "change",
-        # không bị hạ xuống từ chối same_time_as_pending.
-        ("change", "đổi sang 9 giờ tối nha", 9, (), "change", {"reject_code": None}),
-        # Review round 1 #2: mỗi giờ khách nêu xét riêng — một giờ khớp đề
-        # xuất, giờ kia khớp một lịch đang `protected` -> vẫn giữ approve.
-        ("approve", "ừ 9 giờ nhé, còn lịch 2 giờ để sau", 9, (14,), "approve", {}),
-        ("approve", "ừ, lịch 2 giờ với 4 giờ để sau", 9, (14, 16), "approve", {}),
-    ],
-)
-def test_veto_table(label, question, pending_hour, protected_hours, expected_label, expected_extra):
-    now = datetime(2026, 11, 10, 8, 0, tzinfo=TZ)
-    pending_at = datetime(2026, 11, 10, pending_hour, 0, tzinfo=TZ)
-    pending = PendingView(
-        id="p1", kind="book", at=_moment(pending_at),
-        expires_at=now + timedelta(minutes=10), target_id=None, service_ids=[], unclear_count=0,
-    )
-    protected = [pending_at.replace(hour=h) for h in protected_hours]
-
-    result = veto(label, None, question, pending, now, protected=protected)
-
-    assert result.label == expected_label
-    for key, value in expected_extra.items():
-        assert getattr(result, key) == value
-
-
-def test_veto_approve_with_relative_free_aside_is_unclear():
-    now = datetime(2026, 11, 10, 8, 0, tzinfo=TZ)
-    pending_at = datetime(2026, 11, 10, 9, 0, tzinfo=TZ)
-    pending = PendingView(
-        id="p1", kind="book", at=_moment(pending_at),
-        expires_at=now + timedelta(minutes=10), target_id=None, service_ids=[], unclear_count=0,
-    )
-
-    result = veto("approve", "relative_free", "chiều nay rảnh thì đặt luôn", pending, now)
-
-    assert result == Veto(label="unclear", reason="relative_free")
-
-
-@pytest.mark.parametrize("aside", ["defer_only", "defer_with_request"])
-def test_veto_approve_with_defer_aside_is_none(aside):
-    now = datetime(2026, 11, 10, 8, 0, tzinfo=TZ)
-    pending_at = datetime(2026, 11, 10, 9, 0, tzinfo=TZ)
-    pending = PendingView(
-        id="p1", kind="book", at=_moment(pending_at),
-        expires_at=now + timedelta(minutes=10), target_id=None, service_ids=[], unclear_count=0,
-    )
-
-    result = veto("approve", aside, "để sau tính", pending, now)
-
-    assert result == Veto(label="none", reason="defer")
 
 
 # ---------------------------------------------------------------------------
@@ -220,27 +152,6 @@ async def test_expired_pending_is_not_approvable(test_db, monkeypatch):
     assert await test_db["appointments"].count_documents({}) == 0
 
 
-async def test_unclear_twice_rejects(test_db):
-    user = await a_user(test_db)
-    proposal = await prepare_proposal(test_db, user, "book", tomorrow_at(15), thread_id="main")
-    pending = _pending_view(proposal)
-    ledger1, turn1, asked_at1 = await _turn(test_db)
-
-    first = await apply_decision(
-        test_db, user, thread_id="main", pending=pending, label="unclear", turn_id=turn1,
-        asked_at=asked_at1, ledger=ledger1,
-    )
-    assert first.outcome == "clarify"
-
-    ledger2, turn2, asked_at2 = await _turn(test_db, asked_at=asked_at1 + timedelta(seconds=1))
-    second = await apply_decision(
-        test_db, user, thread_id="main", pending=pending, label="unclear", turn_id=turn2,
-        asked_at=asked_at2, ledger=ledger2,
-    )
-    assert second.outcome == "rejected"
-    assert (await test_db["proposals"].find_one({"_id": proposal.id}))["status"] == "rejected"
-
-
 async def test_reject_closes_proposal_and_records_rejected(test_db):
     user = await a_user(test_db)
     proposal = await prepare_proposal(test_db, user, "book", tomorrow_at(15), thread_id="main")
@@ -295,21 +206,6 @@ async def test_reject_after_already_approved_elsewhere_reports_the_true_state(te
     assert (await test_db["proposals"].find_one({"_id": proposal.id}))["status"] == "approved"
     record = await ledger.record(turn_id)
     assert record.decision.outcome == "approved"
-
-
-async def test_none_keeps_pending(test_db):
-    user = await a_user(test_db)
-    proposal = await prepare_proposal(test_db, user, "book", tomorrow_at(15), thread_id="main")
-    pending = _pending_view(proposal)
-    ledger, turn_id, asked_at = await _turn(test_db)
-
-    outcome = await apply_decision(
-        test_db, user, thread_id="main", pending=pending, label="none", turn_id=turn_id,
-        asked_at=asked_at, ledger=ledger,
-    )
-
-    assert outcome.outcome == "kept"
-    assert (await test_db["proposals"].find_one({"_id": proposal.id}))["status"] == "pending"
 
 
 async def test_approve_sends_deferred_notices_after_commit(test_db, monkeypatch):
@@ -436,7 +332,7 @@ async def test_threads_approving_the_same_users_slot_have_one_winner(test_db, co
     assert (await test_db.appointments.find_one())["duration_minutes"] == 90
 
 
-@pytest.mark.parametrize("label", ["none", "approve", "reject", "change", "unclear"])
+@pytest.mark.parametrize("label", ["approve", "reject", "change"])
 async def test_decision_does_not_resolve_another_threads_proposal(test_db, label):
     user = await a_user(test_db)
     proposal = await prepare_proposal(test_db, user, "book", tomorrow_at(15), thread_id="a")
@@ -447,3 +343,81 @@ async def test_decision_does_not_resolve_another_threads_proposal(test_db, label
     assert await test_db.proposals.count_documents({"_id": proposal.id, "status": "pending",
                                                     "unclear_count": 0}) == 1
     assert await test_db.appointments.count_documents({}) == 0
+
+
+async def test_decide_and_advance_persists_promotion_failures_for_replay(test_db):
+    await default_hours(test_db)
+    await seed_services(test_db)
+    user = await a_user(test_db)
+    appts = AppointmentService(test_db)
+    a_block = await appts.create(user, tomorrow_at(10), None, service_ids=["blk-45"])
+    a_move = await appts.create(user, tomorrow_at(14), None, service_ids=["blk-45"])
+    asked_at = now_utc() + timedelta(seconds=1)
+    holder = SnapshotHolder(test_db, user, asked_at=asked_at, thread_id="main")
+
+    def _req(name: str, kind: str, *, hour: int | None, target) -> dict:
+        at = tomorrow_at(hour) if hour is not None else None
+        return {
+            "intent_id": name,
+            "kind": kind,
+            "service_ids": [] if kind in {"move", "cancel"} else ["blk-45"],
+            "service_wanted": kind == "book",
+            "day": {"iso": tomorrow_at(10).date().isoformat(), "spoken": "ngày mai"},
+            "held": {"iso": to_local(at).isoformat(), "spoken": format_vi_datetime(at)} if at else None,
+            "target_id": str(target.id),
+            "previous_at": {"iso": to_local(target.start_at).isoformat(), "spoken": format_vi_datetime(target.start_at)},
+            "asks": [],
+            "opened_turn_id": "t-prop",
+            "progress_turn_id": "t-prop",
+            "expires_at": (asked_at + timedelta(minutes=30)).isoformat(),
+        }
+
+    intent = {
+        **_req("can-1", "cancel", hour=None, target=a_block),
+        "next_requests": [_req("mv-dep", "move", hour=10, target=a_move)],
+        "status": "collecting",
+        "blocked_by_proposal_id": None,
+    }
+    parked = (
+        await prepare_booking_proposal(
+            intent, db=test_db, user=user, thread_id="main", holder=holder, asked_at=asked_at,
+        )
+    )["booking_intent"]
+    pid = parked["blocked_by_proposal_id"]
+    ledger, turn_id, dec_at = await _turn(
+        test_db, asked_at=asked_at + timedelta(seconds=5), thread_id="main", user_id=str(user.id), kind="button",
+    )
+
+    patch = await decide_and_advance(
+        {"booking_intent": parked},
+        proposal_id=pid,
+        label="reject",
+        change=None,
+        db=test_db,
+        user=user,
+        thread_id="main",
+        holder=holder,
+        asked_at=dec_at,
+        ledger=ledger,
+        turn_id=turn_id,
+    )
+
+    assert patch["booking_intent"] is None
+    assert len(patch["promotion_failures"]) == 1
+    assert patch["promotion_failures"][0]["reason"] == "slot_taken"
+    assert patch["promotion_failures"][0]["nearest"]
+    assert patch["pending_outcome"]["promotion_failures"] == patch["promotion_failures"]
+    assert patch["booking_control_result"]["decision"]["promotion_failures"] == patch["promotion_failures"]
+
+    saved = await ledger.decision_for_turn(user_id=str(user.id), thread_id="main", turn_id=turn_id)
+    assert saved is not None
+    assert len(saved.decision.promotion_failures) == 1
+    assert saved.decision.promotion_failures[0].reason == "slot_taken"
+
+    today = to_local(dec_at).date()
+    direct_reply = button_reply(
+        PendingOutcome.model_validate(patch["pending_outcome"]), address="chị Lan", shop_phone=None, today=today,
+    )
+    replayed_reply = button_reply(saved.decision, address="chị Lan", shop_phone=None, today=today)
+    assert direct_reply == replayed_reply
+    assert "chưa làm được" in replayed_reply and "còn trống" in replayed_reply
