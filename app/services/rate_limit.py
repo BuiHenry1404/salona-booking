@@ -127,9 +127,10 @@ class RateLimitService:
 
         async def _undo(tx):
             nonlocal refunded
+            refunded = False
             res = await self.collection.delete_one({"key": key, "turn_id": turn_id}, session=tx)
-            if res.deleted_count:
-                refunded = True
+            refunded = res.deleted_count > 0
+            if refunded:
                 await self.db.salon_turns.update_one(
                     {"turn_id": turn_id},
                     {"$unset": {"quota_accepted": ""}},

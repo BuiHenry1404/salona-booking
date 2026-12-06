@@ -147,6 +147,10 @@ async def test_rate_limit_refund_and_promotion_failure_schema(test_db):
     assert await rl._count("chat:user:u1", 3600) == 0
     assert await rl.refund("chat:user:u1", turn_id="t-ref-1") is False
 
+    # Verify refund also unsets quota_accepted on salon_turns
+    turn_doc = await test_db.salon_turns.find_one({"turn_id": "t-ref-1"})
+    assert turn_doc is not None and "quota_accepted" not in turn_doc
+
     out = PendingOutcome(
         outcome="rejected",
         proposal_id="p1",
@@ -162,3 +166,42 @@ async def test_rate_limit_refund_and_promotion_failure_schema(test_db):
         ],
     )
     assert out.promotion_failures[0].reason == "slot_taken"
+
+
+@pytest.mark.asyncio
+async def test_rate_limit_refund_resets_flag_on_transaction_retry(test_db, monkeypatch):
+    rl = RateLimitService(test_db)
+    await test_db.salon_turns.insert_one({"turn_id": "t-retry-1"})
+    await rl.check_and_hit("chat:user:u2", limit=1, window_seconds=3600, turn_id="t-retry-1")
+
+    orig_start_session = test_db.client.start_session
+
+    class _RetrySession:
+        def __init__(self, inner):
+            self._inner = inner
+
+        async def __aenter__(self):
+            await self._inner.__aenter__()
+            return self
+
+        async def __aexit__(self, *args):
+            return await self._inner.__aexit__(*args)
+
+        async def with_transaction(self, callback):
+            # Simulate attempt 1 setting refunded=True, aborting, and another writer deleting first.
+            async def _aborted_attempt(tx):
+                await callback(tx)
+                raise RuntimeError("simulated abort before commit")
+
+            try:
+                await self._inner.with_transaction(_aborted_attempt)
+            except RuntimeError:
+                pass
+            await test_db.rate_limits.delete_many({"key": "chat:user:u2", "turn_id": "t-retry-1"})
+            return await self._inner.with_transaction(callback)
+
+    async def _wrapped_start_session(*args, **kwargs):
+        return _RetrySession(await orig_start_session(*args, **kwargs))
+
+    monkeypatch.setattr(test_db.client, "start_session", _wrapped_start_session)
+    assert await rl.refund("chat:user:u2", turn_id="t-retry-1") is False
