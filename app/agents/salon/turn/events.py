@@ -27,6 +27,9 @@ TOOL_LABELS: dict[str, str] = {
     "appointment_task": "Đang xem lịch hẹn…",
     "shop_info_task": "Đang xem thông tin tiệm…",
     "service_task": "Đang xem dịch vụ và bảng giá…",
+    "propose_book": "Đang chuẩn bị đề xuất…",
+    "propose_move": "Đang chuẩn bị đề xuất…",
+    "propose_cancel": "Đang chuẩn bị đề xuất…",
     # dùng chung
     "parse_time": "Đang xem lịch…",
     # agent Đặt lịch

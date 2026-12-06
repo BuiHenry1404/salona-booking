@@ -68,18 +68,6 @@ class SubagentResult(BaseModel):
         return self
 
 
-# Transitional type aliases kept until orchestrator/tools.py removes them in Task 5/6.
-AppointmentAction = Literal[
-    "check_availability",
-    "validate_book",
-    "validate_move",
-    "resolve_cancel",
-    "list_appointments",
-]
-ServicePurpose = Literal["catalog", "cancel_target", "move_target"]
-OperationId = Literal["op1", "op2", "op3"]
-
-
 @dataclass
 class RunContext:
     db: AsyncIOMotorDatabase
@@ -240,7 +228,6 @@ async def run_subagent(
     known_day: date | None = None,
     snapshot: TurnSnapshot | None = None,
     retime_revision: dict | None = None,
-    **_deprecated: Any,
 ) -> ToolMessage:
     context = runtime.context
     reference_datetime = to_local(context.asked_at)

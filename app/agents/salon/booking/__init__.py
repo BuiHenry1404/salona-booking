@@ -1,17 +1,13 @@
-"""Booking state and structured response contracts."""
+"""Booking state and proposal resume contracts."""
 
 from app.agents.salon.booking.contracts import (
-    BookingDecisionDict,
-    BookingMutationDict,
     ProposalInterruptResume,
     QueuedBookingRequest,
-    TurnOutcomeDict,
+    RetimeRevision,
 )
 
 __all__ = [
-    "BookingDecisionDict",
-    "BookingMutationDict",
     "ProposalInterruptResume",
     "QueuedBookingRequest",
-    "TurnOutcomeDict",
+    "RetimeRevision",
 ]

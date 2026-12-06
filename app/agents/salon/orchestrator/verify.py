@@ -21,10 +21,6 @@ from pydantic import BaseModel, Field
 from app.agents.llm import build_chat_model
 from app.agents.salon.booking.lifecycle import evaluate_option_b_drop_notice
 from app.agents.salon.guard.templates import card_fallback_reply
-from app.agents.salon.orchestrator.middleware.budget import (
-    consume_llm_budget,
-    has_llm_budget,
-)
 from app.agents.salon.orchestrator.state import SalonContext, SalonGraphState
 from app.agents.salon.shared.artifacts import (
     VERIFY_HINT_MARK,
@@ -366,6 +362,8 @@ async def verify_reply_truth(
     payload = f"DB_STATE:\n{json.dumps(db_state, ensure_ascii=False)}\n\nBOT_REPLY:\n{reply}"
 
     try:
+        from app.agents.salon.orchestrator.middleware.budget import consume_llm_budget
+
         await consume_llm_budget(db, user_id)
         llm = model or build_chat_model(tags=["verifier"], streaming=False, max_retries=0, timeout=8)
         structured = llm.with_structured_output(TruthVerdict)
@@ -503,6 +501,8 @@ def build_verify_reply_node(
 
         # Step 3: Retry once (verify_retries == 0) OR fail-closed fallback OR pass with drop notices
         if codes:
+            from app.agents.salon.orchestrator.middleware.budget import has_llm_budget
+
             can_retry = (
                 not infra_failed
                 and state.get("verify_retries", 0) == 0

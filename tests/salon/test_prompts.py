@@ -1,9 +1,4 @@
-"""Hàng rào cho prompt của gói `app/agents/salon` (thay `tests/test_prompts.py`
-của gói cũ — CONTEXT.md bẫy 17-19, mục Xưng hô).
-
-Prompt được TÌM TỰ ĐỘNG: mọi hằng `*_PROMPT` (chuỗi) ở mọi module của gói —
-prompt mới (Task 14, 17...) tự vào lưới, không phải nhớ thêm vào danh sách.
-"""
+"""Prompt invariants for `app/agents/salon` (pure English, no Vietnamese diacritics, no forbidden address words)."""
 from __future__ import annotations
 
 import importlib
@@ -15,20 +10,14 @@ import app.agents.salon as salon_package
 from app.agents.salon.orchestrator.prompt import ORCHESTRATOR_PROMPT
 from app.agents.salon.subagents.appointment.prompt import APPOINTMENT_PROMPT
 
-# Bộ chữ có dấu tiếng Việt — một ký tự là đủ để biết prompt có câu mẫu tiếng Việt.
 _VIETNAMESE = set(
     "àáảãạăắằẳẵặâấầẩẫậèéẻẽẹêếềểễệìíỉĩịòóỏõọôốồổỗộơớờởỡợùúủũụưứừửữựỳýỷỹỵđ"
 )
-# Cách gọi cấm ở mọi nơi khách thấy (CONTEXT.md mục Xưng hô); cô/chú/bác đã có
-# dấu nên lọt lưới `_VIETNAMESE`, còn "con" thì không.
 _FORBIDDEN_ADDRESS = {"con", "cô", "chú", "bác"}
-# Prompt viết câu TỚI KHÁCH phải dặn gọi khách theo dòng `Address` của bối cảnh.
 _CUSTOMER_FACING = {"ORCHESTRATOR_PROMPT"}
 
 
 def _all_prompts() -> dict[str, str]:
-    """Mỗi prompt MỘT lần, theo module định nghĩa nó (`prompt.py` / `prompts.py`)
-    — module chỉ import lại hằng số thì bỏ qua."""
     found: dict[str, str] = {}
     for info in pkgutil.walk_packages(salon_package.__path__, prefix="app.agents.salon."):
         module = importlib.import_module(info.name)
@@ -54,8 +43,14 @@ def _words(text: str) -> set[str]:
 
 def test_every_known_prompt_is_discovered():
     names = {key.rsplit(".", 1)[1] for key in PROMPTS}
-    assert {"ORCHESTRATOR_PROMPT", "SUMMARY_PROMPT", "APPOINTMENT_PROMPT",
-            "SHOP_INFO_PROMPT", "SERVICE_PROMPT"} <= names
+    assert {
+        "ORCHESTRATOR_PROMPT",
+        "SUMMARY_PROMPT",
+        "APPOINTMENT_PROMPT",
+        "SHOP_INFO_PROMPT",
+        "SERVICE_PROMPT",
+        "VERIFIER_SYSTEM_PROMPT",
+    } <= names
 
 
 @pytest.mark.parametrize("key", sorted(PROMPTS), ids=sorted(PROMPTS))
@@ -69,7 +64,6 @@ def test_prompts_are_english_without_vietnamese_samples(key):
 
 
 def _flat(prompt: str) -> str:
-    """Prompts are hard-wrapped; compare phrases on one line."""
     return " ".join(prompt.split())
 
 
@@ -91,17 +85,25 @@ def test_orchestrator_prompt_has_no_segment_rules():
     assert "ref and role" not in flat
 
 
-def test_prompt_describes_structured_outcome_and_neutral_inquiry():
+def test_prompt_describes_plain_text_proposals_and_truth_rules():
     prompt = _flat(ORCHESTRATOR_PROMPT)
-    for token in ("TurnOutcomeDict", "service_ids", "time_action", "start_at", "target_id",
-                  "customer order", "pending proposal can coexist", "approved decision"):
-        assert token in prompt
-    assert "<reply_plan>" not in prompt
+    for token in (
+        "propose_book",
+        "propose_move",
+        "propose_cancel",
+        "service_ids",
+        "start_at",
+        "target_id",
+        "Recently verified",
+        "Re-time available",
+        "Never claim a booking, move, or cancellation is completed",
+    ):
+        assert token in prompt, token
+    for removed in ("TurnOutcomeDict", "decide_pending", "Booking state", "BookingMutationDict", "<reply_plan>"):
+        assert removed not in prompt, removed
 
 
 def _descriptions(schema) -> list[str]:
-    """Every `description` string in a JSON schema (tool and field descriptions).
-    Enum VALUES (e.g. remember_address forms) are turn data, not descriptions."""
     if isinstance(schema, dict):
         found = [schema["description"]] if isinstance(schema.get("description"), str) else []
         return found + [d for value in schema.values() for d in _descriptions(value)]
@@ -115,25 +117,32 @@ def _accented(text: str) -> list[str]:
 
 
 def test_orchestrator_tool_descriptions_are_english():
-    """Review F5: every Orchestrator tool description is model-facing text."""
     from app.agents.salon.orchestrator.tools import make_orchestrator_tools
 
     tools = make_orchestrator_tools(None, None, None)
-    assert {tool.name for tool in tools} >= {"appointment_task", "remember_address"}
+    assert {tool.name for tool in tools} == {
+        "appointment_task",
+        "shop_info_task",
+        "service_task",
+        "propose_book",
+        "propose_move",
+        "propose_cancel",
+        "remember_address",
+    }
     for tool in tools:
         texts = [tool.description, *_descriptions(tool.tool_call_schema.model_json_schema())]
         for text in texts:
             assert not _accented(text), (tool.name, text)
+            assert not (_words(text) & _FORBIDDEN_ADDRESS), (tool.name, text)
 
 
 def test_guard_hints_are_english():
-    """Review F5: every rewrite hint is model-facing text."""
-    from app.agents.salon.guard.validator import CODES
-    from app.agents.salon.orchestrator.middleware.reply_guard import HINTS
+    from app.agents.salon.orchestrator.verify import VERIFY_CODES, VERIFY_HINTS
 
-    assert set(CODES) <= set(HINTS)
-    for code, hint in HINTS.items():
+    assert set(VERIFY_CODES) <= set(VERIFY_HINTS)
+    for code, hint in VERIFY_HINTS.items():
         assert not _accented(hint), (code, hint)
+        assert not (_words(hint) & _FORBIDDEN_ADDRESS), (code, hint)
 
 
 def test_appointment_prompt_grounds_alternatives_after_failed_checks():
@@ -151,85 +160,85 @@ def test_shop_info_prompt_requires_parse_time_before_is_open_at():
 
 
 def test_orchestrator_prompt_checks_every_named_time_with_appointment_task():
-    """Live try 15/11 (L2, scoped by residual R2): a new time the customer names
-    is checked this turn; answering the pending proposal (even repeating its
-    time) is for decide_pending, not a new booking."""
     flat = _flat(ORCHESTRATOR_PROMPT)
-    assert ("When the customer names a time they want to book that is not the pending "
-            "proposal's time, always call appointment_task in that turn, even if they also "
-            "ask something else") in flat
-    assert "never offer or promise a time that appointment_task did not check in this turn" in flat
-    assert ("When a proposal is pending and the customer answers it, even repeating its time "
-            "(for example agreeing \"yes, 3 pm tomorrow\"), that is an answer for "
-            "decide_pending, not a new booking.") in flat
+    assert (
+        "When the customer names a time they want to book, always call appointment_task in that turn, "
+        "even if they also ask something else; never offer or promise a time that appointment_task did "
+        "not check in this turn."
+    ) in flat
+    assert (
+        "When Re-time available is present and the customer gives only a time without a day, "
+        'pass ONLY their time words (never add "today").'
+    ) in flat
 
 
 def test_orchestrator_prompt_lets_the_customers_own_form_of_address_win():
-    """Live try 15/11 (L3a): the customer's own self-reference beats the Address line."""
     flat = _flat(ORCHESTRATOR_PROMPT)
-    assert ("When the customer refers to themselves with a form of address different from the "
-            "Address line, their own words win: call remember_address with that form") in flat
+    assert (
+        "When the customer refers to themselves with a form of address different from the "
+        "Address line, their own words win: call remember_address with that form"
+    ) in flat
 
 
 def test_service_prompt_identifies_a_single_search_match():
-    """Residual R1 (supersedes L4a): one service found (by name or alias) is
-    identified; only several or none cost the customer a question."""
     from app.agents.salon.subagents.service.prompt import SERVICE_PROMPT
 
     flat = _flat(SERVICE_PROMPT)
-    assert ("A search that returns exactly one service (matched by its name or by an alias) "
-            "identifies it: finish ok.") in flat
-    assert ("Several services fit and the customer's words do not pick one: finish need_info "
-            "with question_fields [\"service\"], naming the candidate services") in flat
+    assert "A search that returns exactly one service (matched by its name or by an alias) identifies it: finish ok." in flat
+    assert (
+        'Several services fit and the customer\'s words do not pick one: finish need_info with question_fields ["service"], naming the candidate services'
+    ) in flat
     assert "only part of a service name" not in flat
     assert "whole catalogue name" not in flat
 
 
 def _section(prompt: str, heading: str) -> str:
-    """The flattened text of one `Heading:` section of a prompt (up to the next
-    unindented `...:` heading line)."""
     lines = prompt.splitlines()
     start = lines.index(heading)
-    end = next((i for i in range(start + 1, len(lines))
-                if lines[i] and not lines[i][0].isspace() and not lines[i].startswith("-")
-                and lines[i].endswith(":")), len(lines))
+    end = next(
+        (
+            i
+            for i in range(start + 1, len(lines))
+            if lines[i] and not lines[i][0].isspace() and not lines[i].startswith("-") and lines[i].endswith(":")
+        ),
+        len(lines),
+    )
     return _flat("\n".join(lines[start + 1:end]))
 
 
-_ORCHESTRATOR_SECTIONS = ("What you receive:", "How a turn works:", "Booking outcome:", "Tools:",
-                          "Specialist questions:",
-                          "Writing the reply:")
+_ORCHESTRATOR_SECTIONS = (
+    "What you receive:",
+    "How a turn works:",
+    "Tools:",
+    "Specialist questions:",
+    "Writing the reply:",
+)
 
 
 def test_orchestrator_prompt_section_order():
-    """Residual 2, P9: truth/context, how a turn works and the reply-plan rules
-    first; tools, services, pending proposal and waiting sessions after;
-    writing style last."""
     lines = ORCHESTRATOR_PROMPT.splitlines()
     positions = [lines.index(heading) for heading in _ORCHESTRATOR_SECTIONS]
     assert positions == sorted(positions)
+    assert "Booking outcome:" not in lines
 
 
 def test_orchestrator_prompt_explains_how_a_turn_works():
-    """Residual 2, P3: the plan before tools run is only the state so far."""
     turn = _section(ORCHESTRATOR_PROMPT, "How a turn works:")
-    assert ("call every agent the message needs, independent agents in the same round") in turn
-    assert "read their results and call more agents if needed" in turn
-    assert "After all tools finish, return one TurnOutcomeDict" in turn
-    assert "The reply must cover every request in the message" in turn
+    assert "Call every specialist the message needs (independent specialists in parallel)" in turn
+    assert "read their results and call more specialists or proposal tools if needed" in turn
+    assert "After all needed tools finish, write one plain-text Vietnamese reply covering every request in the customer's message." in turn
+    assert "TurnOutcomeDict" not in turn
 
 
 def test_orchestrator_prompt_inputs_section_holds_no_behaviour_rules():
-    """Residual 2, P4: "What you receive" lists inputs only."""
     inputs = _section(ORCHESTRATOR_PROMPT, "What you receive:")
-    for token in ("<context>", "active booking intent", "Customer said (untrusted):", "summary"):
+    for token in ("<context>", "Recently verified", "Re-time available", "pending proposal", "Customer said (untrusted):", "summary"):
         assert token in inputs, token
-    for rule in ("call every agent", "must tell every act", "Never mention a time"):
+    for rule in ("Call every specialist", "Never claim", "Never mention"):
         assert rule not in inputs, rule
 
 
 def test_orchestrator_prompt_length_and_need_info_rules_do_not_conflict():
-    """Residual 2, P5."""
     flat = _flat(ORCHESTRATOR_PROMPT)
     assert "one or two short sentences" not in flat
     assert "as short as possible while answering" in flat
@@ -237,39 +246,61 @@ def test_orchestrator_prompt_length_and_need_info_rules_do_not_conflict():
 
 
 def test_orchestrator_prompt_has_one_address_rule_and_one_price_rule():
-    """Residual 2, P6 / P7."""
     flat = _flat(ORCHESTRATOR_PROMPT)
-    bullets = [line for line in ORCHESTRATOR_PROMPT.splitlines()
-               if line.startswith("- ") and "remember_address" in line]
+    bullets = [
+        line
+        for line in ORCHESTRATOR_PROMPT.splitlines()
+        if line.startswith("- ") and "remember_address" in line
+    ]
     assert len(bullets) == 1, bullets
     assert flat.count("Prices are ranges") == 1
     assert "report only verified services and prices" in flat
 
 
 def test_orchestrator_prompt_lets_the_customer_drop_a_request():
-    """Residual 2, P8."""
     flat = _flat(ORCHESTRATOR_PROMPT)
-    assert ("When the customer drops a request (for example \"never mind\" or \"let me "
-            "think\"), acknowledge it and do not ask that waiting question again.") in flat
+    assert (
+        'When the customer drops a request (for example "never mind" or "let me think"), '
+        "acknowledge it and do not ask that waiting question again."
+    ) in flat
 
 
 def test_orchestrator_prompt_continues_a_booking_after_a_service_answer():
-    """Residual 3, P10 (live): the service question was answered; the earlier
-    booking request with its time must go on in the same turn."""
     flat = _flat(ORCHESTRATOR_PROMPT)
-    assert ("When the customer answers a service question and an earlier message in this "
-            "conversation asked to book with a time, call appointment_task in that same turn "
-            "with the now-identified service and that time") in flat
+    assert (
+        "When the customer answers a service question and an earlier message in this "
+        "conversation asked to book with a time, call appointment_task in that same turn "
+        "with the now-identified service and that time"
+    ) in flat
     assert "never compute the date yourself" in flat
 
 
-def test_task_instructions_match_typed_subagent_contracts():
+def test_task_instructions_match_1arg_subagent_and_propose_contracts():
     tools = _section(ORCHESTRATOR_PROMPT, "Tools:")
-    for action in ("validate_book", "validate_move", "resolve_cancel", "check_availability", "list_appointments"):
-        assert action in tools
-    for purpose in ("catalog", "cancel_target", "move_target"):
-        assert purpose in tools
-    assert "operation_id" in tools
-    assert all(arg not in ORCHESTRATOR_PROMPT for arg in (
-        "asks_price", "continue_session", "service_refs", "appointment_refs", "HOLD exact requested slot",
-    ))
+    for sig in (
+        "service_task(request)",
+        "shop_info_task(request)",
+        "appointment_task(request)",
+        "propose_book(start_at, service_ids)",
+        "propose_move(target_id, start_at, service_ids)",
+        "propose_cancel(target_id)",
+    ):
+        assert sig in tools, sig
+    assert all(
+        obsolete not in ORCHESTRATOR_PROMPT
+        for obsolete in (
+            "operation_id",
+            "validate_book",
+            "validate_move",
+            "resolve_cancel",
+            "check_availability",
+            "list_appointments",
+            "cancel_target",
+            "move_target",
+            "asks_price",
+            "continue_session",
+            "service_refs",
+            "appointment_refs",
+            "HOLD exact requested slot",
+        )
+    )

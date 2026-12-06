@@ -1,15 +1,7 @@
-"""TDD cho tool của Orchestrator và luật kiểm tool call (Task 11, spec §3.1,
-§3.3, §4.1; docs/architech-agent.md luật 3, 4, 6).
-
-- Schema bốn tool giao việc/quyết định CỐ ĐỊNH mọi lượt (prompt cache) — id
-  dịch vụ kiểm bằng code trong `ToolRulesMiddleware`, không bằng enum.
-- Bảng luật: gọi thẳng `awrap_tool_call` với `ToolCallRequest` dựng tay, một
-  dòng cho mỗi mã từ chối cộng các dòng "được phép".
-- `decide_pending` / `appointment_task`: chạy một `create_agent` nhỏ với model
-  `scripted` (không Azure) và Mongo thật.
-"""
+"""TDD for Orchestrator tools and ToolRulesMiddleware (Spec v1.14 §3.1, §3.2, §3.3)."""
 from __future__ import annotations
 
+import asyncio
 import json
 import uuid
 from datetime import timedelta
@@ -23,19 +15,23 @@ from langgraph.prebuilt.tool_node import ToolCallRequest
 
 from app.agents.salon.orchestrator.middleware.tool_rules import ToolRulesMiddleware
 from app.agents.salon.orchestrator.state import SalonContext, SalonState
-from app.agents.salon.orchestrator.tools import CONTROL_TOOLS, make_orchestrator_tools
+from app.agents.salon.orchestrator.tools import (
+    CONTROL_TOOLS,
+    make_orchestrator_tools,
+    resolve_known_day,
+)
+from app.agents.salon.shared.artifacts import VERIFY_HINT_MARK
 from app.agents.salon.shared.context import SnapshotHolder
-from app.agents.salon.turn.ledger import TurnLedger
 from app.core.clock import now_utc
 from app.repositories.user import UserRepository
 from app.services.appointment import AppointmentService
-from app.services.proposal import ProposalService
-from tests.fakes import scripted, tool_call
+from tests.fakes import scripted, tool_call, tool_calls
 from tests.proposal_fixtures import prepare_proposal
 from tests.salon.subagents import (
     a_user,
     default_hours,
     result,
+    seed_mock_catalogue,
     seed_services,
     tomorrow_at,
     use_model,
@@ -44,11 +40,16 @@ from tests.salon.subagents import (
 THREAD_ID = "thread-1"
 
 
-def _context(user, *, asked_at, turn_id="turn-1", question="") -> SalonContext:
-    return SalonContext(user_id=str(user.id), turn_id=turn_id, thread_id=THREAD_ID,
-                        asked_at=asked_at, question=question, preset=None)
-
-
+def _context(user, *, asked_at, turn_id="turn-1", question="", mark_protected=None) -> SalonContext:
+    return SalonContext(
+        user_id=str(user.id),
+        turn_id=turn_id,
+        thread_id=THREAD_ID,
+        asked_at=asked_at,
+        question=question,
+        preset=None,
+        mark_protected=mark_protected,
+    )
 
 
 async def _pending(db, user, *, hour=15, service_ids=None):
@@ -66,7 +67,7 @@ def _error_code(message: ToolMessage) -> str | None:
 
 
 # ---------------------------------------------------------------------------
-# Schema cố định
+# Fixed strict-safe schemas
 # ---------------------------------------------------------------------------
 
 
@@ -77,12 +78,10 @@ def _schemas(tools) -> list[dict]:
 async def test_orchestrator_tool_schemas_do_not_change_between_turns(test_db):
     await default_hours(test_db)
     await seed_services(test_db)
-    # Lượt A: khách có lịch sắp tới + đề xuất đang chờ + dịch vụ đã biết.
     busy = await a_user(test_db)
     await AppointmentService(test_db).create(busy, tomorrow_at(10), None, service_ids=["blk-60"])
     await _pending(test_db, busy, service_ids=["toc-nhuom"])
     holder_a = SnapshotHolder(test_db, busy, asked_at=now_utc(), thread_id=THREAD_ID)
-    # Lượt B: khách khác, không lịch, không đề xuất.
     quiet = await a_user(test_db, phone="0987654321", name="Chú Ba")
     holder_b = SnapshotHolder(test_db, quiet, asked_at=now_utc(), thread_id=THREAD_ID)
     snap_a, snap_b = await holder_a.current(), await holder_b.current()
@@ -92,72 +91,142 @@ async def test_orchestrator_tool_schemas_do_not_change_between_turns(test_db):
     tools_a = make_orchestrator_tools(test_db, busy, holder_a)
     tools_b = make_orchestrator_tools(test_db, quiet, holder_b)
 
-    dumped_a = json.dumps(_schemas(tools_a), sort_keys=True)
-    dumped_b = json.dumps(_schemas(tools_b), sort_keys=True)
-    assert dumped_a == dumped_b
+    assert json.dumps(_schemas(tools_a), sort_keys=True) == json.dumps(_schemas(tools_b), sort_keys=True)
     names = {tool.name for tool in tools_a}
-    assert names == {"appointment_task", "shop_info_task", "service_task", "decide_pending",
-                     "remember_address"}
-    assert names <= CONTROL_TOOLS
+    assert names == {
+        "appointment_task",
+        "shop_info_task",
+        "service_task",
+        "propose_book",
+        "propose_move",
+        "propose_cancel",
+        "remember_address",
+    }
+    assert names == CONTROL_TOOLS
     for schema in _schemas(tools_a):
         params = schema["function"]["parameters"]
-        # Strict-safe: mọi tham số bắt buộc, không giá trị mặc định, không enum id.
         assert set(params["required"]) == set(params["properties"])
         assert "default" not in json.dumps(params)
         assert "toc-nhuom" not in json.dumps(params)
 
 
 # ---------------------------------------------------------------------------
-# Bảng luật — gọi thẳng awrap_tool_call
+# ToolRulesMiddleware rule table
 # ---------------------------------------------------------------------------
 
-_APPT = {"action": "validate_book", "operation_id": "op1", "request": "Book tomorrow at 4pm"}
+_APPT = {"request": "Book tomorrow at 4pm"}
 _SHOP = {"request": "Is the shop open tomorrow at 9?"}
-_SVC = {"purpose": "catalog", "operation_id": "op1", "request": "Prices"}
-_DECIDE = {"label": "approve", "aside": None, "change": None, "reason": "customer agreed"}
+_SVC = {"request": "Gel polish prices"}
+_BOOK = {"start_at": "2026-11-30T15:00:00+07:00", "service_ids": ["nail-son-gel"]}
+_MOVE = {"target_id": "appt-1", "start_at": "2026-11-30T15:00:00+07:00", "service_ids": []}
+_CANCEL = {"target_id": "appt-1"}
 
-# (id, tool, args, setup, expected error_code hoặc None = được phép)
+
+def _hint(codes: list[str]) -> HumanMessage:
+    return HumanMessage("fix", additional_kwargs={VERIFY_HINT_MARK: codes})
+
+
+def _prop_tm(name: str = "propose_book", status: str = "refused", turn_id: str = "turn-1") -> ToolMessage:
+    return ToolMessage(
+        content="{}",
+        name=name,
+        tool_call_id=uuid.uuid4().hex,
+        status="success",
+        artifact={"turn_id": turn_id, "domain": "proposal", "status": status},
+    )
+
+
+# (id, tool, args, setup, expected error_code or None = allowed)
 _RULES = [
-    # 1 — tham số sai schema
-    ("bad_args_wrong_type", "appointment_task", {**_APPT, "continue_session": "yes"}, {}, "bad_args"),
-    ("bad_args_missing_key", "shop_info_task", {}, {}, "bad_args"),
-    ("bad_args_appt_missing_action", "appointment_task", {"operation_id": "op1", "request": "Book tomorrow at 4pm"}, {}, "bad_args"),
-    ("bad_args_appt_invalid_action", "appointment_task", {**_APPT, "action": "bad"}, {}, "bad_args"),
-    ("bad_args_appt_missing_op", "appointment_task", {"action": "validate_book", "request": "Book tomorrow at 4pm"}, {}, "bad_args"),
-    ("bad_args_svc_missing_purpose", "service_task", {"operation_id": "op1", "request": "Prices"}, {}, "bad_args"),
-    ("bad_args_svc_missing_op", "service_task", {"purpose": "catalog", "request": "Prices"}, {}, "bad_args"),
-    ("bad_args_extra_key", "decide_pending", {**_DECIDE, "extra": 1}, {"pending": True}, "bad_args"),
-    ("bad_args_bad_label", "decide_pending", {**_DECIDE, "label": "yes"}, {"pending": True},
-     "bad_args"),
-    ("reject_service_ids", "appointment_task", {**_APPT, "service_ids": []}, {}, "bad_args"),
-    ("reject_session", "shop_info_task", {**_SHOP, "continue_session": True}, {}, "bad_args"),
-    ("reject_price_flag", "service_task", {**_SVC, "asks_price": True}, {}, "bad_args"),
+    # 1 — schema validation & request content rules
+    ("bad_args_extra_key_appt", "appointment_task", {**_APPT, "action": "validate_book"}, {}, "bad_args"),
+    ("bad_args_missing_key_shop", "shop_info_task", {}, {}, "bad_args"),
+    ("bad_args_extra_key_svc", "service_task", {**_SVC, "purpose": "catalog"}, {}, "bad_args"),
+    ("bad_args_extra_key_book", "propose_book", {**_BOOK, "extra": 1}, {}, "bad_args"),
+    ("bad_args_missing_service_ids", "propose_book", {"start_at": "2026-11-30T15:00:00+07:00"}, {}, "bad_args"),
+    ("bad_args_wrong_type_sids", "propose_book", {"start_at": "2026-11-30T15:00:00+07:00", "service_ids": "gel"}, {}, "bad_args"),
+    ("bad_args_missing_target_move", "propose_move", {"start_at": "2026-11-30T15:00:00+07:00", "service_ids": []}, {}, "bad_args"),
+    ("bad_args_missing_target_cancel", "propose_cancel", {}, {}, "bad_args"),
+    ("blank_request_appt", "appointment_task", {"request": "   "}, {}, "bad_args"),
+    ("blank_request_svc", "service_task", {"request": ""}, {}, "bad_args"),
+    ("iso_datetime_in_appt_request", "appointment_task", {"request": "Check 2026-11-30T15:00:00+07:00"}, {}, "bad_args"),
+    ("iso_date_in_shop_request", "shop_info_task", {"request": "Open on 2026-11-30?"}, {}, "bad_args"),
+    ("hhmmss_in_svc_request", "service_task", {"request": "Price at 15:00:00"}, {}, "bad_args"),
+    # 2 — valid calls
+    ("valid_appt", "appointment_task", _APPT, {}, None),
     ("valid_service", "service_task", _SVC, {}, None),
     ("valid_shop", "shop_info_task", _SHOP, {}, None),
-    ("blank_request", "appointment_task", {"action": "validate_book", "operation_id": "op1", "request": "   "}, {}, "bad_args"),
-    ("appointment_while_pending", "appointment_task", _APPT, {"pending": True}, None),
-    # 4 — decide_pending
-    ("no_pending", "decide_pending", _DECIDE, {}, "no_pending"),
-    ("already_decided", "decide_pending", _DECIDE,
-     {"pending": True, "state": {"pending_decided": True}}, "already_decided"),
-    ("decide_allowed", "decide_pending", _DECIDE, {"pending": True}, None),
-    ("decide_twice_in_round", "decide_pending", _DECIDE,
-     {"pending": True, "round": (["decide_pending", "decide_pending"], 1)}, "already_decided"),
-    # 6 — gọi lại agent đã failed tối đa một lần
-    ("retry_once_allowed", "shop_info_task", _SHOP, {"failures": ["shop_info"]},
-     None),
-    ("retry_exhausted", "shop_info_task", _SHOP,
-     {"failures": ["shop_info", "shop_info"]}, "retry_exhausted"),
-    ("other_agent_failed_twice", "appointment_task", _APPT,
-     {"failures": ["shop_info", "shop_info"]}, None),
-    # 7 — hai call cùng một agent con trong một vòng
-    ("same_agent_twice_in_round", "shop_info_task", _SHOP,
-     {"round": (["shop_info_task", "shop_info_task"], 1)}, "same_agent_twice_in_round"),
-    ("first_of_two_in_round", "shop_info_task", _SHOP,
-     {"round": (["shop_info_task", "shop_info_task"], 0)}, None),
-    ("two_agents_in_round", "shop_info_task", _SHOP,
-     {"round": (["appointment_task", "shop_info_task"], 1)}, None),
-
+    ("valid_propose_book", "propose_book", _BOOK, {}, None),
+    ("valid_propose_move", "propose_move", _MOVE, {}, None),
+    ("valid_propose_cancel", "propose_cancel", _CANCEL, {}, None),
+    # 3 — parallel calls to the SAME agent in the same AIMessage are ALLOWED
+    ("parallel_same_appt_allowed", "appointment_task", _APPT, {"round": (["appointment_task", "appointment_task"], 1)}, None),
+    ("parallel_same_shop_allowed", "shop_info_task", _SHOP, {"round": (["shop_info_task", "shop_info_task"], 1)}, None),
+    ("parallel_same_cancel_allowed", "propose_cancel", _CANCEL, {"round": (["propose_cancel", "propose_cancel"], 1)}, None),
+    # 4 — per-turn failure retry budget
+    ("retry_once_allowed", "shop_info_task", _SHOP, {"failures": ["shop_info"]}, None),
+    ("retry_exhausted", "shop_info_task", _SHOP, {"failures": ["shop_info", "shop_info"]}, "retry_exhausted"),
+    ("other_agent_failed_twice", "appointment_task", _APPT, {"failures": ["shop_info", "shop_info"]}, None),
+    # 5 — verify_retries >= 1 rules
+    (
+        "retry_blocks_specialist",
+        "appointment_task",
+        _APPT,
+        {"state": {"verify_retries": 1}, "extra_messages": [_hint(["claims_card_missing"])]},
+        "rewrite_tool_forbidden",
+    ),
+    (
+        "retry_blocks_propose_on_unrelated_hint",
+        "propose_book",
+        _BOOK,
+        {"state": {"verify_retries": 1}, "extra_messages": [_hint(["unknown_price"])]},
+        "rewrite_tool_forbidden",
+    ),
+    (
+        "retry_allows_propose_book_on_card_missing",
+        "propose_book",
+        _BOOK,
+        {"state": {"verify_retries": 1}, "extra_messages": [_hint(["claims_card_missing"])]},
+        None,
+    ),
+    (
+        "retry_allows_propose_cancel_on_claims_completed",
+        "propose_cancel",
+        _CANCEL,
+        {"state": {"verify_retries": 1}, "extra_messages": [_hint(["claims_completed"])]},
+        None,
+    ),
+    (
+        "retry_allows_second_propose_in_same_round",
+        "propose_move",
+        _MOVE,
+        {
+            "state": {"verify_retries": 1},
+            "extra_messages": [_hint(["claims_card_missing"])],
+            "round": (["propose_cancel", "propose_move"], 1),
+        },
+        None,
+    ),
+    (
+        "retry_blocks_second_round_propose_after_post_hint_tool_message",
+        "propose_book",
+        _BOOK,
+        {
+            "state": {"verify_retries": 1},
+            "extra_messages": [_hint(["claims_card_missing"]), _prop_tm("propose_book", "refused")],
+        },
+        "rewrite_tool_forbidden",
+    ),
+    (
+        "retry_blocks_propose_when_turn_already_has_proposed_card",
+        "propose_book",
+        _BOOK,
+        {
+            "state": {"verify_retries": 1},
+            "extra_messages": [_prop_tm("propose_book", "proposed"), _hint(["claims_completed"])],
+        },
+        "rewrite_tool_forbidden",
+    ),
 ]
 
 
@@ -166,9 +235,6 @@ async def _request(db, user, tool_name, args, setup) -> tuple[ToolCallRequest, S
     await seed_services(db)
     if setup.get("pending"):
         await _pending(db, user, service_ids=setup.get("pending_services"))
-    if "upcoming_services" in setup:
-        await AppointmentService(db).create(user, tomorrow_at(10), None,
-                                            service_ids=setup["upcoming_services"])
     asked_at = now_utc() + timedelta(seconds=5)
     holder = SnapshotHolder(db, user, asked_at=asked_at, thread_id=THREAD_ID)
     tools = {tool.name: tool for tool in make_orchestrator_tools(db, user, holder)}
@@ -177,18 +243,34 @@ async def _request(db, user, tool_name, args, setup) -> tuple[ToolCallRequest, S
     names, index = setup.get("round", ([tool_name], 0))
     calls = []
     for position, name in enumerate(names):
-        calls.append({"name": name, "args": args if position == index else {},
-                      "id": call_id if position == index else uuid.uuid4().hex,
-                      "type": "tool_call"})
-    state = {"messages": [HumanMessage("x"), AIMessage(content="", tool_calls=calls)],
-             **setup.get("state", {})}
+        calls.append({
+            "name": name,
+            "args": args if position == index else {},
+            "id": call_id if position == index else uuid.uuid4().hex,
+            "type": "tool_call",
+        })
+    messages = [HumanMessage("x"), *setup.get("extra_messages", ()), AIMessage(content="", tool_calls=calls)]
+    state = {"messages": messages, **setup.get("state", {})}
     for name in setup.get("failures", []):
-        state["messages"].insert(0, ToolMessage("failed", name=f"{name}_task", status="error",
-            tool_call_id=uuid.uuid4().hex, artifact={"turn_id": "turn-1"}))
-    runtime = ToolRuntime(state=state, context=_context(user, asked_at=asked_at), config={},
-                          stream_writer=lambda _: None, tool_call_id=call_id, store=None)
-    request = ToolCallRequest(tool_call=calls[index], tool=tools[tool_name], state=state,
-                              runtime=runtime)
+        state["messages"].insert(
+            0,
+            ToolMessage(
+                "failed",
+                name=f"{name}_task",
+                status="error",
+                tool_call_id=uuid.uuid4().hex,
+                artifact={"turn_id": "turn-1"},
+            ),
+        )
+    runtime = ToolRuntime(
+        state=state,
+        context=_context(user, asked_at=asked_at),
+        config={},
+        stream_writer=lambda _: None,
+        tool_call_id=call_id,
+        store=None,
+    )
+    request = ToolCallRequest(tool_call=calls[index], tool=tools[tool_name], state=state, runtime=runtime)
     return request, holder
 
 
@@ -198,12 +280,18 @@ class Handler:
 
     async def __call__(self, request):
         self.calls += 1
-        return ToolMessage(content="ran", tool_call_id=request.tool_call["id"],
-                           name=request.tool_call["name"])
+        return ToolMessage(
+            content="ran",
+            tool_call_id=request.tool_call["id"],
+            name=request.tool_call["name"],
+        )
 
 
-@pytest.mark.parametrize("tool_name, args, setup, expected",
-                         [row[1:] for row in _RULES], ids=[row[0] for row in _RULES])
+@pytest.mark.parametrize(
+    "tool_name, args, setup, expected",
+    [row[1:] for row in _RULES],
+    ids=[row[0] for row in _RULES],
+)
 async def test_tool_rules_table(test_db, tool_name, args, setup, expected):
     user = await a_user(test_db)
     request, holder = await _request(test_db, user, tool_name, args, setup)
@@ -223,6 +311,8 @@ async def test_tool_rules_table(test_db, tool_name, args, setup, expected):
     payload = json.loads(out.content)
     assert payload["error_code"] == expected
     assert payload["hint"]
+    if "iso" in request.tool_call.get("args", {}).get("request", "") or "2026-" in request.tool_call.get("args", {}).get("request", "") or "15:00:00" in request.tool_call.get("args", {}).get("request", ""):
+        assert "customer's own date and time words" in payload["hint"]
 
 
 async def test_unknown_tool_name_is_left_to_the_tool_node(test_db):
@@ -230,132 +320,137 @@ async def test_unknown_tool_name_is_left_to_the_tool_node(test_db):
     holder = SnapshotHolder(test_db, user, asked_at=now_utc(), thread_id=THREAD_ID)
     call = {"name": "create_appointment", "args": {"x": 1}, "id": "c1", "type": "tool_call"}
     state = {"messages": [AIMessage(content="", tool_calls=[call])]}
-    runtime = ToolRuntime(state=state, context=_context(user, asked_at=now_utc()), config={},
-                          stream_writer=lambda _: None, tool_call_id="c1", store=None)
+    runtime = ToolRuntime(
+        state=state,
+        context=_context(user, asked_at=now_utc()),
+        config={},
+        stream_writer=lambda _: None,
+        tool_call_id="c1",
+        store=None,
+    )
     handler = Handler()
 
     out = await ToolRulesMiddleware(holder).awrap_tool_call(
-        ToolCallRequest(tool_call=call, tool=None, state=state, runtime=runtime), handler,
+        ToolCallRequest(tool_call=call, tool=None, state=state, runtime=runtime),
+        handler,
     )
 
     assert handler.calls == 1
     assert out.content == "ran"
 
 
-# ---------------------------------------------------------------------------
-# Chạy qua create_agent — decide_pending / appointment_task
-# ---------------------------------------------------------------------------
+async def test_cancel_first_gate_orders_cancel_before_move_and_releases_on_refusal(test_db):
+    user = await a_user(test_db)
+    holder = SnapshotHolder(test_db, user, asked_at=now_utc(), thread_id=THREAD_ID)
+    tools = {tool.name: tool for tool in make_orchestrator_tools(test_db, user, holder)}
+    mw = ToolRulesMiddleware(holder)
+
+    # 1. Valid [propose_move, propose_cancel] in same AIMessage -> propose_cancel finishes BEFORE propose_move starts
+    move_id, cancel_id = "c-move", "c-cancel"
+    ai_calls = [
+        {"name": "propose_move", "args": _MOVE, "id": move_id, "type": "tool_call"},
+        {"name": "propose_cancel", "args": _CANCEL, "id": cancel_id, "type": "tool_call"},
+    ]
+    state = {"messages": [HumanMessage("Hủy A rồi dời B"), AIMessage(content="", tool_calls=ai_calls)]}
+    asked_at = now_utc()
+    req_move = ToolCallRequest(
+        tool_call=ai_calls[0],
+        tool=tools["propose_move"],
+        state=state,
+        runtime=ToolRuntime(state=state, context=_context(user, asked_at=asked_at), config={}, stream_writer=lambda _: None, tool_call_id=move_id, store=None),
+    )
+    req_cancel = ToolCallRequest(
+        tool_call=ai_calls[1],
+        tool=tools["propose_cancel"],
+        state=state,
+        runtime=ToolRuntime(state=state, context=_context(user, asked_at=asked_at), config={}, stream_writer=lambda _: None, tool_call_id=cancel_id, store=None),
+    )
+
+    order: list[str] = []
+
+    async def recording_handler(req: ToolCallRequest) -> ToolMessage:
+        order.append(f"start:{req.tool_call['name']}")
+        if req.tool_call["name"] == "propose_cancel":
+            await asyncio.sleep(0.03)
+        order.append(f"end:{req.tool_call['name']}")
+        return ToolMessage(content="ran", name=req.tool_call["name"], tool_call_id=req.tool_call["id"])
+
+    await asyncio.gather(
+        mw.awrap_tool_call(req_move, recording_handler),
+        mw.awrap_tool_call(req_cancel, recording_handler),
+    )
+    assert order == [
+        "start:propose_cancel",
+        "end:propose_cancel",
+        "start:propose_move",
+        "end:propose_move",
+    ]
+
+    # 2. Refused propose_cancel (bad_args) still releases gate via try/finally without hanging 5s timeout
+    bad_move_id, bad_cancel_id = "c-move-2", "c-cancel-2"
+    ai_calls_2 = [
+        {"name": "propose_move", "args": _MOVE, "id": bad_move_id, "type": "tool_call"},
+        {"name": "propose_cancel", "args": {}, "id": bad_cancel_id, "type": "tool_call"},
+    ]
+    state_2 = {"messages": [HumanMessage("Hủy A rồi dời B"), AIMessage(content="", tool_calls=ai_calls_2)]}
+    req_move_2 = ToolCallRequest(
+        tool_call=ai_calls_2[0],
+        tool=tools["propose_move"],
+        state=state_2,
+        runtime=ToolRuntime(state=state_2, context=_context(user, asked_at=asked_at), config={}, stream_writer=lambda _: None, tool_call_id=bad_move_id, store=None),
+    )
+    req_cancel_2 = ToolCallRequest(
+        tool_call=ai_calls_2[1],
+        tool=tools["propose_cancel"],
+        state=state_2,
+        runtime=ToolRuntime(state=state_2, context=_context(user, asked_at=asked_at), config={}, stream_writer=lambda _: None, tool_call_id=bad_cancel_id, store=None),
+    )
+    res_move, res_cancel = await asyncio.wait_for(
+        asyncio.gather(
+            mw.awrap_tool_call(req_move_2, recording_handler),
+            mw.awrap_tool_call(req_cancel_2, recording_handler),
+        ),
+        timeout=1.0,
+    )
+    assert res_move.content == "ran"
+    assert _error_code(res_cancel) == "bad_args"
 
 
-async def _orchestrator_turn(db, user, model, *, question, initial_state=None, holder=None):
-    """Một lượt Orchestrator tối giản: tool thật + ToolRulesMiddleware."""
+async def _orchestrator_turn(db, user, model, *, question, initial_state=None, holder=None, mark_protected=None):
     asked_at = now_utc() + timedelta(seconds=5)
     turn_id = uuid.uuid4().hex
-    ledger = TurnLedger(db)
-    await ledger.start(turn_id=turn_id, user_id=str(user.id), thread_id=THREAD_ID,
-                       asked_at=asked_at, kind="typed")
     holder = holder or SnapshotHolder(db, user, asked_at=asked_at, thread_id=THREAD_ID)
-    before = await holder.current()
     agent = create_agent(
-        model=model, tools=make_orchestrator_tools(db, user, holder),
-        middleware=[ToolRulesMiddleware(holder)], state_schema=SalonState,
+        model=model,
+        tools=make_orchestrator_tools(db, user, holder),
+        middleware=[ToolRulesMiddleware(holder)],
+        state_schema=SalonState,
         context_schema=SalonContext,
     )
     state = await agent.ainvoke(
         {**(initial_state or {}), "messages": [HumanMessage(question)]},
-        context=_context(user, asked_at=asked_at, turn_id=turn_id, question=question),
+        context=_context(user, asked_at=asked_at, turn_id=turn_id, question=question, mark_protected=mark_protected),
     )
-    return state, holder, before, ledger, turn_id
+    return state, holder, turn_id
 
 
-async def test_decide_pending_records_decision_and_blocks_a_second_call(test_db):
-    await default_hours(test_db)
+async def test_parallel_appointment_tasks_are_allowed_through_create_agent(test_db, monkeypatch):
     user = await a_user(test_db)
-    await _pending(test_db, user)
+    use_model(monkeypatch, scripted([tool_call("list_my_appointments", {}), result(status="ok")] * 2))
     model = scripted([
-        tool_call("decide_pending", _DECIDE),
-        tool_call("decide_pending", _DECIDE),
-        AIMessage(content="Dạ em đặt rồi ạ"),
+        tool_calls(
+            ("appointment_task", {"request": "List upcoming appointments"}),
+            ("appointment_task", {"request": "Check tomorrow morning"}),
+        ),
+        AIMessage(content="Dạ em đã xem ạ."),
     ])
-
-    state, holder, before, ledger, turn_id = await _orchestrator_turn(
-        test_db, user, model, question="ừ đồng ý")
-
-    assert before.pending is not None
-    assert await test_db["appointments"].count_documents({"status": "booked"}) == 1
-    first, second = _tool_messages(state)
-    assert first.status != "error"
-    assert json.loads(first.content)["outcome"] == "approved"
-    assert _error_code(second) == "already_decided"
-
-    assert state["pending_decided"] is True
-    assert state["pending_outcome"]["outcome"] == "approved"
-    assert state["pending_outcome"]["proposal_id"] == before.pending.id
-    record = await ledger.record(turn_id)
-    assert record.decision is not None and record.decision.outcome == "approved"
-    # Bối cảnh đọc lại sau khi DB đổi — không còn đề xuất chờ.
-    assert (await holder.current()).pending is None
-
-
-@pytest.mark.parametrize("question, next_requests, outcome", [
-    # Khách nêu giờ khác → veto hạ approve thành change → đề xuất bị thay.
-    ("ừ mà thôi đổi qua 5 giờ chiều đi", [], "superseded"),
-    # Giờ thứ hai là yêu cầu kế đang giữ trong phiên → không tính là đổi ý.
-    ("ừ 3 giờ chiều đồng ý, còn 5 giờ chiều cho con gái", [17], "approved"),
-])
-async def test_decide_pending_runs_veto_with_next_requests_protected(
-        test_db, question, next_requests, outcome):
-    await default_hours(test_db)
-    user = await a_user(test_db)
-    from tests.salon.booking.test_lifecycle import active, prepare, request
-
-    await seed_services(test_db)
-    holder = SnapshotHolder(test_db, user, thread_id=THREAD_ID, asked_at=now_utc())
-    intent = active(request("first", 15), *(request(f"queued-{h}", h) for h in next_requests))
-    patch = await prepare(intent, {"db": test_db, "user": user, "thread_id": THREAD_ID,
-                                   "asked_at": now_utc(), "holder": holder})
-    model = scripted([tool_call("decide_pending", _DECIDE), AIMessage(content="Dạ")])
-
-    state, *_ = await _orchestrator_turn(test_db, user, model, question=question, initial_state=patch)
-    assert state["pending_outcome"]["outcome"] == outcome
-
-
-async def test_decide_pending_refused_by_veto_records_nothing(test_db):
-    # `change` mà khách chỉ nhắc lại đúng giờ đề xuất → veto từ chối; không ghi gì.
-    await default_hours(test_db)
-    user = await a_user(test_db)
-    proposal = await _pending(test_db, user, hour=15)
-    model = scripted([tool_call("decide_pending", {**_DECIDE, "label": "change"}),
-                      AIMessage(content="Dạ")])
-
-    state, _, _, ledger, turn_id = await _orchestrator_turn(
-        test_db, user, model, question="ừ 3 giờ chiều đó")
-
-    [refused] = _tool_messages(state)
-    assert _error_code(refused) == "same_time_as_pending"
-    assert not state.get("pending_decided")
-    assert state.get("pending_outcome") is None
-    assert (await ProposalService(test_db).get(user, str(proposal.id), thread_id=THREAD_ID)).status == "pending"
-    assert (await ledger.record(turn_id)).decision is None
-
-
-async def test_read_only_appointment_task_while_pending(test_db, monkeypatch):
-    user = await a_user(test_db)
-    await _pending(test_db, user)
-    use_model(monkeypatch, scripted([tool_call("list_my_appointments", {}), result(status="ok")]))
-    model = scripted([tool_call("appointment_task", {
-        "action": "list_appointments", "operation_id": "op1", "request": "List upcoming appointments",
-    }), AIMessage(content="Dạ")])
-    state, *_ = await _orchestrator_turn(test_db, user, model, question="Chị có lịch nào?")
-    [message] = _tool_messages(state)
-    assert message.artifact["results"][0]["result"]["appointments"] == []
-    assert "evidence" not in message.artifact
+    state, *_ = await _orchestrator_turn(test_db, user, model, question="Xem lịch giúp chị")
+    msgs = _tool_messages(state)
+    assert len(msgs) == 2
+    assert all(m.status == "success" for m in msgs)
 
 
 async def test_remember_address_rejects_unknown_form(test_db):
-    """`form` ngoài danh sách cố định (`anh, chị, cô, chú, bác, ông, bà`) — bot
-    luôn tự xưng "em" nên "em" không hợp lệ — bị `bad_args` chặn trước khi tool
-    chạy; DB không đổi."""
     await default_hours(test_db)
     user = await a_user(test_db)
     model = scripted([tool_call("remember_address", {"form": "em"}), AIMessage(content="Dạ")])
@@ -373,69 +468,94 @@ async def test_retry_budget_reads_stateless_specialist_failures(test_db):
     turn_id = request.runtime.context.turn_id
 
     def failure(turn):
-        return ToolMessage(content="failed", name="appointment_task", tool_call_id=uuid.uuid4().hex,
-                           status="error", artifact={"turn_id": turn, "domain": "appointment"})
+        return ToolMessage(
+            content="failed",
+            name="appointment_task",
+            tool_call_id=uuid.uuid4().hex,
+            status="error",
+            artifact={"turn_id": turn, "domain": "appointment"},
+        )
 
     request.state["messages"] += [failure("old"), failure(turn_id)]
     middleware = ToolRulesMiddleware(holder)
-    assert await middleware._violation(request) is None
+    assert middleware._violation(request) is None
     request.state["messages"].append(failure(turn_id))
-    assert await middleware._violation(request) == "retry_exhausted"
+    assert middleware._violation(request) == ("retry_exhausted", None)
 
 
-async def test_typed_change_service_at_same_time_updates_collecting_intent(test_db):
+async def test_propose_book_marks_protected_synchronously_and_persists_proposal(test_db, monkeypatch):
     await default_hours(test_db)
+    await seed_mock_catalogue(test_db)
     user = await a_user(test_db)
-    await seed_services(test_db)
-    proposal = await _pending(test_db, user, hour=15, service_ids=["blk-45"])
-    model = scripted([tool_call("decide_pending", {**_DECIDE, "label": "change", "change": "service"}),
-                      AIMessage(content="Dạ")])
-    state, _, _, ledger, turn_id = await _orchestrator_turn(
-        test_db, user, model, question="Đổi sang sơn thường, vẫn giữ 3 giờ")
-    assert state["booking_intent"]["asks"] == ["service"]
-    assert state["booking_intent"]["held"]["iso"] == tomorrow_at(15).isoformat()
-    assert state["booking_control_result"]["decision"]["proposal_id"] == str(proposal.id)
-    assert (await ledger.record(turn_id)).decision.change == "service"
+    at = tomorrow_at(15)
+    use_model(monkeypatch, scripted([
+        tool_call("parse_time", {
+            "date_kind": "relative_day",
+            "relative_day": "tomorrow",
+            "hour": 3,
+            "part_of_day": "chieu",
+            "purpose": "booking_slot",
+        }),
+        tool_call("hold_slot", {"iso": at.isoformat()}),
+        result(status="ok"),
+    ]))
+    protected_calls = 0
+
+    def mark_protected() -> None:
+        nonlocal protected_calls
+        protected_calls += 1
+
+    model = scripted([
+        tool_call("appointment_task", {"request": "Book tomorrow at 3pm"}),
+        tool_call("propose_book", {"start_at": at.isoformat(), "service_ids": []}),
+        AIMessage(content="Dạ em đã tạo đề xuất đặt lịch 3 giờ chiều mai để chị xác nhận ạ."),
+    ])
+    state, *_ = await _orchestrator_turn(
+        test_db, user, model, question="Đặt 3 giờ chiều mai", mark_protected=mark_protected,
+    )
+    assert protected_calls == 1
+    prop_tm = [m for m in _tool_messages(state) if m.name == "propose_book"][0]
+    payload = json.loads(prop_tm.content)
+    assert payload["status"] == "proposed"
+    assert prop_tm.artifact["status"] == "proposed"
+    assert await test_db.proposals.count_documents({"status": "pending"}) == 1
 
 
-async def test_typed_cancel_change_checkpoints_rejection(test_db):
-    await default_hours(test_db)
-    user = await a_user(test_db)
-    target = await AppointmentService(test_db).create(user, tomorrow_at(15), None)
-    proposal = await prepare_proposal(test_db, user, "cancel", tomorrow_at(15), thread_id=THREAD_ID, target=target)
-    model = scripted([tool_call("decide_pending", {**_DECIDE, "label": "change", "change": "time"}),
-                      AIMessage(content="Dạ")])
-    state, _, _, ledger, turn_id = await _orchestrator_turn(test_db, user, model, question="Đổi giờ nhé")
-    assert _error_code(_tool_messages(state)[0]) == "invalid_action_for_proposal"
-    assert state["booking_control_result"] == {"status": "rejected", "code": "invalid_action_for_proposal"}
-    assert not state.get("pending_decided") and not state.get("pending_outcome")
-    assert (await ledger.record(turn_id)).decision is None
-    assert (await ProposalService(test_db).get(user, str(proposal.id), thread_id=THREAD_ID)).status == "pending"
+def test_resolve_known_day_prefers_active_revision_and_single_recent_day():
+    asked = now_utc()
+    d1 = tomorrow_at(15).date()
+    d2 = (tomorrow_at(15) + timedelta(days=1)).date()
+    rev = {"day": d1.isoformat(), "expires_at": (asked + timedelta(minutes=10)).isoformat()}
+    expired_rev = {"day": d1.isoformat(), "expires_at": (asked - timedelta(minutes=1)).isoformat()}
 
-
-@pytest.mark.parametrize("stale", [True, False], ids=["stale", "invariant_conflict"])
-async def test_typed_stale_and_conflict_persist_error_state(test_db, stale):
-    await default_hours(test_db)
-    user = await a_user(test_db)
-    proposal = await _pending(test_db, user)
-    holder = SnapshotHolder(test_db, user, asked_at=now_utc() + timedelta(seconds=5),
-                            thread_id=THREAD_ID)
-    assert (await holder.current()).pending.id == str(proposal.id)
-    initial = {}
-    if stale:
-        await ProposalService(test_db).reject(user, str(proposal.id), thread_id=THREAD_ID)
-    else:
-        initial["booking_intent"] = {"kind": "book", "held": None, "day": None, "service_wanted": False,
-                                     "service_ids": [], "next_requests": []}
-    model = scripted([tool_call("decide_pending", _DECIDE), AIMessage(content="Dạ")])
-    state, _, _, ledger, turn_id = await _orchestrator_turn(
-        test_db, user, model, question="Đồng ý", initial_state=initial, holder=holder)
-    if stale:
-        assert state["booking_control_result"] == {"status": "stale"}
-        assert _error_code(_tool_messages(state)[0]) == "stale"
-    else:
-        assert state["booking_commit_result"] == {"status": "rejected", "code": "proposal_invariant_conflict"}
-        assert _error_code(_tool_messages(state)[0]) == "proposal_invariant_conflict"
-        assert state["booking_intent"] == initial["booking_intent"]
-    assert (await ledger.record(turn_id)).decision is None
-    assert not state.get("pending_decided") and not state.get("pending_outcome")
+    assert resolve_known_day(rev, [], turn_id="t1", asked_at=asked) == d1
+    msgs_one = [
+        HumanMessage("mai"),
+        ToolMessage(
+            content="{}",
+            name="appointment_task",
+            tool_call_id="c1",
+            status="success",
+            artifact={
+                "turn_id": "t1",
+                "domain": "appointment",
+                "results": [{"source_tool": "parse_time", "result": {"purpose": "booking_slot", "date": d2.isoformat()}}],
+            },
+        ),
+    ]
+    assert resolve_known_day(expired_rev, msgs_one, turn_id="t1", asked_at=asked) == d2
+    msgs_two = [
+        *msgs_one,
+        ToolMessage(
+            content="{}",
+            name="appointment_task",
+            tool_call_id="c2",
+            status="success",
+            artifact={
+                "turn_id": "t1",
+                "domain": "appointment",
+                "results": [{"source_tool": "parse_time", "result": {"purpose": "inquiry", "date": d1.isoformat()}}],
+            },
+        ),
+    ]
+    assert resolve_known_day(None, msgs_two, turn_id="t1", asked_at=asked) is None

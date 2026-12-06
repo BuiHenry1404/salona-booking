@@ -1,7 +1,7 @@
 """Checkpointed native booking intent and per-invocation salon context."""
 from dataclasses import dataclass
 from datetime import datetime
-from typing import Literal, Optional
+from typing import Callable, Literal, Optional
 
 from langchain.agents import AgentState
 from typing_extensions import NotRequired
@@ -16,7 +16,10 @@ class SalonState(AgentState[dict]):
     turn_kind: NotRequired[Literal["typed", "button"]]
     pending_decided: NotRequired[bool]
     pending_outcome: NotRequired[Optional[dict]]
-    guard_rewrites: NotRequired[int]
+    verify_retries: NotRequired[int]
+    retime_revision: NotRequired[Optional[dict]]
+    dropped_notices: NotRequired[list[str]]
+    dropped_proposal_ids: NotRequired[list[str]]
 
     booking_intent: NotRequired[Optional[dict]]
     last_customer_at: NotRequired[Optional[str]]
@@ -37,6 +40,7 @@ class SalonContext:
     asked_at: datetime
     question: str                    # what the customer typed; "" on a button press
     preset: Optional[PendingOutcome]  # the button's decision; None when the customer typed
+    mark_protected: Optional[Callable[[], None]] = None
 
 
 class SalonGraphState(SalonState):
@@ -54,3 +58,4 @@ class SalonGraphState(SalonState):
     decision_action: NotRequired[Optional[str]]
     decision_target: NotRequired[Optional[str]]
     entry_route: NotRequired[str]
+    verify_route: NotRequired[str]

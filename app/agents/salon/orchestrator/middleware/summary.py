@@ -1,11 +1,12 @@
 """History compaction with a grounded reply when the summary provider filters it."""
 from langchain.agents.middleware import SummarizationMiddleware, hook_config
 from langchain.agents.middleware._retry import default_retry_on
+from langchain_core.messages import AIMessage
 from langchain_core.runnables import RunnableLambda
 from openai import ContentFilterFinishReasonError
 
-from app.agents.salon.orchestrator.middleware.reply_guard import rejected_reply
 from app.agents.salon.orchestrator.state import SalonContext
+from app.agents.salon.orchestrator.verify import code_fallback_reply
 from app.agents.salon.subagents.dispatch import is_content_filter
 from app.core.logging import get_logger
 
@@ -35,6 +36,12 @@ class HistorySummaryMiddleware(SummarizationMiddleware[SalonContext]):
         except Exception as exc:
             if not is_content_filter(exc):
                 raise
-        logger.warning("model_filtered", extra={"category": "content_filter",
-                                                "model": getattr(self.model, "model_name", None)})
-        return await rejected_reply(state, runtime.context, self.db, self.holder, [], force_end=True)
+        logger.warning(
+            "model_filtered",
+            extra={"category": "content_filter", "model": getattr(self.model, "model_name", None)},
+        )
+        text = await code_fallback_reply(self.db, self.holder, state, runtime.context)
+        return {
+            "messages": [AIMessage(content=text, id=f"reply-{runtime.context.turn_id}", additional_kwargs={"salon_source": "code"})],
+            "jump_to": "end",
+        }

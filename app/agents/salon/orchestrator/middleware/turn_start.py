@@ -1,7 +1,7 @@
 """Repair incomplete tool exchanges before the receptionist reads history."""
 from __future__ import annotations
 
-from typing import Any, Optional
+from typing import Any
 
 from langchain.agents.middleware import AgentMiddleware
 from langchain_core.messages import BaseMessage, RemoveMessage, ToolMessage
@@ -9,8 +9,9 @@ from langgraph.runtime import Runtime
 
 from app.agents.salon.orchestrator.middleware.turns import (
     call_ids,
+    current_turn_start,
     has_calls,
-    is_guard_hint,
+    is_verify_hint,
 )
 from app.agents.salon.orchestrator.state import SalonContext, SalonState
 from app.core.logging import get_logger
@@ -18,8 +19,8 @@ from app.core.logging import get_logger
 logger = get_logger(__name__)
 
 
-def broken_message_ids(messages: list[BaseMessage]) -> list[str]:
-    """Id các message phải xoá để thread hợp lệ lại, theo thứ tự trong thread."""
+def broken_message_ids(messages: list[BaseMessage], *, drop_verify_hints: bool = True) -> list[str]:
+    """IDs of messages to drop so the thread is valid again, in thread order."""
     answered = {m.tool_call_id for m in messages if isinstance(m, ToolMessage)}
     drop: set[str] = set()
     dropped_calls: set[str] = set()
@@ -35,11 +36,13 @@ def broken_message_ids(messages: list[BaseMessage]) -> list[str]:
             dropped_calls |= ids
         else:
             live_calls |= ids
-    for message in messages:
+    start = current_turn_start(messages)
+    for index, message in enumerate(messages):
         if isinstance(message, ToolMessage) and (
-                message.tool_call_id in dropped_calls or message.tool_call_id not in live_calls):
+            message.tool_call_id in dropped_calls or message.tool_call_id not in live_calls
+        ):
             drop.add(message.id)
-        elif is_guard_hint(message):
+        elif is_verify_hint(message) and (index < start or drop_verify_hints):
             drop.add(message.id)
     # Chỉ id CÓ trong thread — xoá id lạ là lỗi trong `add_messages`.
     return [m.id for m in messages if m.id is not None and m.id in drop]
@@ -48,15 +51,25 @@ def broken_message_ids(messages: list[BaseMessage]) -> list[str]:
 class TurnStartMiddleware(AgentMiddleware[SalonState, SalonContext]):
     """Remove incomplete exchanges left by an interrupted model turn."""
 
-    async def abefore_agent(self, state: SalonState, runtime: Runtime[SalonContext],
-                            ) -> Optional[dict[str, Any]]:
+    async def abefore_agent(
+        self,
+        state: SalonState,
+        runtime: Runtime[SalonContext],
+    ) -> dict[str, Any] | None:
         context = runtime.context
-        broken = broken_message_ids(state["messages"])
+        broken = broken_message_ids(
+            state["messages"],
+            drop_verify_hints=not state.get("verify_retries"),
+        )
         if broken:
-            logger.info("thread_repaired", extra={
-                "user_id": context.user_id, "turn_id": context.turn_id,
-                "thread_id": context.thread_id, "removed": len(broken),
-            })
-
+            logger.info(
+                "thread_repaired",
+                extra={
+                    "user_id": context.user_id,
+                    "turn_id": context.turn_id,
+                    "thread_id": context.thread_id,
+                    "removed": len(broken),
+                },
+            )
             return {"messages": [RemoveMessage(id=message_id) for message_id in broken]}
         return None

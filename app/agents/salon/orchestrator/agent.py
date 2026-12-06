@@ -1,13 +1,11 @@
-"""Build the structured receptionist subgraph for one customer turn."""
+"""Build the plain-text receptionist subgraph for one customer turn."""
 from __future__ import annotations
 
 from langchain.agents import create_agent
-from langchain.agents.structured_output import ToolStrategy
 from langgraph.graph.state import CompiledStateGraph
 from motor.motor_asyncio import AsyncIOMotorDatabase
 
 from app.agents.llm import build_chat_model
-from app.agents.salon.booking.contracts import TurnOutcomeDict
 from app.agents.salon.memory.store import get_store
 from app.agents.salon.orchestrator.middleware import orchestrator_middleware
 from app.agents.salon.orchestrator.prompt import ORCHESTRATOR_PROMPT
@@ -18,22 +16,26 @@ from app.core.config import settings
 from app.models.user import User
 
 
-def build_orchestrator(db: AsyncIOMotorDatabase, user: User,
-                       holder: SnapshotHolder) -> CompiledStateGraph:
-    """Orchestrator của một lượt. Không stream (`streaming=False`): câu tới
-    khách chỉ đi qua `complete` sau guard. `max_retries=0`: chỉ
-    `ModelRetryMiddleware` thử lại, SDK không nhân thêm lần gọi."""
+def build_orchestrator(
+    db: AsyncIOMotorDatabase,
+    user: User,
+    holder: SnapshotHolder,
+) -> CompiledStateGraph:
+    """Build the plain-text Orchestrator agent for one turn (`streaming=False`, `max_retries=0`)."""
     store = get_store()
     return create_agent(
-        model=build_chat_model(tags=["orchestrate"], streaming=False, max_retries=0,
-                               reasoning_effort="low"),
+        model=build_chat_model(
+            tags=["orchestrate"],
+            streaming=False,
+            max_retries=0,
+            reasoning_effort="medium",
+        ),
         tools=make_orchestrator_tools(db, user, holder),
         system_prompt=ORCHESTRATOR_PROMPT,
         middleware=orchestrator_middleware(db, user, holder, store),
         state_schema=SalonState,
         context_schema=SalonContext,
         checkpointer=None,
-        response_format=ToolStrategy(TurnOutcomeDict),
         store=store,
         name="orchestrator",
     )
