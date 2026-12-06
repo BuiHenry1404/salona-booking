@@ -13,7 +13,8 @@ thread vượt ngưỡng).
 """
 from __future__ import annotations
 
-from typing import Any, Awaitable, Callable
+from collections.abc import Awaitable, Callable
+from typing import Any
 
 from langchain.agents.middleware import AgentMiddleware, ModelRequest, ModelResponse
 from motor.motor_asyncio import AsyncIOMotorDatabase
@@ -33,9 +34,34 @@ class LlmBudgetExceeded(Exception):
     """Khách đã dùng hết số lời gọi LLM trong giờ gần nhất."""
 
 
+async def has_llm_budget(db: AsyncIOMotorDatabase, user_id: str) -> bool:
+    """Return True if the user has remaining hourly LLM call budget."""
+    try:
+        await RateLimitService(db).check(
+            LLM_KEY.format(user_id=user_id),
+            settings.orch_llm_calls_per_user_per_hour,
+            WINDOW_SECONDS,
+        )
+    except RateLimitedError:
+        return False
+    return True
+
+
+async def consume_llm_budget(db: AsyncIOMotorDatabase, user_id: str) -> None:
+    """Enforce and record one LLM call against the user's hourly quota."""
+    rl = RateLimitService(db)
+    key = LLM_KEY.format(user_id=user_id)
+    try:
+        await rl.check(key, settings.orch_llm_calls_per_user_per_hour, WINDOW_SECONDS)
+    except RateLimitedError as exc:
+        raise LlmBudgetExceeded(user_id) from exc
+    await rl.hit(key, WINDOW_SECONDS)
+
+
 class BudgetMiddleware(AgentMiddleware[Any, Any]):
     def __init__(self, db: AsyncIOMotorDatabase, user_id: str) -> None:
         super().__init__()
+        self.db = db
         self.rate_limit = RateLimitService(db)
         self.user_id = user_id
         self.key = LLM_KEY.format(user_id=user_id)
@@ -45,15 +71,13 @@ class BudgetMiddleware(AgentMiddleware[Any, Any]):
         handler: Callable[[ModelRequest], Awaitable[ModelResponse]],
     ) -> ModelResponse:
         try:
-            await self.rate_limit.check(self.key, settings.orch_llm_calls_per_user_per_hour,
-                                        WINDOW_SECONDS)
-        except RateLimitedError as exc:
+            await consume_llm_budget(self.db, self.user_id)
+        except LlmBudgetExceeded:
             # Agent con không có context của lượt — log những gì có.
             context = request.runtime.context if request.runtime is not None else None
             logger.warning("llm_budget_exceeded", extra={
                 "user_id": self.user_id, "turn_id": getattr(context, "turn_id", None),
                 "thread_id": getattr(context, "thread_id", None),
             })
-            raise LlmBudgetExceeded(self.user_id) from exc
-        await self.rate_limit.hit(self.key, WINDOW_SECONDS)
+            raise
         return await handler(request)

@@ -9,12 +9,17 @@ from app.agents.salon.guard.templates import (
     GENERIC_FALLBACK,
     body,
     button_reply,
+    card_fallback_reply,
     compose,
+    short_label,
     taken_sentence,
     with_taken,
 )
+from app.agents.salon.shared.schemas import Moment, PromotionFailure
 from app.agents.salon.shared.text_scan import split_sentences
-from tests.salon.guard.builders import TODAY, at, outcome
+from app.core.clock import TZ, now_utc
+from app.models.proposal import Proposal
+from tests.salon.guard.builders import DAY, TODAY, at, outcome
 from tests.salon.guard.plan_cases import PLAN_CASES, RESULTS, SHOP_PHONE
 
 ADDRESS = "chị Lan"
@@ -130,3 +135,78 @@ def test_every_template_sentence_starts_with_a_capital():
         "Dạ vâng, em bỏ lịch 4 giờ chiều mai rồi ạ. Chị Lan muốn giờ khác thì nhắn em nhé.")
     failed = build_plan(RESULTS["failed_no_nearest"])
     assert body(failed, ADDRESS).startswith("Chị Lan ơi, ")
+
+
+def test_short_label_and_button_reply_with_promotion_failures():
+    from datetime import datetime, timedelta
+
+    assert short_label(at(15, day=TODAY), TODAY) == "3 giờ chiều hôm nay"
+    assert short_label(at(15, day=DAY), TODAY) == "3 giờ chiều mai"
+    later = TODAY + timedelta(days=3)
+    assert short_label(Moment(iso=datetime(later.year, later.month, later.day, 15, 0, tzinfo=TZ).isoformat(),
+                              spoken="Thứ Năm 12/11, 3 giờ chiều"), TODAY) == "Thứ Năm 12/11, 3 giờ chiều"
+    assert short_label(Moment(iso="bad-iso", spoken="3 giờ chiều"), TODAY) == "3 giờ chiều"
+
+    with_nearest = outcome(at(16), outcome="approved", kind="book")
+    with_nearest.promotion_failures = [
+        PromotionFailure(kind="move", when="5 giờ chiều mai", reason="slot_taken", nearest=[at(17), at(18)])
+    ]
+    text_nearest = button_reply(with_nearest, address=ADDRESS, shop_phone=SHOP_PHONE, today=TODAY)
+    assert text_nearest.startswith("Dạ em đã đặt xong 4 giờ chiều mai cho chị Lan ạ.")
+    assert "Yêu cầu dời lịch lúc 5 giờ chiều mai chưa làm được vì khung giờ đã có khách, còn trống 5 giờ chiều mai hoặc 6 giờ tối mai, chị Lan chọn giờ khác giúp em nhé." in text_nearest
+
+    without_nearest = outcome(at(16), outcome="approved", kind="book")
+    without_nearest.promotion_failures = [
+        PromotionFailure(kind="book", when="5 giờ chiều mai", reason="outside_hours", nearest=[])
+    ]
+    text_no_nearest = button_reply(without_nearest, address=ADDRESS, shop_phone=SHOP_PHONE, today=TODAY)
+    assert "Yêu cầu đặt lịch lúc 5 giờ chiều mai chưa làm được, chị Lan nhắn lại giờ khác giúp em nhé." in text_no_nearest
+
+
+def test_card_fallback_reply_covers_live_queued_nearest_questions_generic_and_drops():
+    from datetime import datetime, timedelta
+
+    start = datetime(DAY.year, DAY.month, DAY.day, 15, 0, tzinfo=TZ)
+    live_book = Proposal(
+        user_id="u-1",
+        thread_id="th-1",
+        kind="book",
+        start_at=start,
+        duration_minutes=45,
+        service_ids=["nail-gel"],
+        expires_at=now_utc() + timedelta(minutes=10),
+    )
+    txt_live = card_fallback_reply(
+        live_book,
+        service_names=["Sơn gel"],
+        address=ADDRESS,
+        today=TODAY,
+        queued_summaries=["dời lịch 5 giờ chiều mai"],
+        drop_notices=["Yêu cầu đặt lịch gội đầu em chưa làm, chị Lan cần thì nhắn lại ạ."],
+    )
+    assert "Dạ em đã tạo đề xuất đặt lịch sơn gel lúc 3 giờ chiều mai, chị Lan bấm nút trên thẻ để xác nhận ạ." in txt_live
+    assert "Sau khi xác nhận, em sẽ gửi tiếp đề xuất dời lịch 5 giờ chiều mai ạ." in txt_live
+    assert "Yêu cầu đặt lịch gội đầu em chưa làm, chị Lan cần thì nhắn lại ạ." in txt_live
+
+    live_cancel = Proposal(
+        user_id="u-1",
+        thread_id="th-1",
+        kind="cancel",
+        start_at=start,
+        duration_minutes=45,
+        service_ids=[],
+        expires_at=now_utc() + timedelta(minutes=10),
+    )
+    txt_cancel = card_fallback_reply(live_cancel, service_names=[], address=ADDRESS, today=TODAY)
+    assert txt_cancel == "Dạ em đã tạo đề xuất huỷ lịch 3 giờ chiều mai, chị Lan bấm nút trên thẻ để xác nhận ạ."
+
+    txt_nearest = card_fallback_reply(
+        None, service_names=[], address=ADDRESS, today=TODAY, nearest=["4 giờ chiều mai", "5 giờ chiều mai"]
+    )
+    assert txt_nearest == "Dạ còn trống 4 giờ chiều mai hoặc 5 giờ chiều mai, chị Lan chọn giờ nào ạ?"
+
+    txt_q = card_fallback_reply(None, service_names=[], address=ADDRESS, today=TODAY, question_fields=["time"])
+    assert txt_q == "Dạ chị Lan muốn mấy giờ ạ?"
+
+    txt_generic = card_fallback_reply(None, service_names=[], address=ADDRESS, today=TODAY)
+    assert txt_generic == "Dạ chị Lan nói lại giúp em được không ạ?"

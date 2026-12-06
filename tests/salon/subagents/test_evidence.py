@@ -5,7 +5,7 @@ from datetime import timedelta
 
 from langchain_core.messages import HumanMessage
 
-from app.agents.salon.guard.results import artifact_facts, current_artifacts
+from app.agents.salon.shared.artifacts import artifact_facts, current_artifacts
 from app.agents.salon.subagents import dispatch
 from app.agents.salon.subagents.appointment.agent import APPOINTMENT
 from app.agents.salon.subagents.dispatch import run_subagent
