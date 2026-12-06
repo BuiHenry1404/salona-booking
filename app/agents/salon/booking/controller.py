@@ -516,6 +516,36 @@ def _patch(intent: dict | None, status: str, **result) -> dict:
     return {"booking_intent": intent, "booking_commit_result": {"status": status, **result}}
 
 
+def build_retime_revision(
+    proposal: Proposal,
+    queue: list[dict],
+    *,
+    expires_at: datetime,
+) -> dict:
+    """Build a standalone re-time revision context carrying any queued requests."""
+    local = to_local(proposal.start_at)
+    day_iso = local.date().isoformat()
+    prev = (
+        {
+            "iso": to_local(proposal.target_snapshot.start_at).isoformat(),
+            "spoken": format_vi_datetime(proposal.target_snapshot.start_at),
+        }
+        if proposal.target_snapshot is not None
+        else None
+    )
+    return {
+        "kind": proposal.kind,
+        "day": day_iso,
+        "day_spoken": _day_moment(day_iso)["spoken"],
+        "service_ids": list(proposal.service_ids or []),
+        "target_id": proposal.appointment_id,
+        "previous_at": prev,
+        "next_requests": deepcopy(queue),
+        "source_proposal_id": str(proposal.id),
+        "expires_at": ensure_aware(expires_at).isoformat(),
+    }
+
+
 class BookingIntentController:
     """Resolve current-turn tool facts and atomically apply booking decisions.
 
@@ -556,8 +586,11 @@ class BookingIntentController:
                        change: str | None, turn_id: str | None = None, asked_at: datetime | None = None) -> dict:
         """Apply a scoped durable decision to the request that produced its proposal."""
         raw = outcome.model_dump(mode="json")
-        patch = {"booking_intent": intent, "pending_outcome": raw,
-                 "booking_control_result": {"status": outcome.outcome, "decision": raw}}
+        patch: dict = {
+            "booking_intent": intent,
+            "pending_outcome": raw,
+            "booking_control_result": {"status": outcome.outcome, "decision": raw},
+        }
         status = proposal.status
         if outcome.proposal_id != str(proposal.id):
             raise ValueError("Decision refers to a different proposal")
@@ -567,41 +600,39 @@ class BookingIntentController:
         if status != outcome.outcome and not expired:
             return {"booking_intent": intent, "booking_control_result": {"status": "stale"}}
 
-        queue = deepcopy(intent["next_requests"]) if intent else []
+        queue = (
+            deepcopy(intent["next_requests"])
+            if intent is not None
+            else (
+                deepcopy(proposal.recovery.request.get("next_requests") or [])
+                if proposal.recovery is not None
+                else []
+            )
+        )
         patch["proposal_interrupt_payload"] = None
         patch["booking_intent"] = None
-        deadline = ((asked_at or proposal.updated_at) + _TTL).isoformat()
-        if status in {"approved", "rejected"} and queue:
+        patch["retime_revision"] = None
+        deadline = ensure_aware(asked_at or proposal.updated_at) + _TTL
+        promote_status = status in {"approved", "rejected"} or (
+            status == "failed" and outcome.reason != "slot_taken"
+        )
+        if promote_status and queue:
             head, *tail = queue
-            patch["booking_intent"] = {**head, "asks": missing(head), "next_requests": tail, "expires_at": deadline,
-                                       "status": "collecting", "blocked_by_proposal_id": None}
+            patch["booking_intent"] = {
+                **head,
+                "asks": missing(head),
+                "next_requests": tail,
+                "expires_at": deadline.isoformat(),
+                "status": "collecting",
+                "blocked_by_proposal_id": None,
+            }
             return patch
 
         changing = status == "superseded"
         retry_slot = status == "failed" and outcome.reason == "slot_taken"
         if not (changing or retry_slot) or proposal.kind == "cancel":
             return patch
-        # A revision may choose the same facts again after a slot frees up. Give the new
-        # customer request its own deterministic identity, so the closed assembly stays closed.
-        origin = turn_id or str(proposal.id)
-        revision = _blank_request(proposal.kind, user_id=proposal.user_id, thread_id=proposal.thread_id,
-                                  turn_id=origin, ordinal=0)
-        at = to_local(proposal.start_at)
-        needs_service = changing and change in {"both", "service"}
-        revision.update(
-            held=_db_moment(at) if changing and change == "service" else None,
-            day=deepcopy(intent["day"]) if intent and intent.get("day") else
-                {"iso": at.date().isoformat(), "spoken": format_vi_datetime(at).split(", ", 1)[0]},
-            service_ids=[] if needs_service else list(proposal.service_ids or []),
-            service_wanted=proposal.kind == "book" and (needs_service or bool(proposal.service_ids)),
-            target_id=proposal.appointment_id,
-            previous_at=_db_moment(proposal.target_snapshot.start_at) if proposal.target_snapshot else None,
-            next_requests=queue, status="collecting", blocked_by_proposal_id=None,
-            asks=["service"] if needs_service else [], progress_turn_id=origin,
-            expires_at=deadline,
-        )
-        revision["asks"] = missing(revision)
-        patch["booking_intent"] = revision
+        patch["retime_revision"] = build_retime_revision(proposal, queue, expires_at=deadline)
         return patch
 
     def _persisted_target_services(self, request: dict, user_id: str, asked_at: datetime) -> list[str]:

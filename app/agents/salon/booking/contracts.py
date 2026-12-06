@@ -30,6 +30,18 @@ class QueuedBookingRequest(TypedDict):
     expires_at: str
 
 
+class RetimeRevision(TypedDict):
+    kind: Literal["book", "move"]
+    day: str
+    day_spoken: str
+    service_ids: list[str]
+    target_id: Optional[str]
+    previous_at: Optional[_MomentDict]
+    next_requests: list[QueuedBookingRequest]
+    source_proposal_id: str
+    expires_at: str
+
+
 class BookingMutationDict(TypedDict):
     transition: Annotated[
         Literal["open", "continue", "replace"],

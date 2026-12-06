@@ -10,11 +10,12 @@ import ast
 import pathlib
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
-WRITE_METHODS = {"create", "cancel", "reschedule", "approve", "create_from_intent"}
+WRITE_METHODS = {"create", "cancel", "reschedule", "approve", "create_from_intent", "append_next_request"}
 
 # (file, chuỗi receiver, method) — mỗi dòng là một lời gọi đã duyệt.
 ALLOWED = {
     ("app/agents/salon/booking/lifecycle.py", "self.proposals", "create_from_intent"),
+    ("app/agents/salon/booking/lifecycle.py", "self.proposals.repo", "append_next_request"),
     # Cổng ghi duy nhất của gói `salon` mới (Task 8) — decide_pending's
     # apply_decision, sau khi veto() đã lọc nhãn.
     ("app/agents/salon/orchestrator/decide.py", "ProposalService(db)", "approve"),

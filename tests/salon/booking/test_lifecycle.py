@@ -132,49 +132,66 @@ async def test_next_already_inserted(scope, blocked_checkpoint):
 
 
 async def test_next_request_missing_time(scope):
-    intent = active(request("one", 10), request("two", None))
-    parked = (await prepare(intent, scope))["booking_intent"]
+    # Only invalid head -> skipped, no collecting booking_intent, promotion_failures populated
+    intent_only_bad = active(request("one", 10), request("two", None))
+    parked = (await prepare(intent_only_bad, scope))["booking_intent"]
     patch = await decision(scope, parked, parked["blocked_by_proposal_id"], "reject")
-    promoted = patch["booking_intent"]
-    assert promoted["intent_id"] == "two" and promoted["asks"] == ["time"]
-    assert promoted["status"] == "collecting" and promoted["blocked_by_proposal_id"] is None
+    assert patch["booking_intent"] is None
+    assert len(patch["promotion_failures"]) == 1
+    assert patch["promotion_failures"][0]["kind"] == "book"
+    assert patch["promotion_failures"][0]["reason"] == "missing_time"
     assert await scope["db"].proposals.count_documents({}) == 1
+
+
+async def test_promotion_skips_invalid_head_and_promotes_next(scope):
+    intent_skip = active(request("one-b", 11), request("two-b", None), request("three-b", 15))
+    parked = (await prepare(intent_skip, scope))["booking_intent"]
+    patch = await decision(scope, parked, parked["blocked_by_proposal_id"], "reject", turn_id="dec-2")
+    assert patch["booking_intent"] is None
+    assert len(patch["promotion_failures"]) == 1
+    assert patch["promotion_failures"][0]["reason"] == "missing_time"
+    assert (await latest(scope)).intent_id == "three-b"
+    assert (await latest(scope)).status == "pending"
 
 
 async def test_failed_approve_preserves_queue(scope):
     intent = active(request("one", 10), request("two", 14))
     parked = (await prepare(intent, scope))["booking_intent"]
+    pid = parked["blocked_by_proposal_id"]
     other = await a_user(scope["db"], phone="0987654321")
     await AppointmentService(scope["db"]).create(other, tomorrow_at(10), None)
-    patch = await decision(scope, parked, parked["blocked_by_proposal_id"], "approve")
+    patch = await decision(scope, parked, pid, "approve")
     assert patch["pending_outcome"]["outcome"] == "failed"
+    assert patch["pending_outcome"]["reason"] == "slot_taken"
     assert 0 < len(patch["pending_outcome"]["nearest"]) <= 3
     for item in (patch, await recover({"booking_intent": parked}, scope)):
-        restored = item["booking_intent"]
-        assert restored["held"] is restored["blocked_by_proposal_id"] is None
-        assert restored["asks"] == ["time"] and restored["status"] == "collecting"
-        for field in ("next_requests", "day", "service_ids", "previous_at", "target_id"):
-            assert restored[field] == intent[field]
+        assert item["booking_intent"] is None
+        rev = item["retime_revision"]
+        assert rev["kind"] == "book"
+        assert rev["day"] == tomorrow_at(10).date().isoformat()
+        assert rev["service_ids"] == ["blk-45"]
+        assert rev["target_id"] is None
+        assert rev["next_requests"] == intent["next_requests"]
+        assert rev["source_proposal_id"] == pid
     assert await scope["db"].appointments.count_documents({}) == 1
 
 
-@pytest.mark.parametrize("mode,asks", [("service", ["service"]), ("both", ["service", "time"]), ("time", ["time"])])
-async def test_change_from_cleared_intent_replays(scope, mode, asks):
+@pytest.mark.parametrize("mode", ["service", "both", "time"])
+async def test_change_from_cleared_intent_replays(scope, mode):
     intent = active(request("one", 15))
     assert (await prepare(intent, scope))["booking_intent"] is None
     pid = str((await latest(scope)).id)
     patch = await decision(scope, None, pid, "change", mode)
-    collected = patch["booking_intent"]
-    assert collected["asks"] == asks
-    assert bool(collected["held"]) == (mode == "service")
-    assert collected["service_ids"] == (["blk-45"] if mode == "time" else [])
+    assert patch["booking_intent"] is None
+    rev = patch["retime_revision"]
+    assert rev["kind"] == "book"
+    assert rev["day"] == tomorrow_at(15).date().isoformat()
+    assert rev["service_ids"] == ["blk-45"]
+    assert rev["source_proposal_id"] == pid
     state = {"booking_intent": None, "proposal_interrupt_payload": {"proposal_id": pid}}
-    assert (await recover(state, scope))["booking_intent"] == collected
-    if mode == "service":
-        await prepare(dict(collected, service_ids=["toc-nhuom"]), scope)
-        replacement = await latest(scope)
-        assert str(replacement.id) != pid
-        assert replacement.start_at == tomorrow_at(15) and replacement.duration_minutes == 120
+    recovered = await recover(state, scope)
+    assert recovered["booking_intent"] is None
+    assert recovered["retime_revision"] == rev
 
 
 async def test_change_service_same_time(scope):
@@ -215,8 +232,8 @@ async def test_invalidation_stops_with_retained_services(scope):
     assert await scope["db"].proposals.count_documents({}) == 0
 
 
-@pytest.mark.parametrize("mode, asks", [("time", ["time"]), ("service", ["service"]), ("both", ["service", "time"])])
-async def test_nullable_move_services_replay(scope, mode, asks):
+@pytest.mark.parametrize("mode", ["time", "service", "both"])
+async def test_nullable_move_services_replay(scope, mode):
     target = await AppointmentService(scope["db"]).create(scope["user"], tomorrow_at(9), None,
                                                           service_ids=["blk-45"])
     item = dict(request("move", 12), kind="move", service_ids=[], service_wanted=False,
@@ -225,11 +242,14 @@ async def test_nullable_move_services_replay(scope, mode, asks):
     parked = (await prepare(intent, scope))["booking_intent"]
     assert (await latest(scope)).service_ids is None
     patch = await decision(scope, parked, parked["blocked_by_proposal_id"], "change", mode)
-    restored = patch["booking_intent"]
-    assert restored["asks"] == asks and restored["service_ids"] == []
-    assert restored["target_id"] == item["target_id"] and restored["previous_at"] == item["previous_at"]
-    assert restored["next_requests"] == intent["next_requests"]
-    assert (await recover({"booking_intent": parked}, scope))["booking_intent"] == restored
+    assert patch["booking_intent"] is None
+    rev = patch["retime_revision"]
+    assert rev["service_ids"] == []
+    assert rev["target_id"] == item["target_id"] and rev["previous_at"] == item["previous_at"]
+    assert rev["next_requests"] == intent["next_requests"]
+    recovered = await recover({"booking_intent": parked}, scope)
+    assert recovered["booking_intent"] is None
+    assert recovered["retime_revision"] == rev
 
 
 async def test_foreign_and_stale_decisions_have_no_effect(scope):
@@ -263,10 +283,16 @@ async def test_same_turn_cannot_reject_new_successor(scope):
 async def test_promoted_request_inherits_latest_customer_activity(scope):
     # The immutable queue snapshot may be older than 30 minutes after several inquiry turns.
     old = (scope["asked_at"] - timedelta(minutes=5)).isoformat()
-    intent = active(request("one", 10), dict(request("two", None), expires_at=old))
+    intent = active(
+        request("one", 10),
+        dict(request("two-bad", None), expires_at=old),
+        dict(request("three", 14), expires_at=old),
+        dict(request("four", 16), expires_at=old),
+    )
     parked = (await prepare(intent, scope))["booking_intent"]
     patch = await decision(scope, parked, parked["blocked_by_proposal_id"], "reject")
     record = await TurnLedger(scope["db"]).record("decision")
+    assert patch["booking_intent"]["intent_id"] == "three"
     assert patch["booking_intent"]["expires_at"] == (record.asked_at + timedelta(minutes=30)).isoformat()
     assert (await recover({"booking_intent": parked}, scope))["booking_intent"] == patch["booking_intent"]
 
@@ -487,14 +513,83 @@ async def test_replay_of_decision_cannot_attach_to_unrelated_new_pending(scope):
 
 
 async def test_decision_then_same_turn_replacement_replays_both_writes(scope):
+    from langchain_core.messages import HumanMessage, ToolMessage
+
+    from app.agents.salon.booking.lifecycle import _digest, submit_proposal
+
     await prepare(active(request("A", 10)), scope)
     pid = str((await latest(scope)).id)
-    changed = await decision(scope, None, pid, "change", "service")
-    revision = changed["booking_intent"]
-    await prepare_proposal(dict(revision, service_ids=["toc-nhuom"], asks=[]), previous_intent=revision, **scope)
+    changed = await decision(scope, None, pid, "change", "time")
+    assert changed["booking_intent"] is None
+    new_at = tomorrow_at(16)
+    msgs = [
+        HumanMessage("Đổi sang 4h chiều"),
+        ToolMessage(
+            content="{}",
+            artifact={
+                "turn_id": "decision", "domain": "appointment", "subagent_status": "ok", "question_fields": [],
+                "results": [{"source_tool": "parse_time", "result": {
+                    "status": "valid", "purpose": "booking_slot",
+                    "iso": new_at.isoformat(), "date": new_at.date().isoformat(), "time": "16:00", "spoken": "4 giờ chiều",
+                }}],
+            },
+            name="appointment_task", tool_call_id="c1", status="success",
+        ),
+    ]
+    await submit_proposal(
+        db=scope["db"], user=scope["user"], thread_id=scope["thread_id"], turn_id="decision",
+        asked_at=scope["asked_at"], holder=scope["holder"], messages=msgs,
+        retime_revision=changed["retime_revision"], previous_digest=_digest(changed["booking_intent"]),
+        kind="book", start_at=new_at.isoformat(), service_ids=["blk-45"],
+    )
     replacement = await latest(scope)
     patch = await reconcile({}, recovery_turn_id="decision", **scope)
     assert patch["pending_outcome"]["proposal_id"] == pid
     assert patch["booking_commit_result"]["proposal_id"] == str(replacement.id)
     assert patch["booking_intent"] is None
     assert await scope["db"].proposals.count_documents({}) == 2
+
+
+async def test_failed_approve_non_slot_taken_promotes_queue(scope):
+    appts = AppointmentService(scope["db"])
+    target = await appts.create(scope["user"], tomorrow_at(9), None, service_ids=["blk-45"])
+    move_req = dict(request("mv-1", 12), kind="move", service_ids=[], service_wanted=False,
+                    target_id=str(target.id), previous_at=moment(target.start_at))
+    intent = active(move_req, request("next", 16))
+    parked = (await prepare(intent, scope))["booking_intent"]
+    # Target appointment changes out-of-band before approval -> TARGET_CHANGED (reason=None != "slot_taken")
+    await appts.reschedule(scope["user"], str(target.id), tomorrow_at(11), None)
+    patch = await decision(scope, parked, parked["blocked_by_proposal_id"], "approve")
+    assert patch["pending_outcome"]["outcome"] == "failed"
+    assert patch["pending_outcome"]["reason"] is None
+    assert patch["booking_intent"] is None
+    assert (await latest(scope)).intent_id == "next"
+    assert (await latest(scope)).status == "pending"
+
+
+async def test_replay_turn_persists_promotion_failures_on_ledger(scope):
+    appts = AppointmentService(scope["db"])
+    a_block = await appts.create(scope["user"], tomorrow_at(10), None, service_ids=["blk-45"])
+    a_move = await appts.create(scope["user"], tomorrow_at(14), None, service_ids=["blk-45"])
+    can_req = dict(request("can-1", None), kind="cancel", service_ids=[], service_wanted=False,
+                   target_id=str(a_block.id), previous_at=moment(a_block.start_at))
+    dep_move = dict(request("mv-dep", 10), kind="move", service_ids=[], service_wanted=False,
+                    target_id=str(a_move.id), previous_at=moment(a_move.start_at))
+    parked = (await prepare(active(can_req, dep_move), scope))["booking_intent"]
+
+    pending = (await scope["holder"].current()).pending
+    ledger = TurnLedger(scope["db"])
+    await ledger.start(turn_id="dec-crash", thread_id="main", user_id=str(scope["user"].id),
+                       asked_at=scope["asked_at"], kind="button")
+    await apply_decision(scope["db"], scope["user"], pending=pending, label="reject",
+                         ledger=ledger, turn_id="dec-crash", thread_id="main", asked_at=scope["asked_at"])
+
+    patch = await reconcile({"booking_intent": parked}, recovery_turn_id="dec-crash", **scope)
+    assert patch["booking_intent"] is None
+    assert len(patch["promotion_failures"]) == 1
+    assert patch["promotion_failures"][0]["reason"] == "slot_taken"
+    assert patch["promotion_failures"][0]["nearest"]
+    assert patch["pending_outcome"]["promotion_failures"] == patch["promotion_failures"]
+    saved = await ledger.record("dec-crash")
+    assert len(saved.decision.promotion_failures) == 1
+    assert saved.decision.promotion_failures[0].reason == "slot_taken"
