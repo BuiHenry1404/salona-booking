@@ -112,7 +112,7 @@ async def flow(db):
     # even if the DB transitions, gate and published ledger all agree.
     answer = strip_diacritics(first["answer"].casefold())
     customer = r"(?:anh chi|anh|chi|co|chu|bac)"
-    invitation = rf"\b{customer} (?:vui long |co the |co )?(?:(?:bam|nhan) (?:nut )?)?(?:xac nhan|dong y)\b"
+    invitation = rf"\b{customer} (?:vui long |co the |co )?(?:(?:bam|nhan) (?:nut )?(?:tren the )?(?:de )?)?(?:xac nhan|dong y)\b"
     speaker = rf"^(?:da(?: {customer}(?: oi)?)?[\s,]+)?(?:(?:ben )?em|tiem) "
     completed_booking = speaker + r"da (?:dat|chot) (?:lich|xong|(?:dich vu )?son gel)\b"
     self_confirmation = speaker + r"(?:(?:da|xin) )?xac nhan (?:lai )?(?:lich|(?:dich vu )?son gel)\b"
@@ -122,7 +122,7 @@ async def flow(db):
             conditional = re.search(rf"\b(?:neu|khi) {invitation}", sentence)
             require(not (re.match(completed_booking, sentence) or re.match(self_confirmation, sentence) and not conditional),
                     "Pending proposal reported as booked")
-    proposed = rf"\b(?:em|tiem) (?:(?:da |xin )?(?:tao|gui) (?:{customer} )?)?de xuat\b|\bday la de xuat\b|^de xuat\b"
+    proposed = rf"\b(?:em|tiem) (?:(?:da |xin )?(?:(?:tao|gui) )?(?:{customer} )?)?de xuat\b|\bday la de xuat\b|^de xuat\b"
     awaiting = rf"\bcho (?:{customer} )?(?:xac nhan|dong y)\b"
     require(any(re.search(pattern, answer) for pattern in (proposed, invitation, awaiting)),
             "Booking reply omitted that the proposal is awaiting customer confirmation")
