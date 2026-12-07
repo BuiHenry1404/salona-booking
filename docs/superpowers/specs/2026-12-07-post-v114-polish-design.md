@@ -62,16 +62,20 @@ After merging Spec v1.14 (PR #9), live end-to-end testing surfaced five concrete
      }
      ```
      - Verified contrast: `#0369a1` (`--color-primary`) on `#e0f2fe` (`--color-primary-weak`) = **5.17:1** (WCAG AA compliant).
-  2. Add `.chat__input:disabled` styling in `ChatScreen.css`:
+  2. Add `.chat__input:disabled` and `.chat__input:disabled::placeholder` styling in `ChatScreen.css`:
      ```css
      .chat__input:disabled {
        background: var(--color-bg);
+       border-style: dashed;
        color: var(--color-fg-muted);
-       opacity: 0.75;
        cursor: not-allowed;
      }
+     .chat__input:disabled::placeholder {
+       color: var(--color-fg-muted);
+       opacity: 1;
+     }
      ```
-     - Verified contrast: `#475569` (`--color-fg-muted`) on `#f0f9ff` (`--color-bg`) = **7.11:1** (WCAG AAA compliant).
+     - Verified contrast (at full `opacity: 1`, avoiding opacity-compositing washout): `#475569` (`--color-fg-muted`) on `#f0f9ff` (`--color-bg`) = **7.11:1** (WCAG AAA compliant for both value and locked placeholder).
   3. Update `<textarea>` placeholder in `ChatScreen.tsx` based on `composerLocked`:
      - Locked (`composerLocked === true`): `"Bấm một nút trên thẻ để tiếp tục…"`
      - Unlocked (`composerLocked === false`): `"Anh chị nhắn ở đây…"`
@@ -194,10 +198,10 @@ After merging Spec v1.14 (PR #9), live end-to-end testing surfaced five concrete
    - `frontend/src/screens/ChatScreen.test.tsx` and full Vitest suite.
 
 ### Live Azure Acceptance Gate (requires explicit user approval before running)
-- Run full 20-scenario evals suite via `scripts/eval_langfuse.py run --yes --local --db <temp_eval_db>` against Azure `gpt-5.4-mini`, then drop `<temp_eval_db>`.
+- Run full 20-scenario evals suite on an isolated temporary DB (`<temp_eval_db>`) against Azure `gpt-5.4-mini`, printing each turn's `record.self_address` alongside `_print_run(run.to_output())` (since `remember_address` is intentionally excluded from `TOOL_LABELS` and `to_output()` does not display `self_address`), then drop `<temp_eval_db>`.
 - Estimated cost for 1 full 20-scenario live run: **~\$0.22–\$0.28 (~5,600–7,100 VND)**.
 - Acceptance criteria:
-  - **20/20 scenarios PASS** (including `p10-service-then-booking`, `vague-service-asks`, `missing-time-asks`).
+  - **20/20 scenarios PASS** (including `p10-service-then-booking`, `vague-service-asks`, `missing-time-asks`; note: because `missing-time-asks` now receives concrete slot suggestions from `find_free_slots`, watch whether its reply naturally ends in `"nhé."` without `"?"`—if `booking_ask: "time"` passes and only `"?"` fails, align `missing-time-asks` with `taken-slot-then-new-time` rather than forcing `"?"` in the prompt).
   - **0 fallbacks** (`source="code"` only on button presses & Composer Lock turns).
   - **0 English `"card"` loanwords** in bot replies.
-  - Substantial improvement in `remember_address` capture on self-addressing turns (target 12/12 on `"chị"` scenarios).
+  - Substantial improvement in `remember_address` capture on self-addressing turns (target 12/12 `self_address == "chị"` across the 12 `"chị"` scenarios).
