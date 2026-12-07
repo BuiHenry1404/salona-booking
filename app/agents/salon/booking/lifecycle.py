@@ -727,7 +727,7 @@ class _Lifecycle:
         recent = _recent_turn_artifacts(messages, turn_id, turns=3)
         current_only = [a for a in recent if a.get("turn_id") == turn_id]
 
-        # Check 2: parse_time(status="valid") grounding — NO purpose condition and ZERO customer_clocks scan
+        # Check 2: parse_time(status="valid") grounding — NO purpose condition and zero NLP clock scan
         if kind in {"book", "move"} and parsed_at is not None:
             ok_time, time_hint = _time_grounded(recent, parsed_at)
             if not ok_time:
@@ -928,7 +928,11 @@ class _Lifecycle:
                                 depends_on = blocker_q["intent_id"] if blocker_q and blocker_q.get("intent_id") else str(existing.id)
                             else:
                                 depends_on = str(existing.id)
-                    if checked["status"] == "invalid" and own is not None:
+                    if checked["status"] == "invalid" and own is not None and str(own.id) in freed_targets:
+                        own = await appts.own_covering(
+                            self.user, parsed_at, ignore_appointment_id=target_id, ignore_appointment_ids=freed_targets,
+                        )
+                    if checked["status"] == "invalid" and own is not None and str(own.id) not in freed_targets:
                         return _refusal(
                             turn_id, kind, "blocked_by_own_appointment",
                             hint="Propose the cancel or move of that appointment first, then call this again.",

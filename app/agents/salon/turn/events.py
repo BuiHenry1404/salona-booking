@@ -5,8 +5,7 @@ thô của `astream_events` chỉ giữ lúc một tool BẮT ĐẦU / XONG — 
 lẫn của agent con (config lan vào agent lồng qua contextvar) — kèm nhãn tiếng
 Việt cho khách lớn tuổi đọc; tên tool kỹ thuật không bao giờ là nhãn.
 
-Tool không có nhãn thì không phát: `decide_pending` (việc nội bộ), tool kết quả
-`SubagentResult` của agent con, tool lạ.
+Tool không có nhãn thì không phát: tool kết quả `SubagentResult` của agent con, tool lạ.
 """
 from __future__ import annotations
 

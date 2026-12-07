@@ -4,7 +4,9 @@ import pytest
 
 from app.agents.salon.shared.schemas import Moment, PendingOutcome, PromotionFailure
 from app.core.clock import TZ, now_utc, to_local
+from app.core.slots import booking_slot_keys
 from app.models.proposal import AssemblyRecovery
+from app.repositories.appointment import AppointmentRepository
 from app.repositories.proposal import ProposalRepository
 from app.services.appointment import AppointmentService
 from app.services.proposal_validator import ProposalValidator
@@ -87,6 +89,51 @@ async def test_validator_reports_held_reason_and_multi_ignore(test_db):
 
 
 @pytest.mark.asyncio
+async def test_occupied_keys_and_validator_multi_id_nin_ignore(test_db):
+    user = await a_user(test_db)
+    await seed_mock_catalogue(test_db)
+    await ShopService(test_db).set_hours("08:00", "19:00", [0])
+    now = to_local(now_utc())
+    mon = _next_weekday(now.date(), 0)
+    appts = AppointmentService(test_db)
+    a1 = await appts.create(
+        user, datetime(mon.year, mon.month, mon.day, 14, 0, tzinfo=TZ), None, service_ids=["nail-son-gel"]
+    )
+    a2 = await appts.create(
+        user, datetime(mon.year, mon.month, mon.day, 15, 0, tzinfo=TZ), None, service_ids=["toc-cat-nu"]
+    )
+    b = await appts.create(
+        user, datetime(mon.year, mon.month, mon.day, 17, 0, tzinfo=TZ), None, service_ids=["nail-son-gel"]
+    )
+    at_1430 = datetime(mon.year, mon.month, mon.day, 14, 30, tzinfo=TZ)
+    keys_1430 = booking_slot_keys(at_1430)
+
+    appt_repo = AppointmentRepository(test_db)
+    assert await appt_repo.occupied_keys(keys_1430, ignore_ids=[str(a1.id)])
+    assert await appt_repo.occupied_keys(keys_1430, ignore_ids=[str(a1.id), str(a2.id)]) == set()
+
+    validator = ProposalValidator(test_db)
+    move_b_to_1430 = {
+        "intent_id": "i-multi",
+        "kind": "move",
+        "service_ids": [],
+        "service_wanted": False,
+        "day": {"iso": mon.isoformat(), "spoken": mon.isoformat()},
+        "held": {"iso": at_1430.isoformat(), "spoken": "2 giờ 30 chiều"},
+        "target_id": str(b.id),
+        "previous_at": {"iso": to_local(b.start_at).isoformat(), "spoken": "5 giờ chiều"},
+        "asks": [],
+    }
+    r_one = await validator.validate(user, move_b_to_1430, asked_at=now, ignore_appointment_ids=[str(a1.id)])
+    assert r_one["status"] == "invalid" and r_one["held_reason"] == "slot_taken"
+
+    r_both = await validator.validate(
+        user, move_b_to_1430, asked_at=now, ignore_appointment_ids=[str(a1.id), str(a2.id)]
+    )
+    assert r_both["status"] == "valid"
+
+
+@pytest.mark.asyncio
 async def test_append_next_request_idempotent_and_dropped_reported(test_db):
     user = await a_user(test_db)
     await seed_mock_catalogue(test_db)
@@ -121,11 +168,27 @@ async def test_append_next_request_idempotent_and_dropped_reported(test_db):
     )
     assert updated is not None and len(updated.recovery.request["next_requests"]) == 1
 
+    # Empty/missing intent_id must be rejected without mutating next_requests
+    assert await repo.append_next_request(
+        str(user.id), str(prop.id), {"kind": "book"}, thread_id="th-1", commit_turn_id="turn-1"
+    ) is None
+    assert await repo.append_next_request(
+        str(user.id), str(prop.id), {"intent_id": "", "kind": "book"}, thread_id="th-1", commit_turn_id="turn-1"
+    ) is None
+
     # Replay with same intent_id must NOT duplicate
     dup = await repo.append_next_request(
         str(user.id), str(prop.id), queued, thread_id="th-1", commit_turn_id="turn-1"
     )
     assert dup is None
+    fresh = await repo.get_owned(str(user.id), str(prop.id), thread_id="th-1")
+    assert len(fresh.recovery.request["next_requests"]) == 1
+
+    # Past-TTL pending proposal must reject append_next_request even before status flips to expired
+    await test_db.proposals.update_one({"_id": prop.id}, {"$set": {"expires_at": now - timedelta(seconds=1)}})
+    assert await repo.append_next_request(
+        str(user.id), str(prop.id), {"intent_id": "q2", "kind": "book"}, thread_id="th-1", commit_turn_id="turn-1"
+    ) is None
     fresh = await repo.get_owned(str(user.id), str(prop.id), thread_id="th-1")
     assert len(fresh.recovery.request["next_requests"]) == 1
 

@@ -608,6 +608,14 @@ async def _publish(turn: _Turn, record: dict, answer: _Answer, current, proposal
     return AgentEvent("complete", saved)
 
 
+async def _mark_dropped_reported(
+    db: AsyncIOMotorDatabase, user: User, thread_id: str, state_values: dict | None,
+) -> None:
+    repo = ProposalRepository(db)
+    for exp_id in (state_values or {}).get("dropped_proposal_ids") or []:
+        await repo.mark_dropped_reported(str(user.id), exp_id, thread_id=thread_id)
+
+
 async def _unpublished(turn: _Turn, record: dict) -> AgentEvent | None:
     """Find this exact invocation's last guarded answer, even after later turns consumed its gate."""
     async for snap in turn.agent.aget_state_history(turn.config, filter={"salon_turn_id": turn.turn_id}):
@@ -629,7 +637,10 @@ async def _unpublished(turn: _Turn, record: dict) -> AgentEvent | None:
                 raise _Rejected("stale")
             proposal = {"id": value["proposal_id"], "kind": value["kind"], "expires_at": value["expires_at"],
                         "when_spoken": format_vi_datetime(original.start_at)}
-        return await _publish(turn, record, answer, current, proposal, datetime.fromisoformat(snap.created_at))
+        event = await _publish(turn, record, answer, current, proposal, datetime.fromisoformat(snap.created_at))
+        if record["kind"] == "typed":
+            await _mark_dropped_reported(turn.db, turn.user, turn.thread_id, snap.values)
+        return event
     return None
 
 
@@ -706,8 +717,7 @@ async def _execute(db, user, ledger, record, running, events) -> AgentEvent:
         event = await _publish(turn, record, answer, current, proposal, now_ms())
         if record["kind"] == "typed":
             post_snap = await turn.agent.aget_state(turn.config)
-            for exp_id in ((post_snap.values or {}).get("dropped_proposal_ids") or []):
-                await ProposalRepository(db).mark_dropped_reported(str(user.id), exp_id, thread_id=turn.thread_id)
+            await _mark_dropped_reported(db, user, turn.thread_id, post_snap.values)
         return event
     finally:
         if _ACTIVE_TURNS.get(thread_id) is running:

@@ -307,11 +307,20 @@ class AppointmentService:
         start, end = local_day_bounds(day)
         return await self.repo.booked_between(start, end)
 
-    async def own_covering(self, user: User, at: datetime, *,
-                           ignore_appointment_id: Optional[str] = None) -> Optional[Appointment]:
+    async def own_covering(
+        self,
+        user: User,
+        at: datetime,
+        *,
+        ignore_appointment_id: Optional[str] = None,
+        ignore_appointment_ids: Sequence[str] = (),
+    ) -> Optional[Appointment]:
         """The customer's active booking overlapping this proposed booking window."""
         return await self.repo.find_conflicting(
-            booking_slot_keys(quantize(at)), user_id=str(user.id), ignore_id=ignore_appointment_id,
+            booking_slot_keys(quantize(at)),
+            user_id=str(user.id),
+            ignore_id=ignore_appointment_id,
+            ignore_ids=ignore_appointment_ids,
         )
 
     async def find_free_slots(

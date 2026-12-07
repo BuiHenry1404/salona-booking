@@ -184,9 +184,8 @@ def _pending_view(proposal, *, now: datetime) -> Optional[PendingView]:
     `now` là mốc câu khách của lượt (`asked_at`). Đề xuất tạo TRONG lượt này
     (`created_at >= asked_at`) chưa phải "đề xuất chờ khách quyết": cùng luật
     với `ProposalService.approve` (chỉ duyệt đề xuất tạo trước lượt). Không có
-    luật này, bối cảnh đọc lại sau khi agent con tạo đề xuất sẽ coi chính đề
-    xuất đó là đề xuất chờ — guard bắt `pending_undecided`, `decide_pending`
-    hiện ra cho nó (Task 15)."""
+    luật này, bối cảnh đọc lại sau khi đề xuất được tạo trong lượt sẽ nhầm
+    chính đề xuất đó là đề xuất đang chờ từ lượt trước."""
     if (proposal is None or proposal.status != "pending" or proposal.expires_at <= now
             or proposal.created_at >= now):
         return None

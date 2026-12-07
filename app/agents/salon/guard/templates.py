@@ -110,8 +110,9 @@ def _promotion_failure_sentences(outcome: PendingOutcome, *, address: str, today
         at_part = f" lúc {at}" if at else ""
         if pf.nearest and pf.kind != "cancel":
             opts = _spoken_list([short_label(m, today) for m in pf.nearest], "hoặc")
+            why = " vì khung giờ đã có khách" if pf.reason == "slot_taken" else ""
             parts.append(
-                f"Yêu cầu {act}{at_part} chưa làm được vì khung giờ đã có khách, còn trống {opts}, {address} chọn giờ khác giúp em nhé."
+                f"Yêu cầu {act}{at_part} chưa làm được{why}, còn trống {opts}, {address} chọn giờ khác giúp em nhé."
             )
         else:
             parts.append(f"Yêu cầu {act}{at_part} chưa làm được, {address} nhắn lại giờ khác giúp em nhé.")

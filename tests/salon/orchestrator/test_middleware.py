@@ -393,6 +393,18 @@ async def test_turn_start_drops_hints_at_zero_retries_and_preserves_current_hint
     assert patch_noop is None
 
 
+def test_hint_codes_scoped_to_current_turn():
+    from app.agents.salon.orchestrator.middleware.turns import hint_codes
+
+    prior_hint = HumanMessage("old", additional_kwargs={VERIFY_HINT_MARK: ["claims_card_missing"]})
+    cur_hint = HumanMessage("cur", additional_kwargs={VERIFY_HINT_MARK: ["claims_completed"]})
+    assert hint_codes([HumanMessage("turn 1"), prior_hint, AIMessage("ok"), HumanMessage("turn 2")]) == []
+    assert (
+        hint_codes([HumanMessage("turn 1"), prior_hint, AIMessage("ok"), HumanMessage("turn 2"), cur_hint])
+        == ["claims_completed"]
+    )
+
+
 def _preset(hour=15) -> PendingOutcome:
     return PendingOutcome(
         outcome="approved",

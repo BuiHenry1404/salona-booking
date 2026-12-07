@@ -2270,3 +2270,79 @@ async def test_post_publish_marks_dropped_proposals_reported(test_db, monkeypatc
 
     second = completed(await keyed(test_db, user, "Tiệm mở cửa không?", "msg-2", thread_id=thread_id))
     assert "chưa làm" not in second["answer"]
+
+
+async def test_unpublished_typed_recovery_marks_dropped_proposals_reported(
+    test_db, monkeypatch, restart_mongo_saver,
+):
+    from app.agents.salon.orchestrator import verify as verify_module
+    from app.agents.salon.orchestrator.verify import TruthVerdict
+    from app.repositories.proposal import ProposalRepository
+    from app.services.conversation_thread import ConversationThreadService
+
+    await default_hours(test_db)
+    await seed_mock_catalogue(test_db)
+    user = await a_user(test_db)
+    monkeypatch.setattr(
+        verify_module,
+        "build_chat_model",
+        lambda **kwargs: scripted([TruthVerdict(ok=True)] * 5, tags=("verifier",)),
+    )
+    thread, _ = await ConversationThreadService(test_db).current(str(user.id), now_utc())
+    thread_id = str(thread.id)
+    start = tomorrow_at(15)
+    exp = await ProposalRepository(test_db).insert(
+        {
+            "intent_id": "p-exp-unpub",
+            "assembly_key": "k-exp-unpub",
+            "kind": "book",
+            "start_at": start,
+            "duration_minutes": 45,
+            "service_ids": ["nail-son-gel"],
+            "status": "expired",
+            "expires_at": now_utc() - timedelta(minutes=1),
+            "recovery": {
+                "request": {
+                    "intent_id": "p-exp-unpub",
+                    "kind": "book",
+                    "service_ids": ["nail-son-gel"],
+                    "held": {"iso": start.isoformat(), "spoken": "3 giờ chiều mai"},
+                    "next_requests": [{
+                        "intent_id": "q-exp-unpub",
+                        "kind": "book",
+                        "service_ids": ["nail-son-gel"],
+                        "held": {"iso": tomorrow_at(16).isoformat(), "spoken": "4 giờ chiều mai"},
+                    }],
+                },
+                "commit_turn_id": "old-turn",
+                "previous_digest": None,
+                "dropped_reported": False,
+            },
+        },
+        user_id=str(user.id),
+        thread_id=thread_id,
+        now=now_utc() - timedelta(minutes=20),
+    )
+
+    model = orchestrator(monkeypatch, [AIMessage("Dạ em chào chị ạ."), AIMessage("Dạ vâng ạ.")])
+    expected = {}
+
+    async def disconnect(self, turn_id, payload, **kwargs):
+        expected.update(payload)
+        raise asyncio.CancelledError()
+
+    with monkeypatch.context() as patch:
+        patch.setattr(TurnLedger, "complete", disconnect)
+        with pytest.raises(asyncio.CancelledError):
+            await keyed(test_db, user, "Chào em", "msg-unpub", thread_id=thread_id)
+
+    assert (await test_db.proposals.find_one({"_id": exp.id}))["recovery"]["dropped_reported"] is False
+    restart_mongo_saver()
+
+    recovered = completed(await keyed(test_db, user, "Chào em", "msg-unpub", thread_id=thread_id))
+    assert recovered == expected and "chưa làm" in recovered["answer"]
+    assert len(model.calls) == 1
+    assert (await test_db.proposals.find_one({"_id": exp.id}))["recovery"]["dropped_reported"] is True
+
+    follow_up = completed(await keyed(test_db, user, "Tiệm mở cửa không?", "msg-after", thread_id=thread_id))
+    assert "chưa làm" not in follow_up["answer"]

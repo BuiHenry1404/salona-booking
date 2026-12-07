@@ -13,6 +13,19 @@ from app.models.appointment import Appointment, CreatedVia
 from app.repositories.base import BaseRepository
 
 
+def _ignore_filter(ignore_id: Optional[str] = None, ignore_ids: Sequence[str] = ()) -> dict:
+    oids = [
+        ObjectId(item)
+        for item in ([ignore_id, *ignore_ids] if ignore_id else list(ignore_ids))
+        if item and ObjectId.is_valid(item)
+    ]
+    if len(oids) == 1:
+        return {"_id": {"$ne": oids[0]}}
+    if len(oids) > 1:
+        return {"_id": {"$nin": oids}}
+    return {}
+
+
 class AppointmentRepository(BaseRepository[Appointment]):
     def __init__(self, db: AsyncIOMotorDatabase):
         super().__init__(db, Appointment, "appointments")
@@ -60,13 +73,17 @@ class AppointmentRepository(BaseRepository[Appointment]):
         )
         return Appointment(**doc) if doc else None
 
-    async def find_conflicting(self, slot_keys: List[str], *, user_id: Optional[str] = None,
-                               ignore_id: Optional[str] = None) -> Optional[Appointment]:
-        query = {"slot_keys": {"$in": slot_keys}, "status": "booked"}
+    async def find_conflicting(
+        self,
+        slot_keys: List[str],
+        *,
+        user_id: Optional[str] = None,
+        ignore_id: Optional[str] = None,
+        ignore_ids: Sequence[str] = (),
+    ) -> Optional[Appointment]:
+        query = {"slot_keys": {"$in": slot_keys}, "status": "booked", **_ignore_filter(ignore_id, ignore_ids)}
         if user_id is not None:
             query["user_id"] = user_id
-        if ObjectId.is_valid(ignore_id):
-            query["_id"] = {"$ne": ObjectId(ignore_id)}
         doc = await self.collection.find_one(query)
         return Appointment(**doc) if doc else None
 
@@ -78,16 +95,7 @@ class AppointmentRepository(BaseRepository[Appointment]):
         ignore_ids: Sequence[str] = (),
     ) -> set[str]:
         """Read the same active, stored keys that Mongo's partial unique index enforces."""
-        query: dict = {"status": "booked", "slot_keys": {"$in": keys}}
-        oids = [
-            ObjectId(item)
-            for item in ([ignore_id, *ignore_ids] if ignore_id else list(ignore_ids))
-            if item and ObjectId.is_valid(item)
-        ]
-        if len(oids) == 1:
-            query["_id"] = {"$ne": oids[0]}
-        elif len(oids) > 1:
-            query["_id"] = {"$nin": oids}
+        query: dict = {"status": "booked", "slot_keys": {"$in": keys}, **_ignore_filter(ignore_id, ignore_ids)}
         return set(await self.collection.distinct("slot_keys", query))
 
     async def cancel(self, appointment_id: str, *, session=None) -> bool:

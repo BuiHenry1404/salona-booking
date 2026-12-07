@@ -1,4 +1,4 @@
-"""Azure content-filter handling moved out of TurnCommitMiddleware (Spec v1.14 §3.3.3)."""
+"""Azure content-filter middleware for the receptionist loop (Spec v1.14 §3.3.3)."""
 from __future__ import annotations
 
 from langchain.agents.middleware import (

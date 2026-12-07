@@ -138,6 +138,23 @@ def test_short_label_and_button_reply_with_promotion_failures():
         in text_no_nearest
     )
 
+    outside_with_nearest = _outcome(_at(16), outcome="approved", kind="book")
+    outside_with_nearest.promotion_failures = [
+        PromotionFailure(
+            kind="move",
+            when="8 giờ tối mai",
+            reason="outside_hours",
+            nearest=[_at(17)],
+        )
+    ]
+    text_outside = button_reply(outside_with_nearest, address=ADDRESS, shop_phone=SHOP_PHONE, today=TODAY)
+    assert "vì khung giờ đã có khách" not in text_outside
+    assert (
+        "Yêu cầu dời lịch lúc 8 giờ tối mai chưa làm được, "
+        "còn trống 5 giờ chiều mai, chị Lan chọn giờ khác giúp em nhé."
+        in text_outside
+    )
+
 
 def test_card_fallback_reply_covers_live_queued_nearest_questions_generic_and_drops():
     start = datetime(TOMORROW.year, TOMORROW.month, TOMORROW.day, 15, 0, tzinfo=TZ)

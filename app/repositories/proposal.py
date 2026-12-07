@@ -4,7 +4,7 @@ from bson import ObjectId
 from motor.motor_asyncio import AsyncIOMotorDatabase
 from pymongo import ReturnDocument
 
-from app.core.clock import local_day_bounds, now_utc, to_local
+from app.core.clock import ensure_aware, local_day_bounds, now_utc, to_local
 from app.models.proposal import Proposal
 
 
@@ -37,7 +37,8 @@ class ProposalRepository:
         return Proposal(**doc) if doc else None
 
     async def expire_pending(self, user_id: str, *, thread_id: str, now: datetime) -> None:
-        await self.collection.update_one(
+        now = ensure_aware(now)
+        await self.collection.update_many(
             {**_scope(user_id, thread_id), "status": "pending", "expires_at": {"$lte": now}},
             {"$set": {"status": "expired", "updated_at": now}},
         )
@@ -98,16 +99,20 @@ class ProposalRepository:
     ) -> Proposal | None:
         """Atomically push a queued request onto Card #1 once per intent_id."""
         intent_id = queued_request.get("intent_id")
+        if not intent_id:
+            return None
+        now = now_utc()
         doc = await self.collection.find_one_and_update(
             {
                 **_owned(user_id, thread_id, proposal_id),
                 "status": "pending",
+                "expires_at": {"$gt": now},
                 "recovery.commit_turn_id": commit_turn_id,
                 "recovery.request.next_requests.intent_id": {"$ne": intent_id},
             },
             {
                 "$push": {"recovery.request.next_requests": queued_request},
-                "$set": {"updated_at": now_utc()},
+                "$set": {"updated_at": now},
             },
             return_document=ReturnDocument.AFTER,
         )

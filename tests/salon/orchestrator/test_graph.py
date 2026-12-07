@@ -821,6 +821,96 @@ async def test_turn_entry_expires_retime_revision_and_queues_expired_drop_notice
     assert "chưa làm" in typed_state["messages"][-1].text
 
 
+async def test_turn_entry_sweeps_past_ttl_pending_proposal_and_emits_drop_notice_on_typed_turn_only(test_db, harness):
+    user, model, build = harness
+    await seed_mock_catalogue(test_db)
+    now = to_local(now_utc())
+    start = now + timedelta(days=2)
+
+    def _req(intent_id: str, at) -> dict:
+        return {
+            "intent_id": intent_id,
+            "kind": "book",
+            "service_ids": ["nail-son-gel"],
+            "service_wanted": True,
+            "day": {"iso": at.date().isoformat(), "spoken": "ngày kia"},
+            "held": {"iso": at.isoformat(), "spoken": "3 giờ chiều"},
+            "target_id": None,
+            "previous_at": None,
+            "asks": [],
+            "opened_turn_id": "old-turn",
+            "progress_turn_id": "old-turn",
+            "expires_at": (now + timedelta(minutes=30)).isoformat(),
+        }
+
+    def _queued_doc(intent_id: str, q_id: str, *, expires_at) -> dict:
+        return {
+            "intent_id": intent_id,
+            "assembly_key": f"k-{intent_id}",
+            "kind": "book",
+            "start_at": start,
+            "duration_minutes": 45,
+            "service_ids": ["nail-son-gel"],
+            "status": "pending",
+            "expires_at": expires_at,
+            "recovery": {
+                "request": {
+                    **_req(intent_id, start),
+                    "next_requests": [_req(q_id, start + timedelta(hours=1))],
+                },
+                "commit_turn_id": "old-turn",
+                "previous_digest": None,
+                "dropped_reported": False,
+            },
+        }
+
+    # 1) Button turn on an expired pending proposal with queued requests must NOT emit drop notices
+    p_btn = await ProposalRepository(test_db).insert(
+        _queued_doc("p-btn-exp", "q-btn-exp", expires_at=now + timedelta(minutes=10)),
+        user_id=str(user.id),
+        thread_id=THREAD_ID,
+        now=now - timedelta(minutes=2),
+    )
+    gate = await prepare(build)
+    await test_db.proposals.update_one({"_id": p_btn.id}, {"$set": {"expires_at": now - timedelta(minutes=1)}})
+    graph, ctx_btn = await build("btn-exp", kind="button")
+    btn_state = await graph.ainvoke(resume(gate, "approve"), CONFIG, context=ctx_btn)
+    assert btn_state["dropped_notices"] == []
+    assert btn_state["dropped_proposal_ids"] == []
+    saved_btn = await test_db.proposals.find_one({"_id": p_btn.id})
+    assert saved_btn["status"] == "expired" and saved_btn["recovery"]["dropped_reported"] is False
+    await test_db.proposals.delete_one({"_id": p_btn.id})
+
+    # 2) Typed turn sweeps a still-pending past-TTL proposal (even without checkpoint booking_intent)
+    #    and emits its drop-and-tell notice; prepare_only also handles naive intent expires_at safely.
+    p_sweep = await ProposalRepository(test_db).insert(
+        _queued_doc("p-sweep-exp", "q-sweep-exp", expires_at=now - timedelta(minutes=1)),
+        user_id=str(user.id),
+        thread_id=THREAD_ID,
+        now=now - timedelta(minutes=20),
+    )
+    graph, ctx_prep = await build("prep-naive-exp")
+    naive_intent = {
+        **_req("prep-naive", start),
+        "expires_at": (now - timedelta(minutes=1)).replace(tzinfo=None).isoformat(),
+        "status": "collecting",
+        "blocked_by_proposal_id": None,
+        "next_requests": [],
+    }
+    await graph.aupdate_state(CONFIG, {"booking_intent": naive_intent}, as_node="orchestrator")
+    prep_state = await graph.ainvoke({"prepare_only": True}, CONFIG, context=ctx_prep)
+    assert prep_state["booking_intent"] is None
+
+    graph, ctx_typed = await build("typed-sweep", "Chào em")
+    model.replies.append(AIMessage("Dạ em chào chị ạ."))
+    typed_state = await graph.ainvoke({}, CONFIG, context=ctx_typed)
+    saved_sweep = await test_db.proposals.find_one({"_id": p_sweep.id})
+    assert saved_sweep["status"] == "expired"
+    assert len(typed_state["dropped_notices"]) == 1
+    assert typed_state["dropped_proposal_ids"] == [str(p_sweep.id)]
+    assert "Sơn gel" in typed_state["dropped_notices"][0] and "chưa làm" in typed_state["messages"][-1].text
+
+
 @pytest.mark.parametrize("second_passes", [True, False], ids=["retry_then_pass", "second_fail_fallback"])
 async def test_salon_graph_verify_reply_loop(test_db, harness, monkeypatch, second_passes):
     user, model, build = harness

@@ -92,7 +92,7 @@ def build_salon_graph(db: AsyncIOMotorDatabase, user: User, holder: SnapshotHold
             recovery_turn_id=None if prepare else ctx.turn_id)
         intent = restored.get("booking_intent", state.get("booking_intent"))
         if prepare:
-            if intent and ctx.asked_at >= datetime.fromisoformat(intent["expires_at"]):
+            if intent and ensure_aware(ctx.asked_at) >= ensure_aware(datetime.fromisoformat(intent["expires_at"])):
                 restored["booking_intent"] = None
             return {**restored, "prepare_only": False, "prepared_turn_id": ctx.turn_id, "resume_request": None, "resume_turn_id": None,
                     "decision_target": None, "decision_action": None,
@@ -126,6 +126,7 @@ def build_salon_graph(db: AsyncIOMotorDatabase, user: User, holder: SnapshotHold
                 for it in expired_rev_items:
                     needed_sids.update(it.get("service_ids") or [])
                 retime_rev = None
+            await proposals.repo.expire_pending(str(user.id), thread_id=ctx.thread_id, now=ensure_aware(ctx.asked_at))
             unreported = await proposals.repo.unreported_expired_with_queue(str(user.id), thread_id=ctx.thread_id)
             for exp_prop in unreported:
                 for q in (exp_prop.recovery.request.get("next_requests") if exp_prop.recovery else []) or []:
@@ -143,6 +144,8 @@ def build_salon_graph(db: AsyncIOMotorDatabase, user: User, holder: SnapshotHold
                 if msg:
                     dropped_notices.append(msg)
                     dropped_proposal_ids.append(str(exp_prop.id))
+            if intent and intent.get("blocked_by_proposal_id") in dropped_proposal_ids:
+                intent = None
 
         return {"verify_retries": 0, "verify_route": "done", "booking_commit_result": None,
                 "booking_control_result": None, "booking_committed_turn_id": None, "pending_outcome": None,

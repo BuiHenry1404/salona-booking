@@ -16,8 +16,8 @@ WRITE_METHODS = {"create", "cancel", "reschedule", "approve", "create_from_inten
 ALLOWED = {
     ("app/agents/salon/booking/lifecycle.py", "self.proposals", "create_from_intent"),
     ("app/agents/salon/booking/lifecycle.py", "self.proposals.repo", "append_next_request"),
-    # Cổng ghi duy nhất của gói `salon` mới (Task 8) — decide_pending's
-    # apply_decision, sau khi veto() đã lọc nhãn.
+    # Cổng ghi duy nhất của gói `salon` (Spec v1.14): nút bấm đi qua
+    # `decide_and_advance` -> `apply_decision` -> `ProposalService.approve`.
     ("app/agents/salon/orchestrator/decide.py", "ProposalService(db)", "approve"),
     # Huỷ asyncio.Task của lượt cũ (supersede) trong `run_turn` của gói `salon`
     # (Task 15), không phải huỷ lịch.

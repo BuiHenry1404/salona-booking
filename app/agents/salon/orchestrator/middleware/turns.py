@@ -106,8 +106,8 @@ def current_question(messages: Sequence[BaseMessage]) -> str:
 
 
 def hint_codes(messages: Sequence[BaseMessage]) -> list[str]:
-    """Rejection codes from the latest verify hint (empty if none)."""
-    for message in reversed(messages):
+    """Rejection codes from the latest verify hint in the current turn (empty if none)."""
+    for message in reversed(messages[current_turn_start(messages):]):
         if is_verify_hint(message):
             return list(message.additional_kwargs[VERIFY_HINT_MARK])
     return []

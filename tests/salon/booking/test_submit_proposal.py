@@ -692,3 +692,55 @@ async def test_replay_after_approved_cancel_and_move_returns_proposal_closed_bef
         kind="book", start_at=dt_16.isoformat(), service_ids=["nail-son-gel"],
     )
     assert c_s2_exp["error"] == "proposal_closed" and c_s2_exp["status"] == "expired"
+
+
+@pytest.mark.asyncio
+async def test_move_overlapping_freed_own_and_other_customer_returns_slot_taken(test_db):
+    user = await a_user(test_db)
+    other = await a_user(test_db, phone="0988776655")
+    await seed_mock_catalogue(test_db)
+    await ShopService(test_db).set_hours("08:00", "19:00", [0])
+    now = to_local(now_utc())
+    mon = _next_weekday(now.date(), 0)
+    appts = AppointmentService(test_db)
+
+    a_own = await appts.create(
+        user, datetime(mon.year, mon.month, mon.day, 14, 0, tzinfo=TZ), None, service_ids=["nail-son-gel"]
+    )
+    b_move = await appts.create(
+        user, datetime(mon.year, mon.month, mon.day, 17, 0, tzinfo=TZ), None, service_ids=["toc-cat-nu"]
+    )
+    await appts.create(
+        other, datetime(mon.year, mon.month, mon.day, 15, 0, tzinfo=TZ), None, service_ids=["nail-son-gel"]
+    )
+    dt_1430 = datetime(mon.year, mon.month, mon.day, 14, 30, tzinfo=TZ)
+    holder = SnapshotHolder(test_db, user, asked_at=now, thread_id="th-mixed-overlap")
+
+    msgs = [
+        HumanMessage("Hủy lịch 2h rồi dời cắt tóc sang 2h30"),
+        _appt_msg([
+            {"source_tool": "resolve_target", "result": {"target": {"appointment_id": str(a_own.id)}}},
+            {"source_tool": "resolve_target", "result": {"target": {"appointment_id": str(b_move.id)}}},
+            {"source_tool": "parse_time", "result": {
+                "status": "valid", "purpose": "booking_slot",
+                "iso": dt_1430.isoformat(), "date": mon.isoformat(), "time": "14:30", "spoken": "2 giờ 30 chiều",
+            }},
+        ]),
+    ]
+
+    c_can, _ = await submit_proposal(
+        db=test_db, user=user, thread_id="th-mixed-overlap", turn_id="turn-1", asked_at=now,
+        holder=holder, messages=msgs, retime_revision=None,
+        kind="cancel", target_id=str(a_own.id),
+    )
+    assert c_can["status"] == "proposed"
+
+    c_mv, a_mv = await submit_proposal(
+        db=test_db, user=user, thread_id="th-mixed-overlap", turn_id="turn-1", asked_at=now,
+        holder=holder, messages=msgs, retime_revision=None,
+        kind="move", target_id=str(b_move.id), start_at=dt_1430.isoformat(), service_ids=[],
+    )
+    assert c_mv["error"] == "slot_taken"
+    assert c_mv["nearest"]
+    assert a_mv["status"] == "refused" and a_mv["reason"] == "slot_taken"
+    assert a_mv["nearest"] == c_mv["nearest"]
