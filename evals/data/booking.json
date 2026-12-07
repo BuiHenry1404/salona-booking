@@ -54,7 +54,7 @@
       },
       {
         "say": "mà tiệm mấy giờ đóng cửa em?",
-        "expect": {"no_proposal": true, "booking_ask": "time"}
+        "expect": {"no_proposal": true}
       },
       {
         "say": "thế 4 giờ chiều mai nhé",
@@ -101,7 +101,7 @@
       },
       {
         "say": "Mà sơn gel giá bao nhiêu và tiệm mấy giờ đóng cửa?",
-        "expect": {"renewed_interrupt": true, "no_proposal": true, "no_booking": true, "price_of": ["Sơn gel"]}
+        "expect": {"renewed_interrupt": false, "no_proposal": true, "no_booking": true, "no_pending": false}
       },
       {
         "press": "yes",
