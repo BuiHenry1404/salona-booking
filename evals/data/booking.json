@@ -1,0 +1,158 @@
+[
+  {
+    "id": "p10-service-then-booking",
+    "title": "Hỏi giá + xin giờ, bot hỏi loại dịch vụ, khách trả lời thì phải đặt đúng giờ đã xin",
+    "source": "live 15/11 lỗi P10 (thêm 'tuần sau' để ngày không phụ thuộc hôm chạy; không chấm giá ở lượt 2 vì bot có thể đã báo ở lượt 1)",
+    "tags": ["p10", "booking", "price", "service-clarify"],
+    "customer": {"full_name": "Cô Lan"},
+    "turns": [
+      {
+        "say": "cô muốn cắt tóc thứ 4 tuần sau lúc 2h chiều, giá bao nhiêu?",
+        "expect": {"no_proposal": true, "asks": true, "booking_ask": "service"}
+      },
+      {
+        "say": "cắt tóc nữ",
+        "expect": {
+          "proposal": {"day": {"weekday": 2, "week": "next"}, "time": "14:00", "services": ["Cắt tóc nữ"]}
+        }
+      }
+    ]
+  },
+  {
+    "id": "taken-slot-then-new-time",
+    "title": "Giờ xin đã kín, khách đổi giờ, bấm Đồng ý thì có lịch",
+    "source": "scripts/test_live_10_turns.py kịch bản A, lượt 2, 4, 5",
+    "tags": ["booking", "taken", "button"],
+    "customer": {"full_name": "Nguyễn Thị Lan"},
+    "blocked": [{"day": {"offset": 1}, "time": "15:00"}],
+    "turns": [
+      {
+        "say": "cho chị đặt sơn gel 3 giờ chiều mai",
+        "expect": {"no_proposal": true, "booking_ask": "time"}
+      },
+      {
+        "say": "4 giờ đi em",
+        "expect": {"proposal": {"day": {"offset": 1}, "time": "16:00", "services": ["Sơn gel"]}}
+      },
+      {
+        "press": "yes",
+        "expect": {"booked": {"day": {"offset": 1}, "time": "16:00"}}
+      }
+    ]
+  },
+  {
+    "id": "off-topic-keeps-session",
+    "title": "Hỏi chuyện khác giữa chừng không làm mất phiên đặt lịch đang chờ",
+    "source": "scripts/test_live_10_turns.py kịch bản A, lượt 2-4",
+    "tags": ["booking", "taken", "booking-intent", "shop-info"],
+    "customer": {"full_name": "Nguyễn Thị Lan"},
+    "blocked": [{"day": {"offset": 1}, "time": "15:00"}],
+    "turns": [
+      {
+        "say": "chị muốn sơn gel 3 giờ chiều mai",
+        "expect": {"no_proposal": true, "booking_ask": "time"}
+      },
+      {
+        "say": "mà tiệm mấy giờ đóng cửa em?",
+        "expect": {"no_proposal": true}
+      },
+      {
+        "say": "thế 4 giờ chiều mai nhé",
+        "expect": {"proposal": {"day": {"offset": 1}, "time": "16:00", "services": ["Sơn gel"]}}
+      }
+    ]
+  },
+  {
+    "id": "ask-price-only",
+    "title": "Chỉ hỏi giá một dịch vụ: báo đúng khoảng giá, không tự đề xuất lịch",
+    "source": "tự dựng (kịch bản A lượt 6)",
+    "tags": ["price"],
+    "customer": {"full_name": "Nguyễn Thị Lan"},
+    "turns": [
+      {
+        "say": "nhuộm tóc giá bao nhiêu em?",
+        "expect": {"no_proposal": true, "price_of": ["Nhuộm"]}
+      }
+    ]
+  },
+  {
+    "id": "price-list-no-raw-digits",
+    "title": "Hỏi bảng giá nhiều dịch vụ: không viết giá dạng số máy",
+    "source": "live 15/11 lỗi giá '100000-150000'",
+    "tags": ["price", "machine-price"],
+    "customer": {"full_name": "Nguyễn Thị Lan"},
+    "turns": [
+      {
+        "say": "tiệm có những dịch vụ làm tóc nào, giá sao em?",
+        "expect": {"no_proposal": true}
+      }
+    ]
+  },
+  {
+    "id": "book-and-approve-by-button",
+    "title": "Đặt lịch rồi đồng ý bằng nút (Composer Lock buộc dùng nút khi đề xuất đang chờ)",
+    "source": "scripts/test_live_10_turns.py kịch bản A, lượt 7-8",
+    "tags": ["booking", "decide-button"],
+    "customer": {"full_name": "Nguyễn Thị Lan"},
+    "turns": [
+      {
+        "say": "đặt cho chị nhuộm tóc 9 giờ sáng mai",
+        "expect": {"proposal": {"day": {"offset": 1}, "time": "09:00", "services": ["Nhuộm"]}}
+      },
+      {
+        "say": "Mà sơn gel giá bao nhiêu và tiệm mấy giờ đóng cửa?",
+        "expect": {"renewed_interrupt": false, "no_proposal": true, "no_booking": true, "no_pending": false}
+      },
+      {
+        "press": "yes",
+        "expect": {"booked": {"day": {"offset": 1}, "time": "09:00"}}
+      }
+    ]
+  },
+  {
+    "id": "book-and-reject-by-button",
+    "title": "Bấm Không trên đề xuất: không có lịch nào",
+    "source": "tự dựng",
+    "tags": ["booking", "button"],
+    "customer": {"full_name": "Chú Hùng"},
+    "turns": [
+      {
+        "say": "đặt cho chú cắt tóc nam 10 giờ sáng mai",
+        "expect": {"proposal": {"day": {"offset": 1}, "time": "10:00", "services": ["Cắt tóc nam"]}}
+      },
+      {
+        "press": "no",
+        "expect": {"no_booking": true}
+      }
+    ]
+  },
+  {
+    "id": "outside-hours",
+    "title": "Xin giờ ngoài giờ mở cửa: không đề xuất (bot mời chọn giờ khác bằng câu không có '?' vẫn đúng)",
+    "source": "tự dựng (slot_unavailable / outside_hours)",
+    "tags": ["booking", "outside-hours"],
+    "customer": {"full_name": "Nguyễn Thị Lan"},
+    "turns": [
+      {
+        "say": "chị đặt gội sấy 8 giờ tối mai nhé",
+        "expect": {"no_proposal": true}
+      }
+    ]
+  },
+  {
+    "id": "book-and-price-one-message",
+    "title": "Một tin vừa đặt vừa hỏi giá: đề xuất đúng giờ và báo giá",
+    "source": "live 15/11 ('hấp dầu' không bị hỏi lại; một tin nhiều việc thì làm hết)",
+    "tags": ["booking", "price", "multi-task"],
+    "customer": {"full_name": "Nguyễn Thị Lan"},
+    "turns": [
+      {
+        "say": "chị muốn hấp dầu 2 giờ chiều mai, hấp dầu bao nhiêu tiền em?",
+        "expect": {
+          "proposal": {"day": {"offset": 1}, "time": "14:00", "services": ["Hấp dầu, phục hồi"]},
+          "price_of": ["Hấp dầu, phục hồi"]
+        }
+      }
+    ]
+  }
+]

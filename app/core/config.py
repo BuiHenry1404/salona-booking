@@ -1,5 +1,6 @@
-from typing import Literal, Union, Optional
-from pydantic import SecretStr, field_validator, AnyUrl
+from typing import Literal, Optional, Union
+
+from pydantic import AnyUrl, SecretStr, field_validator, model_validator
 from pydantic_settings import BaseSettings, PydanticBaseSettingsSource
 
 # Chỉ tồn tại trong container (compose mount vào). Máy dev không có thì bỏ qua.
@@ -24,7 +25,6 @@ class Settings(BaseSettings):
     # Prod chạy HTTPS thì BẮT BUỘC true. Dev chạy HTTP nên phải tắt được,
     # vì trình duyệt không gửi cookie Secure qua http://.
     cookie_secure: bool
-    api_key: SecretStr
     login_max_attempts: int
     login_window_seconds: int
 
@@ -35,7 +35,7 @@ class Settings(BaseSettings):
     log_level: str
 
     # LLM Configuration
-    llm_provider: Literal["openai", "azure", "anthropic", "gemini", "openai_compatible"]
+    llm_provider: Literal["openai", "azure", "openai_compatible"]
 
     # OpenAI-compatible — endpoint bất kỳ nói giao thức OpenAI: gateway tự dựng,
     # nhà cung cấp khác, hoặc gateway chạy local. URL/key/model chỉ đến từ .env,
@@ -55,14 +55,6 @@ class Settings(BaseSettings):
     openai_api_key: Optional[SecretStr] = None
     openai_model: str
 
-    # Anthropic
-    anthropic_api_key: Optional[SecretStr] = None
-    anthropic_model: str
-
-    # Gemini
-    gemini_api_key: Optional[SecretStr] = None
-    gemini_model: str
-
     # Booking
     booking_slot_minutes: int
     booking_max_per_hour: int
@@ -75,17 +67,24 @@ class Settings(BaseSettings):
     # tự xoá sau ngần này ngày. Chỉ là dọn rác: lịch sử model chỉ đọc trong ngày,
     # nhật ký hiển thị nằm ở `conversations`, không bị TTL này chạm tới.
     checkpoint_ttl_days: int = 7
-    timezone: str
 
-    # Task 15 — đo benchmark `edge` ở cả hai chế độ trước khi đổi mặc định.
-    # Lưới phủ quyết lượt xác nhận (`reply.decide`): "full" giữ cả bốn lý do
-    # (phủ định/hoãn/hỏi/giờ khác); "time_only" chỉ giữ "giờ khác" + go-ahead,
-    # để phủ định/hoãn/hỏi đi tới bộ phân tích thay vì bị lưới chặn thẳng.
-    confirm_veto_mode: Literal["full", "time_only"] = "full"
-    # Luật giọng trong guard (lặp/xưng hô/giờ viết sai dạng): tắt (false) để đo
-    # ảnh hưởng tới điểm "tự nhiên" của judge — `claim`/`ask_without_proposal`
-    # và việc xoá tên tool luôn chạy, không phụ thuộc cờ này.
-    guard_voice_rules: bool = True
+    # Orchestrator: timeout (giây) của vòng orchestrate, của một task.
+    orch_orchestrate_timeout_seconds: int = 110
+    orch_task_timeout_seconds: int = 40
+    # Orchestrator: trần số lượt gọi LLM mỗi khách mỗi giờ, và số ngày giữ sổ cái chi phí.
+    orch_llm_calls_per_user_per_hour: int = 150
+    orch_ledger_ttl_days: int = 7
+
+    # Gói agent mới (app/agents/salon/) — trần theo lượt, tóm tắt
+    # hội thoại dài, và bộ nhớ dài hạn (spec §12, giá trị do plan chọn).
+    salon_model_calls_per_turn: int = 10
+    salon_tool_calls_per_turn: int = 12
+    salon_subagent_max_rounds: int = 4
+    salon_summary_trigger_tokens: int = 6000
+    salon_summary_keep_messages: int = 40
+    salon_memory_max_chars: int = 1200
+    salon_memory_timeout_seconds: int = 8
+    timezone: str
 
     # SĐT tiệm — hiện lên khi máy chủ hỏng để khách còn gọi được người thật.
     # Bắt buộc có giá trị thật trước khi chạy production.
@@ -100,7 +99,7 @@ class Settings(BaseSettings):
     telegram_bot_token: Optional[SecretStr] = None
     telegram_admin_chat_ids: str
 
-    # Redis — dedupe tin nhắn (Task 10). Comment dòng thì tắt, dùng thẳng Mongo
+    # Redis cache giờ/trạng thái tiệm. Để trống thì đọc trực tiếp Mongo
     # fallback — đường mặc định, không phải chế độ suy giảm.
     redis_url: Optional[str] = None
 
@@ -112,6 +111,27 @@ class Settings(BaseSettings):
             origins = [origin.strip() for origin in v.split(",") if origin.strip()]
             return origins
         return v if isinstance(v, list) else [str(v)]
+
+    @model_validator(mode="before")
+    @classmethod
+    def _ignore_retired_session_ttl(cls, values):
+        # Existing deployments may still carry this key in their strict dotenv file.
+        if isinstance(values, dict):
+            return {key: value for key, value in values.items() if key.lower() != "salon_session_ttl_minutes"}
+        return values
+
+    @model_validator(mode="after")
+    def _summary_keep_covers_a_turn(self):
+        """Ruling R11: `SummarizationMiddleware` giữ `salon_summary_keep_messages`
+        message cuối — phải nhiều hơn số message tối đa của một lượt (mỗi tool
+        call một AIMessage + một ToolMessage, mỗi lời gọi model một AIMessage,
+        câu khách + lời nhắc guard), không thì bản tóm tắt cắt vào lượt đang chạy."""
+        turn_max = 2 * self.salon_tool_calls_per_turn + self.salon_model_calls_per_turn + 2
+        if self.salon_summary_keep_messages < turn_max:
+            raise ValueError(
+                f"salon_summary_keep_messages={self.salon_summary_keep_messages} must be >= "
+                f"{turn_max} (2*salon_tool_calls_per_turn + salon_model_calls_per_turn + 2)")
+        return self
 
     # File sau thắng file trước: `.env` là gốc, `DOCKER_ENV_FILE` chỉ đè vài
     # khoá khác biệt trong container.

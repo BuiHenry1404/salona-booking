@@ -1,3 +1,4 @@
+from collections.abc import Sequence
 from datetime import datetime
 from typing import List, Optional
 
@@ -7,9 +8,22 @@ from pymongo.errors import DuplicateKeyError
 
 from app.core.config import settings
 from app.core.errors import SlotTakenError
-from app.core.slots import slot_keys_for
+from app.core.slots import booking_slot_keys
 from app.models.appointment import Appointment, CreatedVia
 from app.repositories.base import BaseRepository
+
+
+def _ignore_filter(ignore_id: Optional[str] = None, ignore_ids: Sequence[str] = ()) -> dict:
+    oids = [
+        ObjectId(item)
+        for item in ([ignore_id, *ignore_ids] if ignore_id else list(ignore_ids))
+        if item and ObjectId.is_valid(item)
+    ]
+    if len(oids) == 1:
+        return {"_id": {"$ne": oids[0]}}
+    if len(oids) > 1:
+        return {"_id": {"$nin": oids}}
+    return {}
 
 
 class AppointmentRepository(BaseRepository[Appointment]):
@@ -25,9 +39,17 @@ class AppointmentRepository(BaseRepository[Appointment]):
         duration_minutes: int,
         note: Optional[str],
         created_via: CreatedVia,
+        *,
+        service_ids: Optional[List[str]] = None,
+        session=None,
     ) -> Appointment:
         """Ghi lịch mới. Chặn trùng do chính MongoDB làm qua unique partial index
-        trên slot_keys — nguyên tử, không cần transaction, không cần khóa."""
+        trên slot_keys — nguyên tử, không cần transaction, không cần khóa.
+
+        Trong transaction (`session`), DuplicateKeyError làm Mongo ABORT cả
+        transaction phía server: mọi lệnh sau đó trên session này lỗi
+        NoSuchTransaction (nhãn TransientTransactionError) — xem
+        `ProposalService.approve`."""
         try:
             return await self.create({
                 "user_id": user_id,
@@ -35,29 +57,48 @@ class AppointmentRepository(BaseRepository[Appointment]):
                 "phone": phone,
                 "start_at": start_at,
                 "duration_minutes": duration_minutes,
-                "slot_keys": slot_keys_for(start_at, duration_minutes),
+                "slot_keys": booking_slot_keys(start_at),
+                "service_ids": list(service_ids) if service_ids else [],
                 "note": note,
                 "status": "booked",
                 "created_via": created_via,
-            })
+            }, session=session)
         except DuplicateKeyError as exc:
             raise SlotTakenError() from exc
 
-    async def find_active_at(self, user_id: str, start_at: datetime) -> Optional[Appointment]:
+    async def find_active_at(self, user_id: str, start_at: datetime, *,
+                             session=None) -> Optional[Appointment]:
         doc = await self.collection.find_one(
-            {"user_id": user_id, "start_at": start_at, "status": "booked"}
+            {"user_id": user_id, "start_at": start_at, "status": "booked"}, session=session
         )
         return Appointment(**doc) if doc else None
 
-    async def find_conflicting(self, slot_keys: List[str]) -> Optional[Appointment]:
-        """Lịch đang chiếm một trong các mốc này. Chỉ dùng để soạn thông báo lỗi
-        sau khi index đã từ chối — KHÔNG phải hàng rào chống trùng."""
-        doc = await self.collection.find_one(
-            {"slot_keys": {"$in": slot_keys}, "status": "booked"}
-        )
+    async def find_conflicting(
+        self,
+        slot_keys: List[str],
+        *,
+        user_id: Optional[str] = None,
+        ignore_id: Optional[str] = None,
+        ignore_ids: Sequence[str] = (),
+    ) -> Optional[Appointment]:
+        query = {"slot_keys": {"$in": slot_keys}, "status": "booked", **_ignore_filter(ignore_id, ignore_ids)}
+        if user_id is not None:
+            query["user_id"] = user_id
+        doc = await self.collection.find_one(query)
         return Appointment(**doc) if doc else None
 
-    async def cancel(self, appointment_id: str) -> bool:
+    async def occupied_keys(
+        self,
+        keys: list[str],
+        ignore_id: Optional[str] = None,
+        *,
+        ignore_ids: Sequence[str] = (),
+    ) -> set[str]:
+        """Read the same active, stored keys that Mongo's partial unique index enforces."""
+        query: dict = {"status": "booked", "slot_keys": {"$in": keys}, **_ignore_filter(ignore_id, ignore_ids)}
+        return set(await self.collection.distinct("slot_keys", query))
+
+    async def cancel(self, appointment_id: str, *, session=None) -> bool:
         """Chỉ đổi status. Document tự rơi khỏi partial index nên slot được giải
         phóng ngay, còn slot_keys giữ nguyên để tra cứu lịch sử."""
         if not ObjectId.is_valid(appointment_id):
@@ -65,6 +106,7 @@ class AppointmentRepository(BaseRepository[Appointment]):
         result = await self.collection.update_one(
             {"_id": ObjectId(appointment_id), "status": "booked"},
             {"$set": {"status": "cancelled"}},
+            session=session,
         )
         return result.modified_count == 1
 
@@ -79,27 +121,6 @@ class AppointmentRepository(BaseRepository[Appointment]):
             "status": "booked", "start_at": {"$gte": start, "$lt": end},
         }).sort("start_at", 1).to_list(length=500)
         return [Appointment(**d) for d in docs]
-
-    async def recent_past_for_user(
-        self, user_id: str, now: datetime, limit: int = 3
-    ) -> List[Appointment]:
-        """`limit` lịch ĐÃ QUA gần nhất của khách này, mới nhất trước — dùng
-        cho dòng "Khách đã đến:" của khối bối cảnh (Task 14).
-
-        `Status` của model chỉ có "booked"/"cancelled" (không có "done") —
-        lịch đã hủy không phải một lần khách thật sự tới, nên chỉ lọc
-        `status="booked"` (đã đặt và chưa hủy) với `start_at` ở quá khứ.
-        """
-        docs = await self.collection.find({
-            "user_id": user_id, "status": "booked", "start_at": {"$lt": now},
-        }).sort("start_at", -1).to_list(length=limit)
-        return [Appointment(**d) for d in docs]
-
-    async def created_since(self, user_id: str, since: datetime) -> bool:
-        """Có lịch nào của khách này được TẠO sau mốc `since` không — dùng để
-        quyết định dòng "Lần trước" (Task 14): còn ý định cũ mà khách ĐÃ đặt
-        lịch mới sau đó thì ý định ấy coi như xong, không nhắc lại."""
-        return await self.exists({"user_id": user_id, "created_at": {"$gt": since}})
 
     async def distinct_customers_by_month(
         self, start: datetime, end: datetime

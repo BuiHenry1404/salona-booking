@@ -1,108 +1,151 @@
 from datetime import datetime
-from typing import Any, Dict, List, Optional
 
 from bson import ObjectId
 from motor.motor_asyncio import AsyncIOMotorDatabase
 from pymongo import ReturnDocument
 
-from app.core.clock import local_day_bounds, now_utc, to_local
+from app.core.clock import ensure_aware, local_day_bounds, now_utc, to_local
 from app.models.proposal import Proposal
-from app.repositories.base import BaseRepository
 
 
-def _oid(proposal_id: str) -> Optional[ObjectId]:
-    return ObjectId(proposal_id) if ObjectId.is_valid(proposal_id or "") else None
+def _scope(user_id: str, thread_id: str) -> dict:
+    if not isinstance(thread_id, str) or not thread_id.strip():
+        raise ValueError("A proposal requires a thread_id")
+    return {"user_id": user_id, "thread_id": thread_id}
 
 
-class ProposalRepository(BaseRepository[Proposal]):
-    """Mọi lệnh đổi trạng thái đều có ĐIỀU KIỆN trạng thái cũ trong câu lọc —
-    nguyên tử trên một document, không cần transaction (mongo standalone)."""
+def _owned(user_id: str, thread_id: str, proposal_id) -> dict:
+    # Invalid client IDs match no document.
+    oid = ObjectId(proposal_id) if ObjectId.is_valid(proposal_id) else None
+    return {**_scope(user_id, thread_id), "_id": oid}
+
+
+class ProposalRepository:
+    """All proposal reads and conditional transitions use the trusted conversation scope."""
 
     def __init__(self, db: AsyncIOMotorDatabase):
-        super().__init__(db, Proposal, "proposals")
+        self.collection = db["proposals"]
 
-    async def insert(self, data: Dict[str, Any], *, now: datetime) -> Proposal:
-        """Như `BaseRepository.create` nhưng mốc `created_at` do service cấp —
-        cùng mốc với `expires_at`, nên hạn luôn đúng 10 phút kể từ lúc tạo."""
-        data = {**data, "created_at": now, "updated_at": now}
-        result = await self.collection.insert_one(data)
-        return Proposal(**{**data, "_id": result.inserted_id})
+    async def insert(self, data: dict, *, user_id: str, thread_id: str, now: datetime) -> Proposal:
+        doc = {**data, **_scope(user_id, thread_id), "created_at": now, "updated_at": now}
+        proposal = Proposal(**doc)
+        await self.collection.insert_one({**doc, "_id": proposal.id})
+        return proposal
 
-    async def supersede_pending(self, user_id: str) -> int:
-        result = await self.collection.update_many(
-            {"user_id": user_id, "status": "pending"},
-            {"$set": {"status": "superseded", "updated_at": now_utc()}},
+    async def by_assembly_key(self, user_id: str, key: str, *, thread_id: str) -> Proposal | None:
+        doc = await self.collection.find_one({**_scope(user_id, thread_id), "assembly_key": key})
+        return Proposal(**doc) if doc else None
+
+    async def expire_pending(self, user_id: str, *, thread_id: str, now: datetime) -> None:
+        now = ensure_aware(now)
+        await self.collection.update_many(
+            {**_scope(user_id, thread_id), "status": "pending", "expires_at": {"$lte": now}},
+            {"$set": {"status": "expired", "updated_at": now}},
         )
-        return result.modified_count
 
-    async def latest_for_user(self, user_id: str) -> Optional[Proposal]:
-        """Đề xuất MỚI NHẤT của khách (theo lúc tạo), bất kể trạng thái."""
-        doc = await self.collection.find_one({"user_id": user_id},
-                                             sort=[("created_at", -1)])
+    async def by_commit_turn(self, user_id: str, *, thread_id: str, turn_id: str) -> Proposal | None:
+        doc = await self.collection.find_one({**_scope(user_id, thread_id), "recovery.commit_turn_id": turn_id})
         return Proposal(**doc) if doc else None
 
-    async def get_owned(self, user_id: str, proposal_id: str) -> Optional[Proposal]:
-        oid = _oid(proposal_id)
-        if oid is None:
-            return None
-        doc = await self.collection.find_one({"_id": oid, "user_id": user_id})
+    async def outstanding(self, user_id: str, *, thread_id: str) -> Proposal | None:
+        doc = await self.collection.find_one(
+            {**_scope(user_id, thread_id), "status": {"$in": ["pending", "approving"]}},
+            sort=[("created_at", -1), ("_id", -1)],
+        )
         return Proposal(**doc) if doc else None
 
-    async def claim(self, user_id: str, proposal_id: str, *, now: datetime,
-                    turn_at: datetime) -> Optional[Proposal]:
-        """pending → approving, chỉ khi: đúng chủ, còn hạn, và tạo TRƯỚC lượt duyệt.
-        Hai lần duyệt chạy chồng thì đúng một lần claim được."""
-        oid = _oid(proposal_id)
-        if oid is None:
-            return None
+    async def latest_for_user(self, user_id: str, *, thread_id: str) -> Proposal | None:
+        doc = await self.collection.find_one(_scope(user_id, thread_id), sort=[("created_at", -1), ("_id", -1)])
+        return Proposal(**doc) if doc else None
+
+    async def get_owned(self, user_id: str, proposal_id: str, *, thread_id: str, session=None) -> Proposal | None:
+        doc = await self.collection.find_one(_owned(user_id, thread_id, proposal_id), session=session)
+        return Proposal(**doc) if doc else None
+
+    async def claim(self, user_id: str, proposal_id: str, *, thread_id: str, now: datetime,
+                    turn_at: datetime, session=None) -> Proposal | None:
         doc = await self.collection.find_one_and_update(
-            {"_id": oid, "user_id": user_id, "status": "pending",
+            {**_owned(user_id, thread_id, proposal_id), "status": "pending",
              "expires_at": {"$gt": now}, "created_at": {"$lt": turn_at}},
             {"$set": {"status": "approving", "approving_at": now}},
-            return_document=ReturnDocument.AFTER,
+            return_document=ReturnDocument.AFTER, session=session,
         )
         return Proposal(**doc) if doc else None
 
-    async def transition(self, proposal_id, from_status: str, to_status: str,
-                         extra: Optional[Dict[str, Any]] = None,
-                         match: Optional[Dict[str, Any]] = None) -> bool:
-        oid = proposal_id if isinstance(proposal_id, ObjectId) else _oid(proposal_id)
-        if oid is None:
-            return False
+    async def transition(self, proposal_id, from_status: str, to_status: str, extra: dict | None = None,
+                         *, user_id: str, thread_id: str, match: dict | None = None, session=None) -> bool:
         result = await self.collection.update_one(
-            {"_id": oid, "status": from_status, **(match or {})},
-            # `updated_at` = lúc đổi trạng thái: khối bối cảnh dùng nó để biết
-            # khách KHÔNG chốt từ khi nào (dòng "[declined: …]", lỗi live 3/6).
-            {"$set": {"status": to_status, "updated_at": now_utc(), **(extra or {})}},
+            {**(match or {}), **_owned(user_id, thread_id, proposal_id), "status": from_status},
+            {"$set": {**(extra or {}), "status": to_status, "updated_at": now_utc()}}, session=session,
         )
         return result.modified_count == 1
 
-    async def closed_earlier_today(self, user_id: str, before: datetime) -> List[Proposal]:
-        """Task 15 review: đề xuất của khách CÙNG NGÀY giờ VN với `before` (đề
-        xuất vừa được duyệt), TẠO TRƯỚC nó, và đã ĐÓNG mà khách KHÔNG chốt
-        (`rejected`/`superseded`/`expired` — không tính `approved`/`failed`/
-        `approving`/`pending`). `confirm.py` suy `confirm_fact["context"]` từ
-        danh sách này: có cái START_AT KHÁC đề xuất vừa duyệt → khách đã đổi
-        giờ ("changed_time"); có cái nào đó dù giờ không đổi → khách từng nói
-        không/bỏ dở trước khi chốt ("after_decline").
-
-        Thay cho `has_superseded_today_before` cũ (review: chỉ nhìn
-        `superseded` thì bỏ sót trường hợp phổ biến hơn — khách bị VETO
-        "giờ khác" đóng đề xuất cũ thành `rejected`, không phải `superseded`)."""
+    async def closed_earlier_today(self, user_id: str, before: datetime, *, thread_id: str) -> list[Proposal]:
         start, _ = local_day_bounds(to_local(before).date())
         cursor = self.collection.find({
-            "user_id": user_id, "status": {"$in": ["rejected", "superseded", "expired"]},
+            **_scope(user_id, thread_id), "status": {"$in": ["rejected", "superseded", "expired"]},
             "created_at": {"$gte": start, "$lt": before},
         })
         return [Proposal(**doc) async for doc in cursor]
 
-    async def increment_unclear(self, user_id: str, proposal_id: str) -> Optional[Proposal]:
-        oid = _oid(proposal_id)
-        if oid is None:
+    async def append_next_request(
+        self,
+        user_id: str,
+        proposal_id: str,
+        queued_request: dict,
+        *,
+        thread_id: str,
+        commit_turn_id: str,
+    ) -> Proposal | None:
+        """Atomically push a queued request onto Card #1 once per intent_id."""
+        intent_id = queued_request.get("intent_id")
+        if not intent_id:
             return None
+        now = now_utc()
         doc = await self.collection.find_one_and_update(
-            {"_id": oid, "user_id": user_id, "status": "pending"},
-            {"$inc": {"unclear_count": 1}},
+            {
+                **_owned(user_id, thread_id, proposal_id),
+                "status": "pending",
+                "expires_at": {"$gt": now},
+                "recovery.commit_turn_id": commit_turn_id,
+                "recovery.request.next_requests.intent_id": {"$ne": intent_id},
+            },
+            {
+                "$push": {"recovery.request.next_requests": queued_request},
+                "$set": {"updated_at": now},
+            },
             return_document=ReturnDocument.AFTER,
         )
         return Proposal(**doc) if doc else None
+
+    async def unreported_expired_with_queue(
+        self,
+        user_id: str,
+        *,
+        thread_id: str,
+    ) -> list[Proposal]:
+        """Expired proposals whose queued follow-up requests have not yet been reported dropped."""
+        docs = await self.collection.find(
+            {
+                **_scope(user_id, thread_id),
+                "status": "expired",
+                "recovery.dropped_reported": {"$ne": True},
+                "recovery.request.next_requests.0": {"$exists": True},
+            },
+            sort=[("created_at", 1), ("_id", 1)],
+        ).to_list(length=20)
+        return [Proposal(**d) for d in docs]
+
+    async def mark_dropped_reported(
+        self,
+        user_id: str,
+        proposal_id: str,
+        *,
+        thread_id: str,
+    ) -> bool:
+        """Mark an expired queued proposal's dropped follow-up requests as reported."""
+        res = await self.collection.update_one(
+            {**_owned(user_id, thread_id, proposal_id), "recovery.dropped_reported": {"$ne": True}},
+            {"$set": {"recovery.dropped_reported": True, "updated_at": now_utc()}},
+        )
+        return res.modified_count == 1

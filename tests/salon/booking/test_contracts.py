@@ -1,0 +1,123 @@
+import pytest
+from langchain_core.messages import HumanMessage
+from langgraph.checkpoint.memory import InMemorySaver
+from langgraph.errors import is_invalid_resume
+from langgraph.graph import END, START, StateGraph
+from langgraph.types import Command, interrupt
+from pydantic import TypeAdapter, ValidationError
+
+import app.agents.salon.booking as booking_pkg
+from app.agents.checkpoint import make_serde
+from app.agents.salon.booking import (
+    ProposalInterruptResume,
+    QueuedBookingRequest,
+    RetimeRevision,
+    contracts,
+)
+from app.agents.salon.orchestrator.state import SalonState
+
+
+def test_removed_structured_outcome_contracts_are_absent():
+    for removed in ("TurnOutcomeDict", "BookingMutationDict", "BookingDecisionDict", "EvidenceRef"):
+        assert not hasattr(booking_pkg, removed), removed
+        assert not hasattr(contracts, removed), removed
+
+
+def test_queued_request_keeps_turn_ids_through_checkpoint():
+    queued = {
+        "intent_id": "request-2",
+        "kind": "move",
+        "service_ids": [],
+        "service_wanted": False,
+        "day": None,
+        "held": None,
+        "target_id": "appointment-3",
+        "previous_at": {"iso": "2026-11-27T15:00:00+07:00", "spoken": "3 giờ chiều mai"},
+        "asks": ["day", "time"],
+        "opened_turn_id": "turn-1",
+        "progress_turn_id": "turn-2",
+        "expires_at": "2026-11-26T16:00:00+07:00",
+    }
+    valid = TypeAdapter(QueuedBookingRequest).validate_python(queued)
+    serde = make_serde()
+    decoded = serde.loads_typed(serde.dumps_typed(valid))
+
+    assert type(decoded) is dict  # noqa: E721
+    assert decoded == queued
+
+
+def test_retime_revision_roundtrips_through_checkpoint():
+    rev = {
+        "kind": "move",
+        "day": "2026-11-27",
+        "day_spoken": "Thứ Sáu 27/11",
+        "service_ids": ["nail-son-gel"],
+        "target_id": "appointment-3",
+        "previous_at": {"iso": "2026-11-27T15:00:00+07:00", "spoken": "3 giờ chiều mai"},
+        "next_requests": [],
+        "source_proposal_id": "prop-1",
+        "expires_at": "2026-11-26T16:00:00+07:00",
+    }
+    valid = TypeAdapter(RetimeRevision).validate_python(rev)
+    serde = make_serde()
+    decoded = serde.loads_typed(serde.dumps_typed(valid))
+
+    assert type(decoded) is dict  # noqa: E721
+    assert decoded == rev
+
+
+def test_resume_schema():
+    handled_messages = []
+
+    def proposal_gate(state: SalonState):
+        response = interrupt({"proposal_id": "proposal-1"}, response_schema=ProposalInterruptResume)
+        handled_messages.append(response["client_message_id"])
+        return {
+            "messages": [HumanMessage(response["message"], id=response["client_message_id"])],
+            "booking_control_result": {"action": response["action"]},
+        }
+
+    graph = StateGraph(SalonState)
+    graph.add_node("proposal_gate", proposal_gate)
+    graph.add_edge(START, "proposal_gate")
+    graph.add_edge("proposal_gate", END)
+    compiled = graph.compile(checkpointer=InMemorySaver(serde=make_serde()))
+    config = {"configurable": {"thread_id": "proposal-resume"}}
+
+    existing = HumanMessage("Chị muốn đặt lịch.", id="prior-message")
+    compiled.invoke({"messages": [existing]}, config)
+    before = compiled.get_state(config)
+    (pending,) = before.interrupts
+    assert pending.response_schema["additionalProperties"] is False
+    assert set(pending.response_schema["required"]) == {"action", "client_message_id"}
+
+    valid = {"action": "message", "client_message_id": "client-1", "message": "  Mấy giờ tiệm đóng?  "}
+    invalid = [
+        {"action": "message", "message": valid["message"]},
+        {"action": "message", "client_message_id": "client-1"},
+        {**valid, "message": "   "},
+        {**valid, "proposal_id": "proposal-2"},
+        {**valid, "target_id": "appointment-2"},
+        {**valid, "service_id": "nail-gel"},
+        {**valid, "iso": "2026-11-27T15:00:00+07:00"},
+        {**valid, "price": 180000},
+    ]
+    for payload in invalid:
+        with pytest.raises(ValidationError) as exc_info:
+            compiled.invoke(Command(resume={pending.id: payload}), config)
+        assert is_invalid_resume(exc_info.value)
+        after = compiled.get_state(config)
+        assert handled_messages == []
+        assert after.values["messages"] == [existing]
+        assert "booking_control_result" not in after.values
+        assert [item.id for item in after.interrupts] == [pending.id]
+
+    compiled.invoke(Command(resume={pending.id: valid}), config)
+    after = compiled.get_state(config)
+    assert after.values["messages"] == [
+        existing,
+        HumanMessage("Mấy giờ tiệm đóng?", id="client-1"),
+    ]
+    assert handled_messages == ["client-1"]
+    assert after.values["booking_control_result"] == {"action": "message"}
+    assert not after.interrupts

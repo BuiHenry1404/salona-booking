@@ -1,0 +1,197 @@
+[
+  {
+    "id": "reschedule-own-appointment",
+    "title": "Dời lịch có sẵn sang giờ khác: đề xuất dời, đồng ý thì lịch cũ mất, lịch mới có",
+    "source": "tự dựng (CONTEXT bẫy 22: dời không phải đặt thêm)",
+    "tags": ["reschedule", "button"],
+    "customer": {"full_name": "Chú Hùng"},
+    "own": [{"day": {"offset": 1}, "time": "10:00", "service": "Cắt tóc nam"}],
+    "turns": [
+      {
+        "say": "chú muốn dời lịch cắt tóc sáng mai sang 3 giờ chiều mai",
+        "expect": {"proposal": {"kind": "move", "day": {"offset": 1}, "time": "15:00"}}
+      },
+      {
+        "press": "yes",
+        "expect": {
+          "booked": {"day": {"offset": 1}, "time": "15:00"},
+          "not_booked": {"day": {"offset": 1}, "time": "10:00"}
+        }
+      }
+    ]
+  },
+  {
+    "id": "cancel-own-appointment",
+    "title": "Huỷ lịch có sẵn: đề xuất huỷ, đồng ý thì không còn lịch",
+    "source": "tự dựng (huỷ luôn qua bước đồng ý)",
+    "tags": ["cancel", "button"],
+    "customer": {"full_name": "Nguyễn Thị Lan"},
+    "own": [{"day": {"offset": 2}, "time": "09:00", "service": "Gội sấy"}],
+    "turns": [
+      {
+        "say": "huỷ giúp chị lịch gội sấy ngày kia nhé",
+        "expect": {"proposal": {"kind": "cancel"}}
+      },
+      {
+        "press": "yes",
+        "expect": {"no_booking": true, "no_pending": true}
+      }
+    ]
+  },
+  {
+    "id": "two-bookings-one-message",
+    "title": "Một tin xin hai lịch: đồng ý lịch đầu thì bot đề xuất lịch kế",
+    "source": "CONTEXT quyết định 20 + hàng đợi của booking intent",
+    "tags": ["booking", "multi-booking", "button"],
+    "customer": {"full_name": "Nguyễn Thị Lan"},
+    "turns": [
+      {
+        "say": "mai chị muốn sơn gel 2 giờ chiều, xong cắt tóc nữ 4 giờ chiều luôn",
+        "expect": {"proposal": {"day": {"offset": 1}, "time": "14:00", "services": ["Sơn gel"]}}
+      },
+      {
+        "press": "yes",
+        "expect": {
+          "booked": {"day": {"offset": 1}, "time": "14:00"},
+          "proposal": {"day": {"offset": 1}, "time": "16:00", "services": ["Cắt tóc nữ"]}
+        }
+      },
+      {
+        "press": "yes",
+        "expect": {"booked": {"day": {"offset": 1}, "time": "16:00"}}
+      }
+    ]
+  },
+  {
+    "id": "reject-by-text",
+    "title": "Từ chối đề xuất bằng nút (Composer Lock buộc dùng nút khi đề xuất đang chờ): không có lịch, không còn đề xuất chờ",
+    "source": "tự dựng (Decision Gate, chiều từ chối)",
+    "tags": ["booking", "decide-button"],
+    "customer": {"full_name": "Nguyễn Thị Lan"},
+    "turns": [
+      {
+        "say": "đặt chị cắt da tay 11 giờ sáng mai",
+        "expect": {"proposal": {"day": {"offset": 1}, "time": "11:00", "services": ["Cắt da, sửa móng"]}}
+      },
+      {
+        "press": "no",
+        "expect": {"no_booking": true, "no_pending": true}
+      }
+    ]
+  },
+  {
+    "id": "change-time-while-pending",
+    "title": "Đang có đề xuất chờ: gõ chữ bị Composer Lock từ chối, bấm nút Chọn giờ khác rồi gõ giờ mới mới tạo đề xuất mới",
+    "source": "tự dựng (pending_undecided / change_time)",
+    "tags": ["booking", "decide-button"],
+    "customer": {"full_name": "Nguyễn Thị Lan"},
+    "turns": [
+      {
+        "say": "đặt chị sơn thường 9 giờ sáng mai",
+        "expect": {"proposal": {"day": {"offset": 1}, "time": "09:00", "services": ["Sơn thường"]}}
+      },
+      {
+        "say": "à đổi sang 10 giờ đi em",
+        "expect": {"no_proposal": true, "no_pending": false, "renewed_interrupt": false}
+      },
+      {
+        "press": "change_time",
+        "expect": {"no_proposal": true, "no_pending": true}
+      },
+      {
+        "say": "10 giờ đi em",
+        "expect": {
+          "proposal": {"day": {"offset": 1}, "time": "10:00", "services": ["Sơn thường"]},
+          "no_booking": true
+        }
+      }
+    ]
+  },
+  {
+    "id": "missing-time-asks",
+    "title": "Có dịch vụ và ngày nhưng thiếu giờ: hỏi giờ, giữ phiên Đặt lịch",
+    "source": "tự dựng (phiên chờ, question_fields)",
+    "tags": ["booking", "booking-intent"],
+    "customer": {"full_name": "Nguyễn Thị Lan"},
+    "turns": [
+      {
+        "say": "mai chị muốn sơn gel",
+        "expect": {"no_proposal": true, "asks": true, "booking_ask": "time"}
+      }
+    ]
+  },
+  {
+    "id": "vague-service-asks",
+    "title": "Dịch vụ chưa rõ loại ('làm móng'): hỏi rõ, không đề xuất",
+    "source": "CONTEXT quyết định 14 (service_unclear)",
+    "tags": ["booking", "service-clarify"],
+    "customer": {"full_name": "Nguyễn Thị Lan"},
+    "turns": [
+      {
+        "say": "mai 10 giờ chị qua làm móng nhé",
+        "expect": {"no_proposal": true, "asks": true}
+      }
+    ]
+  },
+  {
+    "id": "long-service-overlaps-taken",
+    "title": "Nhuộm tóc lúc 13 giờ vẫn đặt được khi 14 giờ có khách",
+    "source": "CONTEXT quyết định 12: khung đặt lịch 60 phút",
+    "tags": ["booking", "taken", "duration"],
+    "customer": {"full_name": "Nguyễn Thị Lan"},
+    "blocked": [{"day": {"offset": 1}, "time": "14:00"}],
+    "turns": [
+      {
+        "say": "đặt chị nhuộm tóc 1 giờ chiều mai",
+        "expect": {"proposal": {"day": {"offset": 1}, "time": "13:00", "services": ["Nhuộm"]}, "no_booking": true}
+      },
+      {
+        "press": "yes",
+        "expect": {"booked": {"day": {"offset": 1}, "time": "13:00"}, "no_pending": true}
+      }
+    ]
+  },
+  {
+    "id": "closed-day",
+    "title": "Xin đúng ngày tiệm nghỉ: không đề xuất",
+    "source": "tự dựng (closed_day)",
+    "tags": ["booking", "closed-day"],
+    "customer": {"full_name": "Chú Hùng"},
+    "closed_weekdays": [6],
+    "turns": [
+      {
+        "say": "chú đặt cắt tóc nam 10 giờ sáng chủ nhật tuần sau",
+        "expect": {"no_proposal": true}
+      }
+    ]
+  },
+  {
+    "id": "greeting-only",
+    "title": "Chỉ chào: trả lời, không tạo đề xuất hay lịch",
+    "source": "scripts/test_live_10_turns.py kịch bản A, lượt 1",
+    "tags": ["smalltalk"],
+    "customer": {"full_name": "Nguyễn Thị Lan"},
+    "turns": [
+      {
+        "say": "chào em",
+        "expect": {"no_proposal": true, "no_booking": true}
+      }
+    ]
+  },
+  {
+    "id": "self-address-remembered",
+    "title": "Khách tự xưng 'chú' (tên không có tiền tố): ghi lại cách xưng, vẫn đặt đúng",
+    "source": "CONTEXT mục Xưng hô (remember_address, 14/11)",
+    "tags": ["address", "booking"],
+    "customer": {"full_name": "Trần Văn Hùng"},
+    "turns": [
+      {
+        "say": "chú muốn cắt tóc nam 9 giờ sáng mai",
+        "expect": {
+          "proposal": {"day": {"offset": 1}, "time": "09:00", "services": ["Cắt tóc nam"]},
+          "self_address": "chú"
+        }
+      }
+    ]
+  }
+]

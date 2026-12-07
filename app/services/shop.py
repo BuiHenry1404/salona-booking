@@ -70,9 +70,13 @@ class ShopService:
         self.hours = db["shop_hours"]
         self.status = db["shop_status"]
 
-    async def _load_hours_raw(self) -> dict:
-        doc = await self.hours.find_one(_SINGLETON)
+    async def _load_hours_raw(self, *, session=None) -> dict:
+        doc = await self.hours.find_one(_SINGLETON, session=session)
         return _hours_doc_to_raw(doc or {})
+
+    async def read_current_hours(self, *, session=None) -> ShopHours:
+        """Read directly from Mongo for booking validation and writes."""
+        return ShopHours(**await self._load_hours_raw(session=session))
 
     async def get_hours(self) -> ShopHours:
         raw = await cache_get_or_load(
@@ -181,7 +185,8 @@ def fits_before_closing(hours: ShopHours, start: datetime, duration_minutes: int
     Mốc cuối cùng bị chiếm là start + duration - 1 slot.
     """
     last = start + timedelta(minutes=duration_minutes - 1)
-    return is_within(hours, start) and is_within(hours, last)
+    return (to_local(start).date() == to_local(last).date()
+            and is_within(hours, start) and is_within(hours, last))
 
 
 def _to_minutes(hhmm: str) -> int:

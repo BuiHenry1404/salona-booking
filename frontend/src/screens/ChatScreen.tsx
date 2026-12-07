@@ -14,29 +14,37 @@ import { useSpeechInput } from "../hooks/useSpeechInput";
 import "./ChatScreen.css";
 
 /**
- * Màn hình chính: thẻ trạng thái tiệm, khung chat streaming, ô nhập có mic.
- * Chỉ VẼ — mọi logic dòng chở (queue offline, stream token, canonical
- * complete, tool state) đã nằm trong `useAgentStream`.
+ * Màn hình chính: thẻ trạng thái tiệm, khung chat, ô nhập có mic.
+ * `useAgentStream` quản lý các lượt chat, hàng đợi và đề xuất mới nhất.
  */
 export function ChatScreen() {
   // Đọc TRONG component chứ không phải hằng số module: hằng số bị đóng băng
   // lúc import, `vi.stubEnv` trong test sẽ không tác dụng.
   const shopPhone = import.meta.env.VITE_SHOP_PHONE ?? "";
-  // `connected` không destruct — offline đã đủ cho UI, destruct mà không dùng
-  // thì noUnusedLocals của tsc bắt.
-  const { messages, steps, phase, offline, failed, proposal, send, confirm } = useAgentStream();
+  const {
+    messages, steps, phase, connected, offline, failed, interrupt, interruptStale, send, confirm,
+  } = useAgentStream();
   const { status, loading } = useShopStatus();
   const { fullName } = useAuth();
   const [draft, setDraft] = useState("");
   const bottomRef = useRef<HTMLDivElement>(null);
-  // Đồng hồ riêng để tự "hết hạn" nút Đồng ý/Không mà không cần server đẩy
-  // sự kiện mới — khách im lặng quá lâu thì nút phải mờ đi tại chỗ.
-  const [now, setNow] = useState(() => Date.now());
+  const expiresAt = interrupt ? Date.parse(interrupt.value.expires_at) : NaN;
+  const [now, setNow] = useState(Date.now);
   useEffect(() => {
-    const timer = setInterval(() => setNow(Date.now()), 15000);
-    return () => clearInterval(timer);
-  }, []);
-  const proposalExpired = proposal ? now > Date.parse(proposal.expiresAt) : false;
+    if (!Number.isFinite(expiresAt)) return;
+    let timer: ReturnType<typeof setTimeout>;
+    const updateExpiry = () => {
+      const current = Date.now();
+      setNow(current);
+      if (current < expiresAt) {
+        timer = setTimeout(updateExpiry, Math.min(expiresAt - current, 2_147_483_647));
+      }
+    };
+    updateExpiry();
+    return () => clearTimeout(timer);
+  }, [expiresAt]);
+  const proposalExpired = !(now < expiresAt);
+  const composerLocked = Boolean(interrupt) && !proposalExpired && !interruptStale;
   // Transcript NỐI THÊM vào ô nhập (không gửi ngay) — khách muốn xem lại và
   // sửa trước khi gửi. Nối tại ranh giới bằng đúng MỘT khoảng trắng: bỏ
   // whitespace thừa ở đuôi draft, trim transcript phòng thủ, draft toàn
@@ -52,17 +60,24 @@ export function ChatScreen() {
   );
 
   useEffect(() => {
+    if (composerLocked && speech.listening) {
+      speech.stop();
+    }
+  }, [composerLocked, speech.listening, speech.stop]);
+
+  useEffect(() => {
     // CSS reduced-motion không kiểm soát được behavior JS — hỏi trực tiếp.
     const reduce = window.matchMedia?.("(prefers-reduced-motion: reduce)")?.matches;
     bottomRef.current?.scrollIntoView({ behavior: reduce ? "auto" : "smooth" });
   }, [messages, steps, phase]);
 
   const sendDraft = useCallback(() => {
+    if (composerLocked) return;
     const text = draft.trim();
     if (!text) return;
     send(text); // offline thì hook tự xếp hàng đợi — UI không chặn
     setDraft("");
-  }, [draft, send]);
+  }, [composerLocked, draft, send]);
 
   // Enter = gửi, Shift+Enter = xuống dòng, đang gõ IME = không gửi (Enter
   // lúc này là chọn chữ gợi ý). Form submit và Enter dùng CHUNG sendDraft.
@@ -77,11 +92,6 @@ export function ChatScreen() {
     event.preventDefault();
     sendDraft();
   }
-
-  // Caret chỉ thuộc về tin CUỐI CÙNG của toàn timeline khi nó là bot đang
-  // stream — không phải "bot cuối bất kể phía sau còn user". Khách nhắn thêm
-  // giữa chừng thì bot cũ phải ngừng nhấp nháy, mắt họ đang ở tin mới nhất.
-  const lastMessageId = messages[messages.length - 1]?.id;
 
   return (
     <div className="chat">
@@ -121,22 +131,26 @@ export function ChatScreen() {
             role={m.role}
             text={m.text}
             pending={m.pending}
-            streaming={phase === "answering" && m.role === "bot" && m.id === lastMessageId}
           />
         ))}
 
         <ToolProgress steps={steps} />
 
-        {/* CHỈ đề xuất GẦN NHẤT mới có nút, và chỉ khi không còn lượt nào
-            đang chạy — bấm xong `confirm()` xoá proposal ngay nên không có
-            chuyện bấm đúp gửi hai lần. */}
-        {proposal && phase === "idle" && (
-          <ConfirmButtons
-            proposal={proposal}
-            onConfirm={confirm}
-            expired={proposalExpired}
-            disabled={offline}
-          />
+        {interrupt && (
+          <>
+            <ConfirmButtons
+              interrupt={interrupt}
+              onConfirm={(action) => confirm(action, interrupt.id)}
+              expired={proposalExpired}
+              offline={!connected}
+              disabled={phase !== "idle" || interruptStale}
+            />
+            {composerLocked && (
+              <p className="confirm-lock-hint" role="status">
+                Anh chị bấm một nút trên thẻ để tiếp tục ạ.
+              </p>
+            )}
+          </>
         )}
 
         {phase === "thinking" && (
@@ -173,6 +187,7 @@ export function ChatScreen() {
           className="chat__input"
           rows={2}
           value={draft}
+          disabled={composerLocked}
           placeholder="Anh chị nhắn ở đây…"
           onChange={(e) => setDraft(e.target.value)}
           onKeyDown={onKeyDown}
@@ -182,6 +197,7 @@ export function ChatScreen() {
           <button
             type="button"
             className={speech.listening ? "iconbtn iconbtn--on" : "iconbtn"}
+            disabled={composerLocked}
             onClick={speech.toggle}
             aria-label={speech.listening ? "Dừng nói" : "Nói thay vì gõ"}
           >
@@ -191,7 +207,7 @@ export function ChatScreen() {
             </svg>
           </button>
         )}
-        <button type="submit" className="iconbtn iconbtn--send" disabled={!draft.trim()}>
+        <button type="submit" className="iconbtn iconbtn--send" disabled={composerLocked || !draft.trim()}>
           Gửi
         </button>
       </form>

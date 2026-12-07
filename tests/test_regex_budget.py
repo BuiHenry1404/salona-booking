@@ -1,27 +1,22 @@
-"""Hàng rào số lượng regex (`re.compile`) trong tầng AI Agent (`app/agents/booking_graph/`).
-
-Spec `2026-10-27-regex-reduction-design.md`: cắt từ 45 xuống còn đúng 3 regex:
-- `timeparse.py`: 1 (`_FULL` theo bẫy #11 CONTEXT.md)
-- `guard.py`: 2 (`_TOOL_GROUP`, `_TOOL_BARE` trong `strip_tool_names`)
-- Mọi module khác trong `app/agents/booking_graph/`: 0 regex.
+"""Hàng rào regex trong tầng AI Agent: gói `salon` không `import re` ở đâu cả
+và không có `re.compile` nào (spec 2026-11-08-subagents-rebuild). Gói agent cũ
+(có ngân sách 2 regex) đã xoá ở Task 16 — chỉ còn một gói để quét.
 """
+import ast
 import pathlib
 import re
 
-ROOT = pathlib.Path(__file__).resolve().parents[1] / "app" / "agents" / "booking_graph"
+ROOT_SALON = pathlib.Path(__file__).resolve().parents[1] / "app" / "agents" / "salon"
 
-EXPECTED_BUDGET = {
-    "timeparse.py": 1,
-    "guard.py": 2,
-}
+EXPECTED_BUDGET_SALON: dict[str, int] = {}
 
 
-def test_agent_regex_budget_is_at_most_three():
-    import ast
-    actual = {}
-    re_importers = set()
-    for path in sorted(ROOT.rglob("*.py")):
-        rel = str(path.relative_to(ROOT))
+def _scan(root: pathlib.Path) -> tuple[dict[str, int], set[str]]:
+    """Đếm `re.compile(` và thu module import `re`, ở mọi file `.py` dưới `root`."""
+    actual: dict[str, int] = {}
+    re_importers: set[str] = set()
+    for path in sorted(root.rglob("*.py")):
+        rel = str(path.relative_to(root))
         src = path.read_text(encoding="utf-8")
         count = len(re.findall(r"re\.compile\(", src))
         if count:
@@ -32,8 +27,12 @@ def test_agent_regex_budget_is_at_most_three():
                 re_importers.add(rel)
             elif isinstance(node, ast.ImportFrom) and node.module == "re":
                 re_importers.add(rel)
-    assert actual == EXPECTED_BUDGET, f"Vượt ngân sách regex tầng agent: {actual}"
-    assert re_importers == set(EXPECTED_BUDGET.keys()), (
-        f"Module ngoài ngân sách import re: {re_importers}"
-    )
+    return actual, re_importers
 
+
+def test_salon_package_has_no_regex():
+    actual, re_importers = _scan(ROOT_SALON)
+    assert actual == EXPECTED_BUDGET_SALON, f"Vượt ngân sách regex gói salon: {actual}"
+    assert re_importers == set(EXPECTED_BUDGET_SALON.keys()), (
+        f"Module trong gói salon import re: {re_importers}"
+    )

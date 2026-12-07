@@ -1,7 +1,7 @@
-from datetime import datetime
-from typing import Literal, Optional
+from datetime import datetime, timezone
+from typing import Any, List, Literal, Optional
 
-from pydantic import BaseModel
+from pydantic import BaseModel, Field, field_validator
 
 from app.models.base import BaseDocument
 
@@ -19,6 +19,22 @@ class TargetSnapshot(BaseModel):
     status: str
     start_at: datetime
 
+    @field_validator("start_at", mode="before")
+    @classmethod
+    def _ensure_target_tz(cls, v: Any) -> Any:
+        if isinstance(v, datetime) and v.tzinfo is None:
+            return v.replace(tzinfo=timezone.utc)
+        return v
+
+
+class AssemblyRecovery(BaseModel):
+    """Resolved request and queue captured in the original proposal insert."""
+
+    request: dict
+    commit_turn_id: str | None = None
+    previous_digest: str | None = None
+    dropped_reported: bool = False
+
 
 class Proposal(BaseDocument):
     """Một đề xuất đặt/dời/hủy đang chờ khách đồng ý.
@@ -29,10 +45,16 @@ class Proposal(BaseDocument):
     """
 
     user_id: str
+    # Historical documents predate thread-scoped assembly.
+    thread_id: Optional[str] = None
+    intent_id: Optional[str] = None
+    assembly_key: Optional[str] = None
+    recovery: Optional[AssemblyRecovery] = None
     kind: ProposalKind
     start_at: datetime
     note: Optional[str] = None
     duration_minutes: int
+    service_ids: Optional[List[str]] = Field(default_factory=list)  # None keeps the move target’s services
     appointment_id: Optional[str] = None          # lịch đích của move/cancel
     target_snapshot: Optional[TargetSnapshot] = None
     status: ProposalStatus = "pending"
@@ -42,3 +64,10 @@ class Proposal(BaseDocument):
     approved_at: Optional[datetime] = None
     result_appointment_id: Optional[str] = None
     error: Optional[str] = None
+
+    @field_validator("start_at", "expires_at", "approving_at", "approved_at", mode="before")
+    @classmethod
+    def _ensure_proposal_tz(cls, v: Any) -> Any:
+        if isinstance(v, datetime) and v.tzinfo is None:
+            return v.replace(tzinfo=timezone.utc)
+        return v

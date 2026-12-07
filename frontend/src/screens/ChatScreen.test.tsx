@@ -3,6 +3,23 @@ import userEvent from "@testing-library/user-event";
 import { MemoryRouter } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ChatScreen } from "./ChatScreen";
+import type { BookingInterrupt, ProposalAction } from "../hooks/useAgentStream";
+
+const booking: BookingInterrupt = {
+  id: "I1",
+  value: {
+    type: "booking_proposal",
+    proposal_id: "p1",
+    kind: "book",
+    expires_at: "2030-01-01T00:00:00+07:00",
+    summary: "Đặt lịch 3 giờ chiều mai",
+    actions: [
+      { action: "approve", label: "Đồng ý" },
+      { action: "change_time", label: "Chọn giờ khác" },
+      { action: "reject", label: "Không đặt" },
+    ],
+  },
+};
 
 /** Tất cả mock đều là object mutate được — test gán giá trị rồi rerender.
  * Factory chỉ trả closure đọc biến lúc GỌI nên không dính TDZ khi hoisted. */
@@ -15,18 +32,14 @@ const stream = {
     pending?: boolean;
   }>,
   steps: [] as Array<{ name: string; label: string; done: boolean; ok: boolean }>,
-  phase: "idle" as "idle" | "thinking" | "tool" | "answering",
+  phase: "idle" as "idle" | "thinking" | "tool",
   connected: true,
   offline: false,
   failed: false,
-  proposal: null as {
-    id: string;
-    kind: "book" | "move" | "cancel";
-    expiresAt: string;
-    whenSpoken: string;
-  } | null,
+  interrupt: null as BookingInterrupt | null,
+  interruptStale: false,
   send: vi.fn<(text: string) => void>(),
-  confirm: vi.fn<(decision: "yes" | "no") => void>(),
+  confirm: vi.fn<(action: ProposalAction, interruptId: string) => void>(),
 };
 
 const shop = {
@@ -74,15 +87,18 @@ beforeEach(() => {
   stream.messages = [];
   stream.steps = [];
   stream.phase = "idle";
+  stream.connected = true;
   stream.offline = false;
   stream.failed = false;
-  stream.proposal = null;
+  stream.interrupt = null;
+  stream.interruptStale = false;
   stream.send = vi.fn<(text: string) => void>();
-  stream.confirm = vi.fn<(decision: "yes" | "no") => void>();
+  stream.confirm = vi.fn<(action: ProposalAction, interruptId: string) => void>();
   shop.status = { is_busy: false, busy_until: null, minutes_left: null };
   shop.loading = false;
   speech.supported = true;
   speech.listening = false;
+  speech.stop = vi.fn();
   speech.toggle = vi.fn();
   speechOnTranscript = null;
   authFullName = "Cô Lan";
@@ -92,6 +108,7 @@ beforeEach(() => {
 
 afterEach(() => {
   vi.unstubAllEnvs();
+  vi.useRealTimers();
 });
 
 describe("ChatScreen", () => {
@@ -138,24 +155,6 @@ describe("ChatScreen", () => {
     renderChat();
     expect(screen.getByText("mai 3h làm tóc được không con")).toBeInTheDocument();
     expect(screen.getByText("Dạ mai 3 giờ chiều còn trống ạ")).toBeInTheDocument();
-  });
-
-  it("7. answering: CHỈ bot cuối có caret, bot cũ không có, đúng số bubble", () => {
-    stream.messages = [
-      { id: "1", role: "bot", text: "câu bot cũ" },
-      { id: "2", role: "user", text: "hỏi tiếp" },
-      { id: "3", role: "bot", text: "đang stream" },
-    ];
-    stream.phase = "answering";
-    renderChat();
-
-    const bubbles = document.querySelectorAll(".bubble");
-    expect(bubbles.length).toBe(3);
-    const carets = document.querySelectorAll(".caret");
-    expect(carets.length).toBe(1);
-    // Caret nằm trong bubble "đang stream".
-    expect(bubbles[2].querySelector(".caret")).not.toBeNull();
-    expect(bubbles[0].querySelector(".caret")).toBeNull();
   });
 
   it("8. thinking: role=status, chữ cho trình đọc màn hình", () => {
@@ -219,7 +218,7 @@ describe("ChatScreen", () => {
   });
 
   it("16. KHÔNG có nút dừng AI", () => {
-    stream.phase = "answering";
+    stream.phase = "tool";
     renderChat();
     expect(screen.queryByRole("button", { name: /dừng/i })).not.toBeInTheDocument();
   });
@@ -349,21 +348,6 @@ describe("ChatScreen", () => {
     );
   });
 
-  it("31. answering nhưng tin CUỐI timeline là user: KHÔNG bubble nào có caret", () => {
-    // Bot đang stream giữa chừng thì khách nhắn thêm — caret trên bot cũ
-    // là sai vì mắt người dùng đang ở tin user dưới cùng.
-    stream.messages = [
-      { id: "bot1", role: "bot", text: "đang trả lời" },
-      { id: "user2", role: "user", text: "hỏi thêm" },
-    ];
-    stream.phase = "answering";
-    renderChat();
-
-    const bubbles = document.querySelectorAll(".bubble");
-    expect(bubbles.length).toBe(2);
-    expect(document.querySelectorAll(".caret").length).toBe(0);
-  });
-
   it("32. append transcript: draft dư whitespace đuôi + transcript thừa khoảng trắng → nối đúng MỘT khoảng trắng", async () => {
     renderChat();
     fireEvent.change(screen.getByLabelText(/nhắn cho tiệm/i), {
@@ -397,81 +381,128 @@ describe("ChatScreen", () => {
     expect(link).toHaveAttribute("href", "/lich-su");
   });
 
-  it("36. có proposal + phase idle: hiện nút Đồng ý/Không", () => {
-    stream.proposal = {
-      id: "p1",
-      kind: "book",
-      expiresAt: "2030-01-01T00:00:00+07:00",
-      whenSpoken: "Đặt lịch 3 giờ chiều mai",
-    };
+  it("shows the current card while idle", () => {
+    stream.interrupt = booking;
     renderChat();
+    const card = screen.getByRole("group", { name: "Xác nhận đề xuất" });
+    expect(card).toHaveTextContent("Đặt lịch 3 giờ chiều mai");
+    expect(screen.getByRole("button", { name: "Chọn giờ khác" })).toBeEnabled();
+  });
+
+  it("removes the action card when a complete clears the interrupt", () => {
+    stream.interrupt = booking;
+    const view = renderChat();
     expect(screen.getByRole("button", { name: "Đồng ý" })).toBeInTheDocument();
-    expect(screen.getByRole("button", { name: "Không" })).toBeInTheDocument();
+
+    stream.interrupt = null;
+    view.rerender(<MemoryRouter><ChatScreen /></MemoryRouter>);
+
+    expect(screen.queryByRole("group", { name: "Xác nhận đề xuất" })).not.toBeInTheDocument();
   });
 
-  it("37. KHÔNG có proposal: không render nút Đồng ý/Không", () => {
+  it.each(["thinking", "tool"] as const)(
+    "keeps the current card visible and disabled during %s without a network warning",
+    (phase) => {
+      stream.interrupt = booking;
+      stream.phase = phase;
+      renderChat();
+      expect(screen.getByText("Đặt lịch 3 giờ chiều mai")).toBeInTheDocument();
+      expect(screen.getByRole("button", { name: "Đồng ý" })).toBeDisabled();
+      expect(screen.getByRole("button", { name: "Chọn giờ khác" })).toBeDisabled();
+      expect(screen.getByRole("button", { name: "Không đặt" })).toBeDisabled();
+      expect(screen.queryByText(/mất mạng/i)).not.toBeInTheDocument();
+    },
+  );
+
+  it("keeps a stale card disabled until the next complete", () => {
+    stream.interrupt = booking;
+    stream.interruptStale = true;
     renderChat();
-    expect(screen.queryByRole("button", { name: "Đồng ý" })).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Đồng ý" })).toBeDisabled();
+    expect(screen.queryByText(/mất mạng/i)).not.toBeInTheDocument();
   });
 
-  it("38. có proposal nhưng đang có lượt chạy (phase khác idle): KHÔNG hiện nút", () => {
-    stream.proposal = {
-      id: "p1",
-      kind: "book",
-      expiresAt: "2030-01-01T00:00:00+07:00",
-      whenSpoken: "Đặt lịch 3 giờ chiều mai",
-    };
-    stream.phase = "thinking";
+  it("confirms the selected action against the shown interrupt", async () => {
+    stream.interrupt = booking;
     renderChat();
-    expect(screen.queryByRole("button", { name: "Đồng ý" })).not.toBeInTheDocument();
+    await userEvent.setup().click(screen.getByRole("button", { name: "Chọn giờ khác" }));
+    expect(stream.confirm).toHaveBeenCalledWith("change_time", "I1");
   });
 
-  it("39. bấm Đồng ý: gọi confirm('yes') của hook", async () => {
-    stream.proposal = {
-      id: "p1",
-      kind: "book",
-      expiresAt: "2030-01-01T00:00:00+07:00",
-      whenSpoken: "Đặt lịch 3 giờ chiều mai",
-    };
-    renderChat();
-    const user = userEvent.setup();
-    await user.click(screen.getByRole("button", { name: "Đồng ý" }));
-    expect(stream.confirm).toHaveBeenCalledWith("yes");
-  });
-
-  it("40. đề xuất hết hạn: nút mờ đi SAU 15 giây mà không cần sự kiện mới từ server", () => {
+  it("disables actions as soon as the proposal expires", () => {
     const start = Date.now();
     vi.useFakeTimers({ now: start });
-    // Còn hiệu lực 5 giây nữa lúc render — chưa hết hạn.
-    stream.proposal = {
-      id: "p1",
-      kind: "book",
-      expiresAt: new Date(start + 5000).toISOString(),
-      whenSpoken: "Đặt lịch 3 giờ chiều mai",
+    stream.interrupt = {
+      ...booking,
+      value: { ...booking.value, expires_at: new Date(start + 5000).toISOString() },
     };
     renderChat();
-    expect(screen.getByRole("button", { name: "Đồng ý" })).not.toBeDisabled();
+    expect(screen.getByRole("button", { name: "Đồng ý" })).toBeEnabled();
 
-    // Tick đồng hồ nội bộ (mỗi 15s) — KHÔNG có complete/turn_started mới nào
-    // từ server, nút phải tự mờ đi.
-    act(() => {
-      vi.advanceTimersByTime(15000);
-    });
+    act(() => vi.advanceTimersByTime(5000));
 
     expect(screen.getByRole("button", { name: "Đồng ý" })).toBeDisabled();
+    expect(screen.getByText(/đề xuất đã hết hạn/i)).toBeInTheDocument();
+  });
+
+  it("disables actions offline even while no turn is pending", () => {
+    stream.interrupt = booking;
+    stream.offline = true;
+    stream.connected = false;
+    renderChat();
+    expect(screen.getByRole("button", { name: "Đồng ý" })).toBeDisabled();
+    expect(screen.getByText(/chờ chút rồi bấm lại/i)).toBeInTheDocument();
+  });
+
+  it("locks textarea, mic, and send buttons while a pending card is unexpired, unlocks on stale or expiry", () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date("2026-12-04T09:00:00+07:00"));
+    stream.interrupt = {
+      ...booking,
+      value: { ...booking.value, expires_at: "2026-12-04T09:00:05+07:00" },
+    };
+    const view = renderChat();
+    const input = screen.getByRole("textbox") as HTMLTextAreaElement;
+    const micBtn = screen.getByRole("button", { name: "Nói thay vì gõ" }) as HTMLButtonElement;
+    const sendBtn = screen.getByRole("button", { name: "Gửi" }) as HTMLButtonElement;
+
+    act(() => speechOnTranscript?.("đổi giờ"));
+    expect(input).toHaveValue("đổi giờ");
+    expect(input.disabled).toBe(true);
+    expect(micBtn.disabled).toBe(true);
+    expect(sendBtn.disabled).toBe(true);
+    expect(screen.getByText(/bấm một nút trên thẻ/i)).toBeInTheDocument();
+
+    fireEvent.keyDown(input, { key: "Enter" });
+    fireEvent.submit(input.closest("form")!);
+    expect(stream.send).not.toHaveBeenCalled();
+
+    act(() => {
+      vi.advanceTimersByTime(6000);
+    });
+    expect(input.disabled).toBe(false);
+    expect(micBtn.disabled).toBe(false);
+    expect(sendBtn.disabled).toBe(false);
+    expect(screen.queryByText(/bấm một nút trên thẻ/i)).not.toBeInTheDocument();
+
+    vi.setSystemTime(new Date("2026-12-04T09:00:00+07:00"));
+    stream.interrupt = {
+      ...booking,
+      value: { ...booking.value, expires_at: "2026-12-04T09:00:10+07:00" },
+    };
+    stream.interruptStale = true;
+    view.rerender(<MemoryRouter><ChatScreen /></MemoryRouter>);
+    expect(input.disabled).toBe(false);
+    expect(micBtn.disabled).toBe(false);
+    expect(sendBtn.disabled).toBe(false);
+    expect(screen.queryByText(/bấm một nút trên thẻ/i)).not.toBeInTheDocument();
     vi.useRealTimers();
   });
 
-  it("41. mất mạng + có proposal: nút Đồng ý/Không bị disable", () => {
-    stream.proposal = {
-      id: "p1",
-      kind: "book",
-      expiresAt: "2030-01-01T00:00:00+07:00",
-      whenSpoken: "Đặt lịch 3 giờ chiều mai",
-    };
-    stream.offline = true;
+  it("stops active speech capture when composer becomes locked", () => {
+    speech.listening = true;
+    stream.interrupt = booking;
     renderChat();
-    expect(screen.getByRole("button", { name: "Đồng ý" })).toBeDisabled();
-    expect(screen.getByRole("button", { name: "Không" })).toBeDisabled();
+    expect(speech.stop).toHaveBeenCalledTimes(1);
   });
 });

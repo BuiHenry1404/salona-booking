@@ -2,7 +2,10 @@ import asyncio
 
 import pytest
 
-from app.agents.booking_graph.events import AgentEvent
+from app.agents import salon
+from app.agents.salon import TURN_ERROR_MESSAGE, AgentEvent, ButtonReply
+from app.agents.salon.turn.events import TOOL_LABELS
+from app.services import socketio_service
 from app.services.auth import AuthService
 from app.services.socketio_service import SocketIOService
 
@@ -29,31 +32,46 @@ def service(test_db):
     return svc
 
 
-async def test_events_are_forwarded_in_order(service, test_db, monkeypatch):
-    user = await AuthService(test_db).create_user("0912345678", "matkhau123", "Cô Lan")
+async def test_chat_is_served_by_the_salon_package():
+    """Task 16: Socket.IO chạy lượt của gói `salon`, không còn gói cũ."""
+    assert socketio_service.run_turn is salon.run_turn
+    assert socketio_service.ButtonReply is salon.ButtonReply
+    assert socketio_service.TURN_ERROR_MESSAGE == salon.TURN_ERROR_MESSAGE
 
-    async def fake_turn(db, u, question):
-        yield AgentEvent("turn_started")
-        yield AgentEvent("tool_started", {"name": "find_free_slots"})
-        yield AgentEvent("tool_finished", {"name": "find_free_slots", "ok": True})
-        yield AgentEvent("token", {"text": "Dạ "})
-        yield AgentEvent("token", {"text": "được ạ"})
-        yield AgentEvent("complete", {"answer": "Dạ được ạ"})
+
+async def test_send_message_runs_the_salon_turn(service, test_db, monkeypatch):
+    """Câu gõ (đã `strip`) đi thẳng vào `run_turn`; mọi sự kiện của lượt — kể cả
+    `label` tiếng Việt của tool — tới đúng socket, đúng thứ tự, không thêm bớt."""
+    user = await AuthService(test_db).create_user("0912345678", "matkhau123", "Cô Lan")
+    received = []
+    label = TOOL_LABELS["find_free_slots"]
+    script = [
+        AgentEvent("turn_started"),
+        AgentEvent("tool_started", {"name": "find_free_slots", "label": label}),
+        AgentEvent("tool_finished", {"name": "find_free_slots", "label": label, "ok": True}),
+        AgentEvent("complete", {"answer": "Dạ được ạ", "proposal": None}),
+    ]
+
+    async def fake_turn(db, u, question, **kwargs):
+        received.append((db, str(u.id), question))
+        for event in script:
+            yield event
 
     monkeypatch.setattr("app.services.socketio_service.run_turn", fake_turn)
 
-    await service.handle_message(sid="s1", user=user, message="mai 3h được không")
+    await service.handle_message(sid="s1", user=user, message="  mai 3h được không  ")
 
-    assert service.sio.events() == [
-        "turn_started", "tool_started", "tool_finished", "token", "token", "complete",
-    ]
+    assert received == [(test_db, str(user.id), "mai 3h được không")]
+    assert service.sio.sent == [(event.type, event.data, "s1") for event in script]
+    assert "token" not in service.sio.events()
 
 
 async def test_every_event_goes_only_to_that_users_socket(service, test_db, monkeypatch):
     user = await AuthService(test_db).create_user("0912345678", "matkhau123", "Cô Lan")
 
-    async def fake_turn(db, u, question):
-        yield AgentEvent("token", {"text": "riêng tư"})
+    async def fake_turn(db, u, question, **kwargs):
+        yield AgentEvent("turn_started")
+        yield AgentEvent("complete", {"answer": "riêng tư", "proposal": None})
 
     monkeypatch.setattr("app.services.socketio_service.run_turn", fake_turn)
     await service.handle_message(sid="s1", user=user, message="hỏi gì đó")
@@ -64,7 +82,7 @@ async def test_every_event_goes_only_to_that_users_socket(service, test_db, monk
 async def test_agent_failure_emits_error_not_a_crash(service, test_db, monkeypatch):
     user = await AuthService(test_db).create_user("0912345678", "matkhau123", "Cô Lan")
 
-    async def broken(db, u, question):
+    async def broken(db, u, question, **kwargs):
         raise RuntimeError("hỏng")
         yield  # pragma: no cover
 
@@ -90,11 +108,11 @@ class TestChatRateLimit:
     """
 
     @staticmethod
-    def _counting_turn(calls):
-        async def fake_turn(db, u, question):
-            calls.append(question)
-            yield AgentEvent("complete", {"answer": "dạ"})
-        return fake_turn
+    def _model(monkeypatch):
+        from langchain_core.messages import AIMessage
+
+        from tests.salon.turn.test_run import orchestrator
+        return orchestrator(monkeypatch, [AIMessage("Dạ vâng ạ.")] * 20).calls
 
     async def test_a_normal_conversation_is_never_touched(
         self, service, test_db, monkeypatch
@@ -102,10 +120,7 @@ class TestChatRateLimit:
         """15 tin là một cuộc đặt lịch thật. Hàng rào không được cản người dùng
         thật — chạm phải nó là hỏng sản phẩm, không phải bảo vệ sản phẩm."""
         user = await AuthService(test_db).create_user("0912345678", "matkhau123", "Cô Lan")
-        calls = []
-        monkeypatch.setattr(
-            "app.services.socketio_service.run_turn", self._counting_turn(calls)
-        )
+        calls = self._model(monkeypatch)
 
         for i in range(15):
             await service.handle_message(sid="s1", user=user, message=f"tin {i}")
@@ -121,10 +136,7 @@ class TestChatRateLimit:
 
         monkeypatch.setattr(settings, "chat_max_per_hour", 3)
         user = await AuthService(test_db).create_user("0912345678", "matkhau123", "Cô Lan")
-        calls = []
-        monkeypatch.setattr(
-            "app.services.socketio_service.run_turn", self._counting_turn(calls)
-        )
+        calls = self._model(monkeypatch)
 
         for i in range(6):
             await service.handle_message(sid="s1", user=user, message=f"tin {i}")
@@ -142,9 +154,7 @@ class TestChatRateLimit:
 
         monkeypatch.setattr(settings, "chat_max_per_hour", 1)
         user = await AuthService(test_db).create_user("0912345678", "matkhau123", "Cô Lan")
-        monkeypatch.setattr(
-            "app.services.socketio_service.run_turn", self._counting_turn([])
-        )
+        self._model(monkeypatch)
 
         await service.handle_message(sid="s1", user=user, message="tin 1")
         await service.handle_message(sid="s1", user=user, message="tin 2")
@@ -164,9 +174,7 @@ class TestChatRateLimit:
 
         monkeypatch.setattr(settings, "chat_max_per_hour", 1)
         user = await AuthService(test_db).create_user("0912345678", "matkhau123", "Cô Lan")
-        monkeypatch.setattr(
-            "app.services.socketio_service.run_turn", self._counting_turn([])
-        )
+        self._model(monkeypatch)
 
         await service.handle_message(sid="s1", user=user, message="tin 1")
         await service.handle_message(sid="s1", user=user, message="tin 2")
@@ -185,10 +193,7 @@ class TestChatRateLimit:
 
         monkeypatch.setattr(settings, "chat_max_per_hour", 2)
         user = await AuthService(test_db).create_user("0912345678", "matkhau123", "Cô Lan")
-        calls = []
-        monkeypatch.setattr(
-            "app.services.socketio_service.run_turn", self._counting_turn(calls)
-        )
+        calls = self._model(monkeypatch)
 
         await service.handle_message(sid="tab1", user=user, message="a")
         await service.handle_message(sid="tab2", user=user, message="b")
@@ -206,10 +211,7 @@ class TestChatRateLimit:
         monkeypatch.setattr(settings, "chat_max_per_hour", 1)
         lan = await AuthService(test_db).create_user("0912345678", "matkhau123", "Cô Lan")
         tu = await AuthService(test_db).create_user("0987654321", "matkhau123", "Cô Tư")
-        calls = []
-        monkeypatch.setattr(
-            "app.services.socketio_service.run_turn", self._counting_turn(calls)
-        )
+        calls = self._model(monkeypatch)
 
         await service.handle_message(sid="s1", user=lan, message="a")
         await service.handle_message(sid="s1", user=lan, message="b")
@@ -223,10 +225,7 @@ class TestChatRateLimit:
 
         monkeypatch.setattr(settings, "chat_max_per_hour", 1)
         user = await AuthService(test_db).create_user("0912345678", "matkhau123", "Cô Lan")
-        calls = []
-        monkeypatch.setattr(
-            "app.services.socketio_service.run_turn", self._counting_turn(calls)
-        )
+        calls = self._model(monkeypatch)
 
         for _ in range(5):
             await service.handle_message(sid="s1", user=user, message="   ")
@@ -240,21 +239,21 @@ class TestTooFastWording:
     """Câu báo phải đọc lên nghe được. Người nhận là cô chú lớn tuổi."""
 
     def test_a_full_hour_is_said_as_an_hour_not_sixty_minutes(self):
-        from app.services.socketio_service import SocketIOService
+        from app.services.rate_limit import too_fast_message
 
-        assert "1 tiếng" in SocketIOService._too_fast_message(3600)
-        assert "60 phút" not in SocketIOService._too_fast_message(3600)
+        assert "1 tiếng" in too_fast_message(3600)
+        assert "60 phút" not in too_fast_message(3600)
 
     def test_under_a_minute_still_rounds_up_to_one_minute(self):
         """Không bao giờ nói "0 phút nữa" — nghe như đùa."""
-        from app.services.socketio_service import SocketIOService
+        from app.services.rate_limit import too_fast_message
 
-        assert "1 phút" in SocketIOService._too_fast_message(5)
+        assert "1 phút" in too_fast_message(5)
 
     def test_a_normal_wait_is_said_in_minutes(self):
-        from app.services.socketio_service import SocketIOService
+        from app.services.rate_limit import too_fast_message
 
-        assert "12 phút" in SocketIOService._too_fast_message(720)
+        assert "12 phút" in too_fast_message(720)
 
 
 class TestConfirmProposalEvent:
@@ -263,12 +262,10 @@ class TestConfirmProposalEvent:
     async def test_confirm_proposal_runs_a_button_turn_without_rate_limit(
         self, service, test_db, monkeypatch
     ):
-        from app.agents.booking_graph.button import ButtonReply
-
         user = await AuthService(test_db).create_user("0912345678", "matkhau123", "Cô Lan")
         received = {}
 
-        async def fake_turn(db, u, reply):
+        async def fake_turn(db, u, reply, **kwargs):
             received["reply"] = reply
             yield AgentEvent("complete", {"answer": "Dạ xong rồi ạ", "proposal": None})
 
@@ -276,26 +273,24 @@ class TestConfirmProposalEvent:
 
         rate_limit_calls = []
         monkeypatch.setattr(
-            service.rate_limit, "check_and_hit",
+            "app.services.rate_limit.RateLimitService.check_and_hit",
             lambda *a, **kw: rate_limit_calls.append((a, kw)),
         )
 
         await service.handle_button(sid="s1", user=user,
                                     data={"proposal_id": "p1", "decision": "yes"})
 
-        assert received["reply"] == ButtonReply("yes", "p1", "Đồng ý")
+        assert received["reply"] == ButtonReply(proposal_id="p1", decision="yes")
         assert rate_limit_calls == []
         assert ("complete", {"answer": "Dạ xong rồi ạ", "proposal": None}, "s1") in service.sio.sent
 
     async def test_confirm_proposal_rejects_bad_payload(
         self, service, test_db, monkeypatch
     ):
-        from app.agents.booking_graph.events import TURN_ERROR_MESSAGE
-
         user = await AuthService(test_db).create_user("0912345678", "matkhau123", "Cô Lan")
         called = []
 
-        async def fake_turn(db, u, reply):
+        async def fake_turn(db, u, reply, **kwargs):
             called.append(reply)
             yield AgentEvent("complete", {"answer": "x", "proposal": None})
 
@@ -312,12 +307,10 @@ class TestConfirmProposalEvent:
     ):
         """`decision` sai kiểu nặng (dict/list, không chỉ chuỗi lạ) không được
         làm nổ `.get()` trước khi kịp trả `error`."""
-        from app.agents.booking_graph.events import TURN_ERROR_MESSAGE
-
         user = await AuthService(test_db).create_user("0912345678", "matkhau123", "Cô Lan")
         called = []
 
-        async def fake_turn(db, u, reply):
+        async def fake_turn(db, u, reply, **kwargs):
             called.append(reply)
             yield AgentEvent("complete", {"answer": "x", "proposal": None})
 
@@ -337,8 +330,6 @@ class TestConfirmProposalEvent:
         nhầm một mảng) không được làm nổ `.get()` trước khi tới nhánh `error`
         — review finding sau Task 5 (lấy handler từ `AsyncServer` thật TRƯỚC
         khi thay `sio` bằng `Recorder`, vì đăng ký xảy ra trong `__init__`)."""
-        from app.agents.booking_graph.events import TURN_ERROR_MESSAGE
-
         svc = SocketIOService(test_db)
         handler = svc.sio.handlers["/"]["confirm_proposal"]
         svc.sio = Recorder()
@@ -347,7 +338,7 @@ class TestConfirmProposalEvent:
         svc.sid_to_user["s1"] = str(user.id)
         called = []
 
-        async def fake_turn(db, u, reply):
+        async def fake_turn(db, u, reply, **kwargs):
             called.append(reply)
             yield AgentEvent("complete", {"answer": "x", "proposal": None})
 
@@ -359,114 +350,336 @@ class TestConfirmProposalEvent:
         assert svc.sio.sent == [("error", {"message": TURN_ERROR_MESSAGE}, "s1")]
 
 
-class TestMessageDedupe:
-    """Task 10 — Socket.IO có thể gửi lại cùng tin (client retry/reconnect);
-    server chỉ chạy MỘT lượt cho mỗi `(user_id, message_id)`."""
+async def test_registered_chat_events_echo_their_request_id(test_db, monkeypatch):
+    user = await AuthService(test_db).create_user("0912345678", "matkhau123", "Cô Lan")
+    service = SocketIOService(test_db)
+    handlers = service.sio.handlers["/"]
+    service.sid_to_user["s1"] = str(user.id)
+    service.sio = Recorder()
+    complete = {"answer": "Dạ được ạ", "client_message_id": "question", "turn_id": "turn",
+                "thread_id": "thread", "interrupt": None, "proposal": None}
 
-    async def test_duplicate_message_id_replays_complete_without_running_a_turn(
-        self, service, test_db, monkeypatch
+    async def turn(db, customer, question, **kwargs):
+        if isinstance(question, str):
+            yield AgentEvent("turn_started")
+            yield AgentEvent("tool_started", {"name": "parse_time", "label": "Đang xem lịch…"})
+            yield AgentEvent("tool_finished", {"name": "parse_time", "ok": True})
+            yield AgentEvent("complete", complete)
+        else:
+            yield AgentEvent("error", {"code": "stale", "message": "Cần câu hỏi mới"})
+
+    monkeypatch.setattr(socketio_service, "run_turn", turn)
+    await handlers["send_message"]("s1", {"message_id": "question", "message": "Còn lịch không?"})
+    await handlers["confirm_proposal"]("s1", {"client_message_id": "click", "action": "approve",
+                                             "interrupt_id": "I1", "thread_id": "thread"})
+
+    assert service.sio.sent == [
+        ("turn_started", {"client_message_id": "question"}, "s1"),
+        ("tool_started", {"client_message_id": "question", "name": "parse_time",
+                          "label": "Đang xem lịch…"}, "s1"),
+        ("tool_finished", {"client_message_id": "question", "name": "parse_time", "ok": True}, "s1"),
+        ("complete", complete, "s1"),
+        ("error", {"client_message_id": "click", "code": "stale", "message": "Cần câu hỏi mới"}, "s1"),
+    ]
+
+
+async def test_registered_chat_replays_authoritative_thread_day_across_midnight(test_db, monkeypatch):
+    from datetime import datetime, timezone
+
+    from langchain_core.messages import AIMessage
+
+    from app.agents.salon.turn import run as run_module
+    from tests.salon.subagents import a_user, default_hours
+    from tests.salon.turn.test_run import orchestrator
+
+    await default_hours(test_db)
+    user = await a_user(test_db)
+    model = orchestrator(monkeypatch, [AIMessage("Dạ vâng ạ.")] * 3)
+    service = SocketIOService(test_db)
+    send = service.sio.handlers["/"]["send_message"]
+    service.sid_to_user["first"] = service.sid_to_user["remount"] = str(user.id)
+    service.sio = Recorder()
+    clock = datetime(2026, 11, 28, 16, 55, tzinfo=timezone.utc)  # 23:55 VN
+    monkeypatch.setattr(run_module, "now_ms", lambda: clock)
+
+    async def skip_memory(*args, **kwargs):
+        pass
+
+    monkeypatch.setattr(run_module, "consolidate_memory", skip_memory)
+    await send("first", {"message": "Chào", "message_id": "before-midnight"})
+    before = service.sio.sent[-1][1]
+
+    clock = datetime(2026, 11, 28, 17, 5, tzinfo=timezone.utc)  # 00:05 VN
+    carried_request = {"message": "Cho chị hỏi", "message_id": "carry"}
+    await send("remount", carried_request)
+    carried = service.sio.sent[-1][1]
+    assert carried["thread_id"] == before["thread_id"]
+    assert carried["thread_day"] == before["thread_day"] == "2026-11-28"
+    stored = await test_db.salon_turns.find_one({"client_message_id": "carry"})
+    assert stored["complete"] == carried
+
+    clock = datetime(2026, 11, 28, 17, 45, tzinfo=timezone.utc)  # 00:45 VN
+    await send("remount", {"message": "Tiệm mở cửa không?", "message_id": "after-gap"})
+    after = service.sio.sent[-1][1]
+    assert after["thread_id"] != carried["thread_id"]
+    assert after["thread_day"] == "2026-11-29"
+
+    await send("remount", carried_request)
+    assert service.sio.sent[-1] == ("complete", carried, "remount")
+
+    await test_db.salon_turns.update_one(
+        {"client_message_id": "before-midnight"}, {"$unset": {"complete.thread_day": ""}},
+    )
+    await send("first", {"message": "Chào", "message_id": "before-midnight"})
+    legacy = {key: value for key, value in before.items() if key != "thread_day"}
+    assert service.sio.sent[-1] == ("complete", legacy, "first")
+    assert len(model.calls) == 3
+
+
+@pytest.mark.parametrize("still_connected", [True, False])
+async def test_registered_chat_reports_reordered_supersession_to_live_sockets(test_db, monkeypatch, still_connected):
+    from langchain_core.messages import AIMessage
+
+    from app.services.rate_limit import RateLimitService
+    from tests.fakes import Hang
+    from tests.salon.subagents import a_user, default_hours
+    from tests.salon.turn.test_run import orchestrator, wait_until
+
+    await default_hours(test_db)
+    user = await a_user(test_db)
+    model = orchestrator(monkeypatch, [AIMessage("Dạ vâng ạ."), Hang(), AIMessage("Dạ vâng ạ.")])
+    service = SocketIOService(test_db)
+    handlers = service.sio.handlers["/"]
+    send = handlers["send_message"]
+    newer_sid = "s1" if still_connected else "s2"
+    service.sid_to_user["s1"] = service.sid_to_user[newer_sid] = str(user.id)
+    service.sio = Recorder()
+    await send("s1", {"message_id": "opening", "message": "Chào"})
+    thread_id = service.sio.sent[-1][1]["thread_id"]
+
+    blocked, release = asyncio.Event(), asyncio.Event()
+    admit = RateLimitService.check_and_hit
+
+    async def delayed_admission(quota, *args, **kwargs):
+        await admit(quota, *args, **kwargs)
+        if await test_db.salon_turns.find_one({"turn_id": kwargs["turn_id"], "client_message_id": "older"}):
+            blocked.set()
+            await release.wait()
+
+    monkeypatch.setattr(RateLimitService, "check_and_hit", delayed_admission)
+    older = asyncio.create_task(send("s1", {"message_id": "older", "message": "Tin một", "thread_id": thread_id}))
+    newer = None
+    try:
+        await asyncio.wait_for(blocked.wait(), 5)
+        newer = asyncio.create_task(
+            send(newer_sid, {"message_id": "newer", "message": "Tin hai", "thread_id": thread_id}))
+        await wait_until(lambda: len(model.calls) == 2)
+        if not still_connected:
+            await handlers["disconnect"](newer_sid)
+        release.set()
+        results = await asyncio.wait_for(asyncio.gather(older, newer, return_exceptions=True), 5)
+    finally:
+        release.set()
+        tasks = [task for task in (older, newer) if task is not None]
+        for task in tasks:
+            if not task.done():
+                task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+
+    terminal = [(event, data["client_message_id"], data.get("code"), room)
+                for event, data, room in service.sio.sent if event in {"complete", "error"}]
+    assert terminal[0] == ("complete", "opening", None, "s1")
+    expected = [("complete", "older", None, "s1")]
+    assert results[0] is None
+    if still_connected:
+        assert results[1] is None
+        expected.append(("error", "newer", "superseded", newer_sid))
+    else:
+        assert isinstance(results[1], asyncio.CancelledError)
+    assert sorted(terminal[1:]) == expected
+
+
+async def test_cancelling_a_registered_chat_handler_does_not_emit_a_superseded_error(test_db, monkeypatch):
+    from tests.fakes import Hang
+    from tests.salon.subagents import a_user, default_hours
+    from tests.salon.turn.test_run import orchestrator, wait_until
+
+    await default_hours(test_db)
+    user = await a_user(test_db)
+    model = orchestrator(monkeypatch, [Hang()])
+    service = SocketIOService(test_db)
+    handler = service.sio.handlers["/"]["send_message"]
+    service.sid_to_user["s1"] = str(user.id)
+    service.sio = Recorder()
+    task = asyncio.create_task(handler("s1", {"message_id": "request", "message": "Chào"}))
+    try:
+        await wait_until(lambda: len(model.calls) == 1)
+    finally:
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+    assert service.sio.sent == [("turn_started", {"client_message_id": "request"}, "s1")]
+
+
+async def test_duplicate_sockets_join_and_replay_one_turn(service, test_db, monkeypatch):
+    from langchain_core.messages import AIMessage
+
+    from tests.fakes import Hang
+    from tests.salon.turn.test_run import orchestrator, wait_until
+
+    user = await AuthService(test_db).create_user("0912345678", "matkhau123", "Cô Lan")
+    model = orchestrator(monkeypatch, [Hang(0.2, AIMessage("Dạ vâng ạ."))])
+    first = asyncio.create_task(service.handle_message("one", user, "Chào", "m"))
+    await wait_until(lambda: bool(model.calls))
+    await asyncio.gather(first, service.handle_message("two", user, "Chào", "m"))
+    await service.handle_message("three", user, "Chào", "m")
+    await service.handle_message("four", user, "Khác", "m")
+    results = [(data, room) for event, data, room in service.sio.sent if event == "complete"]
+    assert sorted(room for _, room in results) == ["one", "three", "two"]
+    assert all(data == results[0][0] for data, _ in results)
+    assert service.sio.sent[-1][1]["code"] == "conflict"
+    assert len(model.calls) == 1
+    assert await test_db.rate_limits.count_documents({"key": f"chat:user:{user.id}"}) == 1
+
+
+class TestCompleteProposalContract:
+    """`complete.proposal` qua ĐÚNG đường Socket.IO thật với `run_turn` THẬT của
+    gói `salon` (không giả lượt): khác `None` khi và chỉ khi lượt kết thúc với
+    một đề xuất còn `pending` và chưa hết hạn (spec §6). Chỉ MODEL là giả
+    (`tests/fakes.py`, không Azure); Orchestrator, agent con, tool, Mongo thật."""
+
+    @pytest.mark.parametrize("decision", ["yes", "no"])
+    async def test_complete_proposal_follows_the_pending_proposal_rule(
+        self, service, test_db, monkeypatch, decision
     ):
-        user = await AuthService(test_db).create_user("0912345678", "matkhau123", "Cô Lan")
-        calls = []
+        from datetime import datetime
 
-        async def fake_turn(db, u, question):
-            calls.append(question)
-            yield AgentEvent("complete", {"answer": "Dạ được ạ", "proposal": None})
+        from langchain_core.messages import AIMessage
 
-        monkeypatch.setattr("app.services.socketio_service.run_turn", fake_turn)
-
-        await service.handle_message(sid="s1", user=user, message="mai 3h",
-                                     message_id="m1")
-        await service.handle_message(sid="s1", user=user, message="mai 3h",
-                                     message_id="m1")
-
-        # Lượt THỨ HAI không chạm agent — chỉ phát lại đúng payload đã lưu.
-        assert calls == ["mai 3h"]
-        completes = [d for e, d, _ in service.sio.sent if e == "complete"]
-        assert completes == [
-            {"answer": "Dạ được ạ", "proposal": None},
-            {"answer": "Dạ được ạ", "proposal": None},
-        ]
-
-    async def test_different_message_id_still_supersedes(
-        self, service, test_db, monkeypatch
-    ):
-        """Khác `message_id` không bao giờ bị dedupe chặn, kể cả khi lượt
-        trước (cùng khách) còn đang "treo" chưa xong."""
-        user = await AuthService(test_db).create_user("0912345678", "matkhau123", "Cô Lan")
-        calls = []
-        gate = asyncio.Event()
-
-        async def fake_turn(db, u, question):
-            calls.append(question)
-            await gate.wait()
-            yield AgentEvent("complete", {"answer": "xong", "proposal": None})
-
-        monkeypatch.setattr("app.services.socketio_service.run_turn", fake_turn)
-
-        first = asyncio.create_task(
-            service.handle_message(sid="s1", user=user, message="a", message_id="m1")
+        from app.agents.salon.memory import long_term
+        from app.agents.salon.orchestrator import agent as agent_module
+        from app.agents.salon.orchestrator import middleware as middleware_pkg
+        from app.agents.salon.orchestrator import verify as verify_module
+        from app.agents.salon.orchestrator.verify import TruthVerdict
+        from app.core.clock import now_utc, to_local
+        from app.services.proposal import ProposalService
+        from tests.fakes import scripted, tool_call
+        from tests.salon.subagents import (
+            a_user,
+            default_hours,
+            moment,
+            result,
+            tomorrow_at,
+            use_model,
         )
-        await asyncio.sleep(0)  # để lượt đầu chạy tới gate.wait() và còn treo
 
-        second = asyncio.create_task(
-            service.handle_message(sid="s1", user=user, message="b", message_id="m2")
-        )
-        await asyncio.sleep(0)
+        iso15, s15 = moment(tomorrow_at(15))["iso"], moment(tomorrow_at(15))["spoken"]
+        s15_short = "3 giờ chiều mai"
+        offer_text = f"Dạ em đã tạo đề xuất đặt lịch {s15_short} để chị Lan xác nhận ạ."
 
-        gate.set()
-        await asyncio.gather(first, second)
+        orchestrator = scripted([
+            tool_call("appointment_task", {"request": "HOLD exact requested slot tomorrow at 3pm."}),
+            tool_call("propose_book", {"start_at": iso15, "service_ids": []}),
+            AIMessage(offer_text),
+        ], tags=("orchestrate",))
+        subagent = scripted([
+            tool_call("parse_time", {
+                "date_kind": "relative_day",
+                "relative_day": "tomorrow",
+                "hour": 3,
+                "part_of_day": "chieu",
+                "purpose": "booking_slot",
+            }),
+            tool_call("hold_slot", {"iso": iso15}), result(status="ok"),
+        ], tags=("subagent",))
+        monkeypatch.setattr(agent_module, "build_chat_model", lambda **kw: orchestrator)
+        use_model(monkeypatch, subagent)
+        summary = scripted([AIMessage("The customer chatted.")] * 10, tags=("summary",))
+        monkeypatch.setattr(middleware_pkg, "build_chat_model", lambda **kw: summary)
+        monkeypatch.setattr(verify_module, "build_chat_model",
+                            lambda **kw: scripted([TruthVerdict(ok=True)] * 10, tags=("verifier",)))
+        monkeypatch.setattr(long_term, "build_chat_model",
+                            lambda **kw: scripted([], tags=("memory",)))
 
-        assert calls == ["a", "b"]
+        await default_hours(test_db)
+        user = await a_user(test_db)
 
-    async def test_duplicate_while_running_is_ignored_not_rerun(
-        self, service, test_db, monkeypatch
-    ):
-        """Cùng `message_id` TRONG LÚC lượt đầu còn chạy — bỏ qua, không chạy
-        agent lần hai, không gửi gì cho client (client vẫn đang chờ lượt đầu)."""
-        user = await AuthService(test_db).create_user("0912345678", "matkhau123", "Cô Lan")
-        calls = []
-        gate = asyncio.Event()
+        def last_complete():
+            assert service.sio.events().count("error") == 0, service.sio.sent
+            return [d for e, d, _ in service.sio.sent if e == "complete"][-1]
 
-        async def fake_turn(db, u, question):
-            calls.append(question)
-            await gate.wait()
-            yield AgentEvent("complete", {"answer": "xong", "proposal": None})
+        # Lượt 1: tạo đề xuất → nút hiện.
+        await service.handle_message(sid="s1", user=user, message="đặt cho chị 3 giờ chiều mai")
+        turn = await test_db.salon_turns.find_one({"user_id": str(user.id)})
+        thread_id = turn["thread_id"]
+        pending = await ProposalService(test_db).latest(user, thread_id=thread_id)
+        assert pending is not None and pending.status == "pending"
+        assert to_local(pending.start_at) == tomorrow_at(15)
+        first = last_complete()
+        assert first["answer"] == offer_text
+        proposal = first["proposal"]
+        assert set(proposal) == {"id", "kind", "expires_at", "when_spoken"}
+        assert proposal["id"] == str(pending.id)
+        assert proposal["kind"] == "book"
+        assert proposal["when_spoken"] == s15
+        assert datetime.fromisoformat(proposal["expires_at"]) > now_utc()
 
-        monkeypatch.setattr("app.services.socketio_service.run_turn", fake_turn)
+        # Lượt 2: gõ tin khác khi thẻ đang mở → Composer Lock từ chối bằng code, giữ nguyên thẻ & interrupt.
+        await service.handle_message(sid="s1", user=user, message="tiệm mở cửa mấy giờ vậy em")
+        locked = last_complete()
+        assert "bấm một nút trên thẻ" in locked["answer"]
+        assert locked["proposal"] == proposal
+        assert locked["interrupt"] == first["interrupt"]
+        assert await test_db.rate_limits.count_documents({"key": f"chat:user:{user.id}"}) == 1
 
-        first = asyncio.create_task(
-            service.handle_message(sid="s1", user=user, message="a", message_id="m1")
-        )
-        await asyncio.sleep(0)
+        # Lượt 3: bấm nút → đề xuất đã duyệt/từ chối, nút biến mất.
+        await service.handle_button(sid="s1", user=user,
+                                    data={"proposal_id": proposal["id"], "decision": decision})
+        assert service.sio.events()[-1] == "complete"
+        assert last_complete()["proposal"] is None
+        decided = await ProposalService(test_db).get(user, proposal["id"], thread_id=thread_id)
+        assert decided.status == ("approved" if decision == "yes" else "rejected")
+        assert orchestrator.replies == [] and subagent.replies == []
+        events = service.sio.events()
+        assert events.count("turn_started") == 3 and events.count("complete") == 3
+        assert "token" not in events
+        shown = [d for e, d, _ in service.sio.sent if e in ("tool_started", "tool_finished")]
+        assert "hold_slot" in {d["name"] for d in shown}
+        assert "propose_book" in {d["name"] for d in shown}
+        for data in shown:
+            assert data["label"] == TOOL_LABELS[data["name"]]
+            assert "_" not in data["label"]
 
-        await service.handle_message(sid="s1", user=user, message="a", message_id="m1")
 
-        gate.set()
-        await first
+@pytest.mark.parametrize("id_field", ["message_id", "client_message_id"])
+async def test_registered_native_payload_uses_client_scope_and_replays(test_db, monkeypatch, id_field):
+    from langchain_core.messages import AIMessage
 
-        assert calls == ["a"]
-        assert service.sio.events().count("complete") == 1
+    from app.agents.salon.orchestrator import verify as verify_module
+    from app.agents.salon.orchestrator.verify import TruthVerdict
+    from tests.fakes import scripted
+    from tests.salon.subagents import a_user, default_hours
+    from tests.salon.turn.test_run import a_proposal, orchestrator
 
-    async def test_a_duplicate_does_not_consume_a_rate_limit_hit(
-        self, service, test_db, monkeypatch
-    ):
-        """Dedupe phải được kiểm TRƯỚC `check_and_hit` — tin gửi lại không
-        được tính thêm một dấu hạn mức."""
-        from app.core.config import settings
-
-        monkeypatch.setattr(settings, "chat_max_per_hour", 1)
-        user = await AuthService(test_db).create_user("0912345678", "matkhau123", "Cô Lan")
-
-        async def fake_turn(db, u, question):
-            yield AgentEvent("complete", {"answer": "dạ", "proposal": None})
-
-        monkeypatch.setattr("app.services.socketio_service.run_turn", fake_turn)
-
-        await service.handle_message(sid="s1", user=user, message="a", message_id="m1")
-        # Gửi lại CÙNG message_id nhiều lần — không được đụng trần 1 tin/giờ.
-        for _ in range(5):
-            await service.handle_message(sid="s1", user=user, message="a",
-                                         message_id="m1")
-
-        assert "error" not in service.sio.events()
+    await default_hours(test_db)
+    user = await a_user(test_db)
+    proposal = await a_proposal(test_db, user)
+    monkeypatch.setattr(verify_module, "build_chat_model",
+                        lambda **kw: scripted([TruthVerdict(ok=True)] * 5, tags=("verifier",)))
+    model = orchestrator(monkeypatch, [AIMessage("Dạ vâng ạ.")])
+    service = SocketIOService(test_db)
+    handlers = service.sio.handlers["/"]
+    service.sid_to_user["first"] = service.sid_to_user["return"] = str(user.id)
+    service.sio = Recorder()
+    await handlers["send_message"]("first", {id_field: "opening", "message": "Chào"})
+    first = service.sio.sent[-1][1]
+    payload = {id_field: "click", "thread_id": first["thread_id"], "interrupt_id": first["interrupt"]["id"],
+               "action": "change_time"}
+    await handlers["confirm_proposal"]("first", payload)
+    done = service.sio.sent[-1][1]
+    assert "khung giờ nào" in done["answer"] and done["client_message_id"] == "click"
+    assert done["interrupt"] is done["proposal"] is None
+    await handlers["confirm_proposal"]("return", payload)
+    assert service.sio.sent[-1] == ("complete", done, "return")
+    assert (await test_db.proposals.find_one({"_id": proposal.id}))["status"] == "superseded"
+    assert len(model.calls) == 1 and await test_db.rate_limits.count_documents({"key": f"chat:user:{user.id}"}) == 1

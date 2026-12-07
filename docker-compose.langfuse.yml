@@ -20,7 +20,10 @@
 
 services:
   langfuse-web:
-    image: langfuse/langfuse:3
+    # v4: SDK `langfuse` 5.x (requirements.txt) cần server >= 4.59 — server v3
+    # trả 400 khi SDK gửi điểm theo lô (nâng 21/11/2026). Theo compose chính thức:
+    # https://github.com/langfuse/langfuse/blob/main/docker-compose.yml
+    image: docker.langfuse.com/langfuse/langfuse:4
     depends_on:
       postgres: { condition: service_healthy }
       clickhouse: { condition: service_healthy }
@@ -63,7 +66,7 @@ services:
       LANGFUSE_INIT_USER_PASSWORD: langfuse123
 
   langfuse-worker:
-    image: langfuse/langfuse-worker:3
+    image: docker.langfuse.com/langfuse/langfuse-worker:4
     depends_on:
       postgres: { condition: service_healthy }
       clickhouse: { condition: service_healthy }
@@ -86,7 +89,8 @@ services:
       - langfuse_postgres:/var/lib/postgresql/data
 
   clickhouse:
-    image: clickhouse/clickhouse-server:24.3
+    # v4 cần ClickHouse >= 25.12; bản này là bản compose chính thức đang ghim.
+    image: clickhouse/clickhouse-server:26.3.62.3
     user: "101:101"
     environment:
       CLICKHOUSE_DB: default
@@ -102,7 +106,10 @@ services:
       - langfuse_clickhouse_logs:/var/log/clickhouse-server
 
   minio:
-    image: minio/minio
+    # MinIO ngừng phát hành image miễn phí trên Docker Hub (10/2025) nên
+    # `minio/minio` không kéo được nữa. Bản Chainguard miễn phí, có sẵn sh + mc
+    # nên lệnh khởi động và healthcheck bên dưới giữ nguyên (kiểm 21/11/2026).
+    image: cgr.dev/chainguard/minio:latest
     entrypoint: sh
     command: -c 'mkdir -p /data/langfuse && minio server --address ":9000" --console-address ":9001" /data'
     environment:
@@ -118,7 +125,8 @@ services:
 
   redis:
     image: redis:7
-    command: --requirepass dev-redis-password
+    # noeviction: hàng đợi BullMQ của worker không được để Redis tự xoá khoá.
+    command: --requirepass dev-redis-password --maxmemory-policy noeviction
     healthcheck:
       test: ["CMD", "redis-cli", "-a", "dev-redis-password", "ping"]
       interval: 5s
