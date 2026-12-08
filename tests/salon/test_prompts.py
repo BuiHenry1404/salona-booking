@@ -137,12 +137,23 @@ def test_orchestrator_tool_descriptions_are_english():
 
 
 def test_guard_hints_are_english():
-    from app.agents.salon.orchestrator.verify import VERIFY_CODES, VERIFY_HINTS
+    from app.agents.salon.orchestrator.verify import (
+        DEFAULT_VERIFY_HINT,
+        REWRITE_DIRECTLY_HINT,
+        VERIFY_CODES,
+        VERIFY_HINTS,
+    )
 
     assert set(VERIFY_CODES) <= set(VERIFY_HINTS)
-    for code, hint in VERIFY_HINTS.items():
+    all_hints = {
+        **VERIFY_HINTS,
+        "DEFAULT_VERIFY_HINT": DEFAULT_VERIFY_HINT,
+        "REWRITE_DIRECTLY_HINT": REWRITE_DIRECTLY_HINT,
+    }
+    for code, hint in all_hints.items():
         assert not _accented(hint), (code, hint)
         assert not (_words(hint) & _FORBIDDEN_ADDRESS), (code, hint)
+    assert "without apologizing" in REWRITE_DIRECTLY_HINT
 
 
 def test_appointment_prompt_grounds_alternatives_after_failed_checks():

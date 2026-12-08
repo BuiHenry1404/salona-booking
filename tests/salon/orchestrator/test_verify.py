@@ -1,3 +1,4 @@
+import json
 from datetime import timedelta
 from types import SimpleNamespace
 
@@ -17,6 +18,7 @@ from app.agents.salon.orchestrator.middleware.content_filter import (
 )
 from app.agents.salon.orchestrator.state import SalonContext
 from app.agents.salon.orchestrator.verify import (
+    REWRITE_DIRECTLY_HINT,
     VERIFY_CODES,
     VERIFY_HINTS,
     TruthVerdict,
@@ -259,3 +261,70 @@ async def test_content_filter_middleware_handles_tool_model_and_after_model(test
     assert res_after["jump_to"] == "end"
     assert res_after["messages"][-1].id == "ai-cf-1"
     assert res_after["messages"][-1].additional_kwargs["salon_source"] == "code"
+
+
+@pytest.mark.asyncio
+async def test_verify_reply_retry_hint_includes_no_apology_instruction(test_db):
+    user = await a_user(test_db)
+    await seed_mock_catalogue(test_db)
+    now = to_local(now_utc())
+    holder = SnapshotHolder(test_db, user, asked_at=now, thread_id="th-no-apology")
+    ctx = SalonContext(
+        user_id=str(user.id),
+        turn_id="t-na-1",
+        thread_id="th-no-apology",
+        asked_at=now,
+        question="đặt mai 3h",
+        preset=None,
+    )
+    runtime = SimpleNamespace(context=ctx)
+
+    node = build_verify_reply_node(test_db, user, holder, verifier_model=_FakeVerifierModel(TruthVerdict(ok=True)))
+    out_det = await node({
+        "messages": [HumanMessage("Giá sao em"), AIMessage("Dạ sơn gel giá 999 nghìn ạ.")],
+        "verify_retries": 0,
+    }, runtime)
+    assert out_det["verify_route"] == "retry"
+    assert isinstance(out_det["messages"][-1], HumanMessage)
+    assert out_det["messages"][-1].id == "verify-hint-t-na-1"
+    det_payload = json.loads(out_det["messages"][-1].content)
+    assert det_payload["violations"] == ["unknown_price"]
+    assert VERIFY_HINTS["unknown_price"] in det_payload["hint"]
+    assert det_payload["hint"].endswith(REWRITE_DIRECTLY_HINT)
+    assert det_payload["hint"].count(REWRITE_DIRECTLY_HINT) == 1
+
+    await ProposalRepository(test_db).insert(
+        {
+            "intent_id": "iv-na",
+            "assembly_key": "ak-na",
+            "kind": "book",
+            "start_at": now + timedelta(days=1),
+            "duration_minutes": 45,
+            "service_ids": ["nail-son-gel"],
+            "status": "pending",
+            "expires_at": now + timedelta(minutes=10),
+            "recovery": {
+                "request": {"intent_id": "iv-na", "kind": "book", "service_ids": ["nail-son-gel"], "next_requests": []},
+                "commit_turn_id": "t-na-1",
+                "previous_digest": None,
+                "dropped_reported": False,
+            },
+        },
+        user_id=str(user.id),
+        thread_id="th-no-apology",
+        now=now,
+    )
+    bad_verifier = _FakeVerifierModel(TruthVerdict(ok=False, violation="claims_completed", offending_phrase="đã đặt xong"))
+    node_bad = build_verify_reply_node(test_db, user, holder, verifier_model=bad_verifier)
+    out_ver = await node_bad({
+        "messages": [HumanMessage("đặt mai 3h"), AIMessage("Dạ em đã đặt xong rồi ạ.")],
+        "verify_retries": 0,
+    }, runtime)
+    assert out_ver["verify_route"] == "retry"
+    assert isinstance(out_ver["messages"][-1], HumanMessage)
+    assert out_ver["messages"][-1].id == "verify-hint-t-na-1"
+    ver_payload = json.loads(out_ver["messages"][-1].content)
+    assert ver_payload["violations"] == ["claims_completed"]
+    assert VERIFY_HINTS["claims_completed"] in ver_payload["hint"]
+    assert ver_payload["hint"].endswith(REWRITE_DIRECTLY_HINT)
+    assert ver_payload["hint"].count(REWRITE_DIRECTLY_HINT) == 1

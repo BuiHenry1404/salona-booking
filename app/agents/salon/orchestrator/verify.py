@@ -57,19 +57,25 @@ VERIFY_CODES = (
 
 DEFAULT_VERIFY_HINT = "Fix the listed issue using only verified facts and natural spoken Vietnamese."
 
+REWRITE_DIRECTLY_HINT = (
+    "The customer has not seen the rejected draft; rewrite directly as a fresh reply "
+    "without apologizing for the correction."
+)
+
 VERIFY_HINTS: dict[str, str] = {
     "bad_tool_call": "Your last tool call had invalid JSON arguments. Call the tool with valid arguments or reply directly in plain Vietnamese.",
     "empty": "Write a short, polite plain-text Vietnamese reply answering the customer.",
     "machine_timestamp": "Do not output raw ISO dates, ISO timestamps, or HH:MM:SS. Use natural spoken Vietnamese times.",
     "unknown_price": "Report only verified VND price ranges returned by service_task in recent turns. Fix or remove any unverified price.",
     "claims_completed": (
-        "The booking, move, or cancel is NOT completed yet—only a pending confirmation card exists. "
-        "Present it clearly as a proposal awaiting the customer's button press on the card, never stating it is already finished."
+        "The booking, move, or cancel is NOT completed yet—only a pending proposal exists. "
+        "Present it clearly in natural Vietnamese as a proposal awaiting the customer's confirmation "
+        "(without English UI loanwords like 'card' or 'button'), never stating it is already finished."
     ),
     "claims_card_missing": (
-        "No confirmation card exists yet. If the customer's booking, move, or cancel request already has verified "
-        "details, call propose_book, propose_move, or propose_cancel now instead of deleting the card wording; "
-        "otherwise remove any booking or card claim and ask for the missing detail."
+        "No confirmation proposal exists yet. If the customer's booking, move, or cancel request already has verified "
+        "details, call propose_book, propose_move, or propose_cancel now instead of deleting the confirmation wording; "
+        "otherwise remove any booking or confirmation claim and ask for the missing detail."
     ),
     "false_availability": (
         "Do not claim an unavailable or off-grid slot is free. State honestly why that exact time is unavailable "
@@ -515,8 +521,9 @@ def build_verify_reply_node(
                     else VERIFY_HINTS.get(c, DEFAULT_VERIFY_HINT)
                     for c in codes
                 ]
+                hint_text = " ".join([*dict.fromkeys(hints), REWRITE_DIRECTLY_HINT])
                 hint_payload = json.dumps(
-                    {"violations": codes, "offending": offending, "hint": " ".join(dict.fromkeys(hints))},
+                    {"violations": codes, "offending": offending, "hint": hint_text},
                     ensure_ascii=False,
                 )
                 cleaned = _clean_turn_messages(messages, drop_draft=True, drop_hints=True)
