@@ -1,7 +1,7 @@
 # Post-v1.14 Polish Design Spec
 
 - **Date:** 2026-12-07
-- **Status:** Draft for User Review
+- **Status:** Reviewed — Backend & Evals Scope (`§3.1` Composer Lock UI superseded by Full UI Refactor Phase 3)
 - **Baseline:** Spec v1.14 FROZEN (`main` @ `de53be2` / `henry/develop` @ `95b41ef`, PR #9)
 - **Evidence Sources:**
   - Live 7-scenario (8-flow) FastAPI + Socket.IO acceptance run (8/8 PASS, 0 fallbacks)
@@ -35,52 +35,15 @@ After merging Spec v1.14 (PR #9), live end-to-end testing surfaced five concrete
 - **Hard Invariants (must stay green):**
   - 0-regex budget in `app/agents/salon/**/*.py` (`tests/test_regex_budget.py`).
   - Write Fence (`tests/test_write_fence.py`).
-  - Pure English ASCII prompts & hints — zero Vietnamese diacritics and zero forbidden address words `{"con", "cô", "chú", "bác"}` (`tests/salon/test_prompts.py`).
-  - WCAG AA contrast (>= 4.5:1) and elderly-friendly sizing (>= 19px body text, `--tap: 56px`) in frontend styles (`frontend/src/styles/tokens.css`).
+  - Pure English prompts & hints — zero Vietnamese diacritics and zero forbidden address words `{"con", "cô", "chú", "bác"}` (`tests/salon/test_prompts.py`).
 
 ---
 
 ## 3. Component Designs
 
-### 3.1 Composer Lock UI Polish
-- **Files:**
-  - `frontend/src/screens/ChatScreen.css`
-  - `frontend/src/screens/ChatScreen.tsx`
-  - `frontend/src/screens/ChatScreen.test.tsx`
-- **Design:**
-  1. Add `.confirm-lock-hint` styling in `ChatScreen.css` using existing `tokens.css` variables:
-     ```css
-     .confirm-lock-hint {
-       margin: var(--s2) 0 var(--s3);
-       padding: var(--s2) var(--s3);
-       border-radius: var(--r);
-       background: var(--color-primary-weak);
-       border: 2px solid var(--color-border);
-       color: var(--color-primary);
-       font-size: 19px;
-       font-weight: 600;
-     }
-     ```
-     - Verified contrast: `#0369a1` (`--color-primary`) on `#e0f2fe` (`--color-primary-weak`) = **5.17:1** (WCAG AA compliant).
-  2. Add `.chat__input:disabled` and `.chat__input:disabled::placeholder` styling in `ChatScreen.css`:
-     ```css
-     .chat__input:disabled {
-       background: var(--color-bg);
-       border-style: dashed;
-       color: var(--color-fg-muted);
-       cursor: not-allowed;
-     }
-     .chat__input:disabled::placeholder {
-       color: var(--color-fg-muted);
-       opacity: 1;
-     }
-     ```
-     - Verified contrast (at full `opacity: 1`, avoiding opacity-compositing washout): `#475569` (`--color-fg-muted`) on `#f0f9ff` (`--color-bg`) = **7.11:1** (WCAG AAA compliant for both value and locked placeholder).
-  3. Update `<textarea>` placeholder in `ChatScreen.tsx` based on `composerLocked`:
-     - Locked (`composerLocked === true`): `"Bấm một nút trên thẻ để tiếp tục…"`
-     - Unlocked (`composerLocked === false`): `"Anh chị nhắn ở đây…"`
-- **Tests:**
-  - Extend `ChatScreen.test.tsx`'s Composer Lock test to verify the textarea placeholder switches to `"Bấm một nút trên thẻ để tiếp tục…"` while locked and restores `"Anh chị nhắn ở đây…"` when unlocked by expiry or stale state.
+### 3.1 Composer Lock UI Polish *(SUPERSEDED)*
+- **Superseded by:** `docs/superpowers/specs/2026-12-07-full-ui-refactor-design.md` (§5.1) and `docs/superpowers/plans/2026-12-07-full-ui-refactor/phase-3-messenger-chat.md` (Phase 3 Task 5).
+- **Rationale:** The Full UI Refactor replaces the old sky-blue palette and disabled textarea/mic composer with Soft Cloud Blue tokens, a text-only composer (voice/mic removed), and a Mobile Bottom Sheet + calm `.confirm-lock-hint` bar during Composer Lock. Do not apply old v1.x CSS/placeholder edits here.
 
 ---
 
@@ -139,20 +102,21 @@ After merging Spec v1.14 (PR #9), live end-to-end testing surfaced five concrete
   - `app/agents/salon/orchestrator/prompt.py`
   - `tests/salon/test_prompts.py`
 - **Design:**
-  1. Consolidate the `remember_address` guidance into **one single bullet** directly in the `Tools:` section of `ORCHESTRATOR_PROMPT` (right after `propose_cancel`, so all 7 orchestrator tools are declared together in `Tools:`):
+  1. Consolidate the `remember_address` guidance into **one single bullet** directly in the `Tools:` section of `ORCHESTRATOR_PROMPT` (right after `appointment_task(request)`, grouping all 4 first-batch parallel tools together and keeping the Proposal tools block contiguous with `CRITICAL`):
      ```text
-     - remember_address(form): call in the first tool batch (in parallel with specialists) for explicit
-       address preferences or changes. When the customer refers to themselves with a form of address
-       different from the Address line, their own words win: call remember_address with that form and
-       use it. Never infer one from a relative, name or tone.
+     - remember_address(form): call in the first tool batch (in parallel with specialists) whenever
+       needed. When the customer refers to themselves with a form of address different from the
+       Address line, their own words win: call remember_address with that form and use it. Call it for
+       explicit address preferences or changes too; never infer one from a relative, name or tone.
      ```
-  2. Simplify the corresponding bullet in `Writing the reply:` (removing the duplicate `remember_address` mention):
+  2. De-prime `"Card #1"` / `"card"` in `ORCHESTRATOR_PROMPT`'s `Tools:` section (`"Confirmation prompts"` / `"the first proposal"`, `"invite the customer to confirm using the on-screen buttons in natural Vietnamese"`) and in `VERIFY_HINTS["claims_completed"]` / `VERIFY_HINTS["claims_card_missing"]` so retry hints and system prose do not prime English `"card"` leakage.
+  3. Simplify the corresponding bullet in `Writing the reply:` (removing the duplicate `remember_address` mention):
      ```text
      - Refer to yourself as "em" and use the Address line (or the updated form if you changed it this
        turn).
      ```
      - Preserves `test_orchestrator_prompt_lets_the_customers_own_form_of_address_win` verbatim AND keeps `len(bullets) == 1` in `test_orchestrator_prompt_has_one_address_rule_and_one_price_rule`.
-  3. Add an ASCII-English natural-Vietnamese UI wording rule to the final bullet of `Writing the reply:`:
+  4. Add an explicit natural-Vietnamese UI wording rule to the final bullet of `Writing the reply:`:
      ```text
      - Keep the reply as short as possible while answering the customer's requests. Use plain text,
        no Markdown. Always use natural Vietnamese words for UI elements (never English loanwords like
@@ -177,8 +141,10 @@ After merging Spec v1.14 (PR #9), live end-to-end testing surfaced five concrete
      - Change `"expect": {"no_proposal": true, "asks": true}` → `"expect": {"no_proposal": true, "booking_ask": "service"}`.
      - Stronger semantic check grounded in `service_task`'s `question_fields=["service"]` artifact instead of fragile `"?"` punctuation.
   3. `evals/data/flows.json` — `missing-time-asks`, turn 1:
-     - **Unchanged** (`{"no_proposal": true, "asks": true, "booking_ask": "time"}`).
-  4. `evals/checks.py`:
+     - Change `"expect": {"no_proposal": true, "asks": true, "booking_ask": "time"}` → `"expect": {"no_proposal": true, "booking_ask": "time"}` (consistent with `taken-slot-then-new-time`, `off-topic-keeps-session`, `p10-service-then-booking`, and `vague-service-asks`; eliminates the last brittle `"?"` trap across all 20 scenarios).
+  4. Automated `"self_address": "chị"` regression assertions (zero changes to `evals/checks.py`):
+     - Add `"self_address": "chị"` to turn 1 of `book-and-price-one-message` (`booking.json`), `book-and-approve-by-button` (`booking.json`), and `two-bookings-one-message` (`flows.json`).
+  5. `evals/checks.py`:
      - **Unchanged.**
 
 ---
@@ -187,21 +153,19 @@ After merging Spec v1.14 (PR #9), live end-to-end testing surfaced five concrete
 
 ### Offline Verification Gate (0 Azure calls)
 1. `PYTHONPATH=. .venv/bin/python scripts/eval_langfuse.py validate` → 20/20 valid scenarios.
-2. Backend pytest:
+2. Backend pytest (sequential on shared `chatbot_test_db`):
    - `tests/test_regex_budget.py`
    - `tests/test_write_fence.py`
    - `tests/salon/test_prompts.py`
    - `tests/salon/orchestrator/test_verify.py`
    - `tests/evals/`
-   - Full `tests/salon/` suite
-3. Frontend Vitest (using Node `v24.23.0`):
-   - `frontend/src/screens/ChatScreen.test.tsx` and full Vitest suite.
+   - Full `tests/salon/` suite and `tests/test_socketio_chat.py`
 
 ### Live Azure Acceptance Gate (requires explicit user approval before running)
-- Run full 20-scenario evals suite on an isolated temporary DB (`<temp_eval_db>`) against Azure `gpt-5.4-mini`, printing each turn's `record.self_address` alongside `_print_run(run.to_output())` (since `remember_address` is intentionally excluded from `TOOL_LABELS` and `to_output()` does not display `self_address`), then drop `<temp_eval_db>`.
+- Run full 20-scenario evals suite on an isolated temporary DB (`<temp_eval_db>`) against Azure `gpt-5.4-mini`, printing each turn's `record.self_address` plus an automated `[audit-summary]` line (`unexpected_code_turns`, `card_loanword_hits`, `chi_self_address`), and dropping `<temp_eval_db>` inside `try ... finally`.
 - Estimated cost for 1 full 20-scenario live run: **~\$0.22–\$0.28 (~5,600–7,100 VND)**.
 - Acceptance criteria:
-  - **20/20 scenarios PASS** (including `p10-service-then-booking`, `vague-service-asks`, `missing-time-asks`; note: because `missing-time-asks` now receives concrete slot suggestions from `find_free_slots`, watch whether its reply naturally ends in `"nhé."` without `"?"`—if `booking_ask: "time"` passes and only `"?"` fails, align `missing-time-asks` with `taken-slot-then-new-time` rather than forcing `"?"` in the prompt).
-  - **0 fallbacks** (`source="code"` only on button presses & Composer Lock turns).
+  - **20/20 scenarios PASS** (including `p10-service-then-booking`, `vague-service-asks`, `missing-time-asks`, and the 3 automated `"self_address": "chị"` multi-tool scenarios).
+  - **0 unexpected code/fallback turns** (`source="code"` only on button presses & Composer Lock turns).
   - **0 English `"card"` loanwords** in bot replies.
-  - Substantial improvement in `remember_address` capture on self-addressing turns (target 12/12 `self_address == "chị"` across the 12 `"chị"` scenarios).
+  - Consistent `remember_address` capture on self-addressing turns (target 12/12 `self_address == "chị"` across the 12 `"chị"` scenarios).
