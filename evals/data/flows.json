@@ -47,7 +47,10 @@
     "turns": [
       {
         "say": "mai chị muốn sơn gel 2 giờ chiều, xong cắt tóc nữ 4 giờ chiều luôn",
-        "expect": {"proposal": {"day": {"offset": 1}, "time": "14:00", "services": ["Sơn gel"]}}
+        "expect": {
+          "proposal": {"day": {"offset": 1}, "time": "14:00", "services": ["Sơn gel"]},
+          "self_address": "chị"
+        }
       },
       {
         "press": "yes",
@@ -110,26 +113,26 @@
   {
     "id": "missing-time-asks",
     "title": "Có dịch vụ và ngày nhưng thiếu giờ: hỏi giờ, giữ phiên Đặt lịch",
-    "source": "tự dựng (phiên chờ, question_fields)",
+    "source": "tự dựng (phiên chờ, question_fields; bỏ asks '?' khớp taken-slot-then-new-time vì câu mời chọn giờ tiếng Việt kết bằng 'nhé.' vẫn đúng và đã kiểm booking_ask=time)",
     "tags": ["booking", "booking-intent"],
     "customer": {"full_name": "Nguyễn Thị Lan"},
     "turns": [
       {
         "say": "mai chị muốn sơn gel",
-        "expect": {"no_proposal": true, "asks": true, "booking_ask": "time"}
+        "expect": {"no_proposal": true, "booking_ask": "time"}
       }
     ]
   },
   {
     "id": "vague-service-asks",
     "title": "Dịch vụ chưa rõ loại ('làm móng'): hỏi rõ, không đề xuất",
-    "source": "CONTEXT quyết định 14 (service_unclear)",
+    "source": "CONTEXT quyết định 14 (service_unclear; kiểm bằng booking_ask=service từ service_task thay vì dấu '?')",
     "tags": ["booking", "service-clarify"],
     "customer": {"full_name": "Nguyễn Thị Lan"},
     "turns": [
       {
         "say": "mai 10 giờ chị qua làm móng nhé",
-        "expect": {"no_proposal": true, "asks": true}
+        "expect": {"no_proposal": true, "booking_ask": "service"}
       }
     ]
   },

@@ -2,13 +2,13 @@
   {
     "id": "p10-service-then-booking",
     "title": "Hỏi giá + xin giờ, bot hỏi loại dịch vụ, khách trả lời thì phải đặt đúng giờ đã xin",
-    "source": "live 15/11 lỗi P10 (thêm 'tuần sau' để ngày không phụ thuộc hôm chạy; không chấm giá ở lượt 2 vì bot có thể đã báo ở lượt 1)",
+    "source": "live 15/11 lỗi P10 (thêm 'tuần sau' để ngày không phụ thuộc hôm chạy; không chấm giá ở lượt 2 vì bot có thể đã báo ở lượt 1; bỏ asks '?' vì câu mời chọn tiếng Việt như 'chọn giúp em loại nào nhé.' vẫn đúng và đã kiểm booking_ask=service)",
     "tags": ["p10", "booking", "price", "service-clarify"],
     "customer": {"full_name": "Cô Lan"},
     "turns": [
       {
         "say": "cô muốn cắt tóc thứ 4 tuần sau lúc 2h chiều, giá bao nhiêu?",
-        "expect": {"no_proposal": true, "asks": true, "booking_ask": "service"}
+        "expect": {"no_proposal": true, "booking_ask": "service"}
       },
       {
         "say": "cắt tóc nữ",
@@ -97,7 +97,10 @@
     "turns": [
       {
         "say": "đặt cho chị nhuộm tóc 9 giờ sáng mai",
-        "expect": {"proposal": {"day": {"offset": 1}, "time": "09:00", "services": ["Nhuộm"]}}
+        "expect": {
+          "proposal": {"day": {"offset": 1}, "time": "09:00", "services": ["Nhuộm"]},
+          "self_address": "chị"
+        }
       },
       {
         "say": "Mà sơn gel giá bao nhiêu và tiệm mấy giờ đóng cửa?",
@@ -150,7 +153,8 @@
         "say": "chị muốn hấp dầu 2 giờ chiều mai, hấp dầu bao nhiêu tiền em?",
         "expect": {
           "proposal": {"day": {"offset": 1}, "time": "14:00", "services": ["Hấp dầu, phục hồi"]},
-          "price_of": ["Hấp dầu, phục hồi"]
+          "price_of": ["Hấp dầu, phục hồi"],
+          "self_address": "chị"
         }
       }
     ]
