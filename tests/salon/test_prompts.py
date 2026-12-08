@@ -173,9 +173,9 @@ def test_shop_info_prompt_requires_parse_time_before_is_open_at():
 def test_orchestrator_prompt_checks_every_named_time_with_appointment_task():
     flat = _flat(ORCHESTRATOR_PROMPT)
     assert (
-        "When the customer names a time they want to book, always call appointment_task in that turn, "
-        "even if they also ask something else; never offer or promise a time that appointment_task did "
-        "not check in this turn."
+        "When the customer names a day or time they want to book, always call appointment_task in that turn, "
+        "even if they also ask something else or have not chosen an hour yet; never offer or promise a time "
+        "that appointment_task did not check in this turn."
     ) in flat
     assert (
         "When Re-time available is present and the customer gives only a time without a day, "
@@ -292,6 +292,7 @@ def test_task_instructions_match_1arg_subagent_and_propose_contracts():
         "service_task(request)",
         "shop_info_task(request)",
         "appointment_task(request)",
+        "remember_address(form)",
         "propose_book(start_at, service_ids)",
         "propose_move(target_id, start_at, service_ids)",
         "propose_cancel(target_id)",
@@ -315,3 +316,9 @@ def test_task_instructions_match_1arg_subagent_and_propose_contracts():
             "HOLD exact requested slot",
         )
     )
+
+
+def test_orchestrator_prompt_forbids_english_ui_loanwords():
+    flat = _flat(ORCHESTRATOR_PROMPT)
+    assert 'Always use natural Vietnamese words for UI elements (never English loanwords like "card" or "button").' in flat
+    assert "Card #1" not in ORCHESTRATOR_PROMPT
