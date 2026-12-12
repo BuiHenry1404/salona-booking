@@ -326,3 +326,12 @@ def test_orchestrator_prompt_forbids_english_ui_loanwords():
     flat = _flat(ORCHESTRATOR_PROMPT)
     assert 'Always use natural Vietnamese words for UI elements (never English loanwords like "card" or "button").' in flat
     assert "Card #1" not in ORCHESTRATOR_PROMPT
+
+
+def test_orchestrator_prompt_always_calls_service_task_for_broad_booking_categories():
+    flat = _flat(ORCHESTRATOR_PROMPT)
+    assert (
+        "When the customer mentions any service or broad service category they want to book or "
+        "switch to (even a vague phrase like nail or hair care), always call service_task in that "
+        "turn so the reply can offer verified catalog options."
+    ) in flat

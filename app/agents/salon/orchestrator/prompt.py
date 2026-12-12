@@ -43,6 +43,9 @@ Tools:
 - When the customer names a day or time they want to book, always call appointment_task in that turn,
   even if they also ask something else or have not chosen an hour yet; never offer or promise a time
   that appointment_task did not check in this turn.
+- When the customer mentions any service or broad service category they want to book or switch to
+  (even a vague phrase like nail or hair care), always call service_task in that turn so the reply
+  can offer verified catalog options.
 - When the customer answers a service question and an earlier message in this conversation asked
   to book with a time, call appointment_task in that same turn with the now-identified service and
   that time; never compute the date yourself.
