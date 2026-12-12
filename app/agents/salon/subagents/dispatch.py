@@ -4,10 +4,11 @@ from __future__ import annotations
 import asyncio
 import inspect
 import json
+import time
 from collections.abc import Awaitable, Sequence
 from dataclasses import dataclass
 from datetime import date, datetime
-from typing import Any, Callable, Literal
+from typing import Any, Callable, Literal, TypeVar
 
 import httpx
 import openai
@@ -44,6 +45,37 @@ MODEL_RETRIES = 1
 MODEL_RETRY_DELAY_SECONDS = 0.5
 
 ErrorCode = Literal["timeout", "model_error", "schema_invalid", "content_filter"]
+
+AZURE_CONTENT_FILTER_VALUE_ERROR = (
+    "Azure has not provided the response due to a content filter being triggered"
+)
+HARM_FILTER_CATEGORIES = frozenset({"hate", "sexual", "violence", "self_harm"})
+KNOWN_FILTER_CATEGORIES = frozenset({
+    "hate",
+    "sexual",
+    "violence",
+    "self_harm",
+    "jailbreak",
+    "indirect_attack",
+    "protected_material_text",
+    "protected_material_code",
+    "profanity",
+    "custom_blocklists",
+})
+BENIGN_PROMPT_TRIGGERS = frozenset({"jailbreak", "indirect_attack"})
+BENIGN_COMPLETION_TRIGGERS = frozenset({"protected_material_text", "protected_material_code"})
+READ_ONLY_RETRY_AGENTS = frozenset({"service", "shop_info"})
+MIN_RETRY_REMAINING_SECONDS = 2.0
+
+_ExcT = TypeVar("_ExcT", bound=BaseException)
+
+
+@dataclass(frozen=True)
+class ContentFilterInfo:
+    stage: Literal["prompt", "completion", "unknown"]
+    triggers: tuple[str, ...]
+    harm: bool
+    has_results: bool
 
 
 class SubagentResult(BaseModel):
@@ -98,9 +130,97 @@ def is_content_filter(exc: BaseException) -> bool:
         if isinstance(error, dict) and error.get("code") == "content_filter":
             return True
     return getattr(exc, "code", None) == "content_filter" or (
-        isinstance(exc, ValueError) and str(exc) ==
-        "Azure has not provided the response due to a content filter being triggered"
+        isinstance(exc, ValueError) and str(exc) == AZURE_CONTENT_FILTER_VALUE_ERROR
     )
+
+
+def attach_filter_metadata(exc: _ExcT, response_metadata: dict | None) -> _ExcT:
+    if isinstance(response_metadata, dict):
+        exc._salon_response_metadata = response_metadata  # type: ignore[attr-defined]
+    return exc
+
+
+def _extract_triggered_categories(mapping: Any) -> tuple[tuple[str, ...], bool]:
+    if not isinstance(mapping, dict) or not mapping:
+        return (), False
+    triggered: set[str] = set()
+    for key, detail in mapping.items():
+        if not isinstance(detail, dict):
+            continue
+        is_triggered = detail.get("filtered") is True or (
+            detail.get("filtered") is None and detail.get("detected") is True
+        )
+        if not is_triggered:
+            continue
+        triggered.add(key if key in KNOWN_FILTER_CATEGORIES else "other")
+    return tuple(sorted(triggered)), True
+
+
+def extract_content_filter_info(
+    exc: BaseException | None = None,
+    *,
+    response_metadata: dict | None = None,
+) -> ContentFilterInfo:
+    meta = (
+        response_metadata
+        if isinstance(response_metadata, dict)
+        else getattr(exc, "_salon_response_metadata", None)
+    )
+    is_completion = (
+        (isinstance(meta, dict) and meta.get("finish_reason") == "content_filter")
+        or isinstance(exc, openai.ContentFilterFinishReasonError)
+        or (isinstance(exc, ValueError) and str(exc) == AZURE_CONTENT_FILTER_VALUE_ERROR)
+    )
+    if is_completion:
+        results = meta.get("content_filter_results") if isinstance(meta, dict) else None
+        triggers, has_results = _extract_triggered_categories(results)
+        return ContentFilterInfo(
+            stage="completion",
+            triggers=triggers,
+            harm=any(cat in HARM_FILTER_CATEGORIES for cat in triggers),
+            has_results=has_results,
+        )
+
+    body = getattr(exc, "body", None) if exc is not None else None
+    if isinstance(body, dict):
+        error = body.get("error") if isinstance(body.get("error"), dict) else body
+        inner = error.get("innererror") if isinstance(error.get("innererror"), dict) else {}
+        raw_results = (
+            inner.get("content_filter_result")
+            or inner.get("content_filter_results")
+            or error.get("content_filter_result")
+            or error.get("content_filter_results")
+        )
+        triggers, has_results = _extract_triggered_categories(raw_results)
+        return ContentFilterInfo(
+            stage="prompt",
+            triggers=triggers,
+            harm=any(cat in HARM_FILTER_CATEGORIES for cat in triggers),
+            has_results=has_results,
+        )
+
+    stage: Literal["prompt", "completion", "unknown"] = (
+        "prompt" if isinstance(exc, openai.APIStatusError) else "unknown"
+    )
+    return ContentFilterInfo(stage=stage, triggers=(), harm=False, has_results=False)
+
+
+def _retry_mode(
+    agent: AgentName,
+    info: ContentFilterInfo,
+) -> Literal["completion", "jailbreak_stripped"] | None:
+    if info.harm or not info.has_results:
+        return None
+    if info.stage == "completion" and set(info.triggers) <= BENIGN_COMPLETION_TRIGGERS:
+        return "completion"
+    if (
+        agent in READ_ONLY_RETRY_AGENTS
+        and info.stage == "prompt"
+        and bool(info.triggers)
+        and set(info.triggers) <= BENIGN_PROMPT_TRIGGERS
+    ):
+        return "jailbreak_stripped"
+    return None
 
 
 def is_transient(exc: BaseException) -> bool:
@@ -126,10 +246,16 @@ async def tools_for(spec: SubagentSpec, ctx: RunContext) -> list[BaseTool]:
     return list(tools)
 
 
-def _build_agent(spec: SubagentSpec, tools: list[BaseTool], middleware: Sequence[AgentMiddleware]):
+def _build_agent(
+    spec: SubagentSpec,
+    tools: list[BaseTool],
+    middleware: Sequence[AgentMiddleware],
+    *,
+    reasoning_effort: Literal["none", "low", "medium", "high"] | None = "low",
+):
     return create_agent(
         model=build_chat_model(
-            tags=[spec.name], streaming=False, max_retries=0, reasoning_effort="low",
+            tags=[spec.name], streaming=False, max_retries=0, reasoning_effort=reasoning_effort,
         ),
         tools=tools,
         system_prompt=spec.prompt,
@@ -154,21 +280,27 @@ def _build_agent(spec: SubagentSpec, tools: list[BaseTool], middleware: Sequence
     )
 
 
-async def _invoke(make_agent: Callable[[], Awaitable[Any]], message: HumanMessage, *,
-                  timeout: float, log_extra: dict, context: RunContext,
-                  ) -> tuple[SubagentResult | None, list[BaseMessage], ErrorCode | None]:
+async def _invoke(
+    make_agent: Callable[[], Awaitable[Any]],
+    message: HumanMessage,
+    *,
+    timeout: float,
+    log_extra: dict,
+    context: RunContext,
+) -> tuple[SubagentResult | None, list[BaseMessage], ErrorCode | None, ContentFilterInfo | None]:
     """Keep completed tool results if the model times out before its final summary."""
     latest: dict = {"messages": [message]}
 
     async def _drive() -> None:
         agent = await make_agent()
         async for state in agent.astream({"messages": [message]}, stream_mode="values", context=context):
-            if any(isinstance(m, AIMessage) and m.response_metadata.get("finish_reason") == "content_filter"
-                   for m in state["messages"]):
-                raise openai.ContentFilterFinishReasonError()
+            for m in state["messages"]:
+                if isinstance(m, AIMessage) and m.response_metadata.get("finish_reason") == "content_filter":
+                    raise attach_filter_metadata(openai.ContentFilterFinishReasonError(), m.response_metadata)
             latest.update(state)
 
     error: ErrorCode | None = None
+    filter_info: ContentFilterInfo | None = None
     try:
         await asyncio.wait_for(_drive(), timeout)
     except asyncio.TimeoutError:
@@ -182,16 +314,15 @@ async def _invoke(make_agent: Callable[[], Awaitable[Any]], message: HumanMessag
         # Lỗi model (đã hết lượt thử lại), chạm trần lời gọi model
         # (`ModelCallLimitExceededError`), lỗi tool ngoài dự kiến, lỗi DB lúc dựng tool.
         error = "model_error"
-        # Có traceback để soi lỗi lập trình trong tool; không có chữ khách.
         if is_content_filter(exc):
             error = "content_filter"
-            logger.warning("model_filtered", extra={"category": "content_filter", "model": log_extra["agent"]})
+            filter_info = extract_content_filter_info(exc)
         else:
             logger.exception("subagent_error", extra={**log_extra, "error_type": type(exc).__name__})
     output = latest.get("structured_response")
     if error is None and not isinstance(output, SubagentResult):
         error = "schema_invalid"
-    return (None if error else output), list(latest["messages"]), error
+    return (None if error else output), list(latest["messages"]), error, filter_info
 
 
 def _context_block(
@@ -244,15 +375,18 @@ async def run_subagent(
         today=reference_datetime.date(),
     )
     allowed: set[str] = set()
+    cached_tools: list[BaseTool] | None = None
 
-    async def make_agent():
-        tools = await tools_for(spec, ctx)
-        allowed.update(t.name for t in tools)
-        return _build_agent(spec, tools, middleware)
+    async def make_agent(reasoning_effort: Literal["none", "low", "medium", "high"] | None = "low"):
+        nonlocal cached_tools
+        if cached_tools is None:
+            cached_tools = await tools_for(spec, ctx)
+            allowed.update(t.name for t in cached_tools)
+        return _build_agent(spec, cached_tools, middleware, reasoning_effort=reasoning_effort)
 
-    parts: list[str] = []
+    base_parts: list[str] = []
     if spec.name in {"appointment", "shop_info"}:
-        parts.append(_context_block(
+        base_parts.append(_context_block(
             spec, snapshot, asked_at=context.asked_at, reference_datetime=reference_datetime,
         ))
     if spec.name == "appointment" and retime_revision is not None:
@@ -262,17 +396,54 @@ async def run_subagent(
             f"target_id={retime_revision.get('target_id')}, "
             f"service_ids={retime_revision.get('service_ids', [])}"
         )
-        parts.append(rev_line)
-    parts.append(f"Orchestrator request: {request}")
-    parts.extend([UNTRUSTED_LABEL, context.question])
+        base_parts.append(rev_line)
+    base_parts.append(f"Orchestrator request: {request}")
+    full_parts = [*base_parts, UNTRUSTED_LABEL, context.question]
 
-    result, messages, error = await _invoke(
-        make_agent,
-        HumanMessage("\n".join(parts)),
-        timeout=settings.orch_task_timeout_seconds,
+    started = time.monotonic()
+    total_timeout = settings.orch_task_timeout_seconds
+    result, messages, error, filter_info = await _invoke(
+        lambda: make_agent("low"),
+        HumanMessage("\n".join(full_parts)),
+        timeout=total_timeout,
         context=ctx,
         log_extra={"agent": spec.name, "turn_id": context.turn_id},
     )
+
+    if error == "content_filter" and filter_info is not None:
+        mode = _retry_mode(spec.name, filter_info)
+        remaining = total_timeout - (time.monotonic() - started)
+        will_retry = mode is not None and remaining >= MIN_RETRY_REMAINING_SECONDS
+        logger.warning(
+            "model_filtered",
+            extra={
+                "category": "content_filter",
+                "model": spec.name,
+                "stage": filter_info.stage,
+                "triggers": list(filter_info.triggers),
+                "retried": will_retry,
+            },
+        )
+        if will_retry:
+            retry_parts = base_parts if mode == "jailbreak_stripped" else full_parts
+            result, messages, error, retry_info = await _invoke(
+                lambda: make_agent(None),
+                HumanMessage("\n".join(retry_parts)),
+                timeout=remaining,
+                context=ctx,
+                log_extra={"agent": spec.name, "turn_id": context.turn_id},
+            )
+            if error == "content_filter" and retry_info is not None:
+                logger.warning(
+                    "model_filtered",
+                    extra={
+                        "category": "content_filter",
+                        "model": spec.name,
+                        "stage": retry_info.stage,
+                        "triggers": list(retry_info.triggers),
+                        "retried": False,
+                    },
+                )
     results = []
     errors = []
     for message in messages:

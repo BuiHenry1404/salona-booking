@@ -93,11 +93,11 @@ async def seed_mock_catalogue(db) -> None:
     await ServiceCatalogService(db).upsert_many([Service(**row) for row in rows])
 
 
-def human_text(model) -> str:
-    """Nội dung HumanMessage DUY NHẤT gửi cho agent con ở lần gọi model đầu."""
-    humans = [m for m in model.calls[0] if isinstance(m, HumanMessage)]
-    assert len(humans) == 1
-    return humans[0].content
+def human_text(model, call_index: int = 0) -> str:
+    """Nội dung HumanMessage gửi cho model ở lượt gọi `call_index`."""
+    return "\n".join(
+        str(m.content) for m in model.calls[call_index] if isinstance(m, HumanMessage)
+    )
 
 
 def tool_json(model, name: str) -> list[dict]:
