@@ -140,20 +140,50 @@ def attach_filter_metadata(exc: _ExcT, response_metadata: dict | None) -> _ExcT:
     return exc
 
 
+def _is_entry_triggered(detail: dict[str, Any]) -> bool:
+    return detail.get("filtered") is True or (
+        detail.get("filtered") is None and detail.get("detected") is True
+    )
+
+
 def _extract_triggered_categories(mapping: Any) -> tuple[tuple[str, ...], bool]:
     if not isinstance(mapping, dict) or not mapping:
         return (), False
     triggered: set[str] = set()
+    inspected = False
     for key, detail in mapping.items():
-        if not isinstance(detail, dict):
-            continue
-        is_triggered = detail.get("filtered") is True or (
-            detail.get("filtered") is None and detail.get("detected") is True
-        )
-        if not is_triggered:
-            continue
-        triggered.add(key if key in KNOWN_FILTER_CATEGORIES else "other")
-    return tuple(sorted(triggered)), True
+        category = key if key in KNOWN_FILTER_CATEGORIES else "other"
+        if isinstance(detail, dict):
+            inspected = True
+            if _is_entry_triggered(detail):
+                triggered.add(category)
+        elif isinstance(detail, list):
+            inspected = True
+            for item in detail:
+                if not isinstance(item, dict) or _is_entry_triggered(item):
+                    triggered.add(category)
+    return tuple(sorted(triggered)), inspected
+
+
+def _extract_results_from_response(exc: BaseException | None) -> Any:
+    if not isinstance(exc, openai.ContentFilterFinishReasonError):
+        return None
+    resp = getattr(exc, "response", None)
+    if resp is None or not callable(getattr(resp, "json", None)):
+        return None
+    try:
+        payload = resp.json()
+    except Exception:
+        return None
+    if not isinstance(payload, dict):
+        return None
+    choices = payload.get("choices")
+    if not isinstance(choices, (list, tuple)):
+        return None
+    for choice in choices:
+        if isinstance(choice, dict) and choice.get("finish_reason") == "content_filter":
+            return choice.get("content_filter_results")
+    return None
 
 
 def extract_content_filter_info(
@@ -173,6 +203,8 @@ def extract_content_filter_info(
     )
     if is_completion:
         results = meta.get("content_filter_results") if isinstance(meta, dict) else None
+        if results is None:
+            results = _extract_results_from_response(exc)
         triggers, has_results = _extract_triggered_categories(results)
         return ContentFilterInfo(
             stage="completion",

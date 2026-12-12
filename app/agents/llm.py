@@ -1,4 +1,4 @@
-from typing import List, Literal, Optional
+from typing import Literal, Optional
 
 from langchain_openai import AzureChatOpenAI, ChatOpenAI
 
@@ -20,20 +20,26 @@ class _SalonAzureChatOpenAI(AzureChatOpenAI):
     """Preserve Azure `content_filter_results` before langchain_openai raises ValueError."""
 
     def _create_chat_result(self, response, generation_info=None):
-        raw = response if isinstance(response, dict) else response.model_dump(warnings=False)
-        for choice in raw.get("choices") or ():
-            if choice.get("finish_reason") == "content_filter":
-                exc = ValueError(_AZURE_CONTENT_FILTER_MSG)
-                exc._salon_response_metadata = {  # type: ignore[attr-defined]
-                    "finish_reason": "content_filter",
-                    "content_filter_results": choice.get("content_filter_results"),
-                    "prompt_filter_results": raw.get("prompt_filter_results"),
-                }
-                raise exc
+        if isinstance(response, dict):
+            raw = response
+        elif hasattr(response, "model_dump"):
+            raw = response.model_dump(warnings=False)
+        else:
+            raw = None
+        if isinstance(raw, dict):
+            for choice in raw.get("choices") or ():
+                if isinstance(choice, dict) and choice.get("finish_reason") == "content_filter":
+                    exc = ValueError(_AZURE_CONTENT_FILTER_MSG)
+                    exc._salon_response_metadata = {  # type: ignore[attr-defined]
+                        "finish_reason": "content_filter",
+                        "content_filter_results": choice.get("content_filter_results"),
+                        "prompt_filter_results": raw.get("prompt_filter_results"),
+                    }
+                    raise exc
         return super()._create_chat_result(response, generation_info)
 
 
-def _missing(names: List[str]) -> str:
+def _missing(names: list[str]) -> str:
     return ", ".join(names)
 
 
@@ -58,7 +64,7 @@ def model_kwargs(temperature: float, streaming: bool, timeout: float,
 
 
 def build_chat_model(
-    tags: Optional[List[str]] = None,
+    tags: Optional[list[str]] = None,
     temperature: float = 0.0,
     streaming: bool = True,
     timeout: float = LLM_TIMEOUT_SECONDS,

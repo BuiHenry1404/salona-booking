@@ -306,6 +306,93 @@ def test_extract_content_filter_info_and_retry_mode_matrix():
     assert bare_val_err == ContentFilterInfo(stage="completion", triggers=(), harm=False, has_results=False)
     assert _retry_mode("service", bare_val_err) is None
 
+    # 8. List-shaped custom_blocklists on completion (triggered -> fail closed; safe alongside harm -> retry)
+    list_blocklist_triggered = extract_content_filter_info(
+        response_metadata={
+            "finish_reason": "content_filter",
+            "content_filter_results": {
+                "hate": {"filtered": False, "severity": "safe"},
+                "custom_blocklists": [{"id": "b1", "filtered": True}],
+            },
+        }
+    )
+    assert list_blocklist_triggered == ContentFilterInfo(
+        stage="completion", triggers=("custom_blocklists",), harm=False, has_results=True
+    )
+    assert _retry_mode("service", list_blocklist_triggered) is None
+
+    list_blocklist_safe = extract_content_filter_info(
+        response_metadata={
+            "finish_reason": "content_filter",
+            "content_filter_results": {
+                "hate": {"filtered": False, "severity": "safe"},
+                "custom_blocklists": [{"id": "b1", "filtered": False}],
+            },
+        }
+    )
+    assert list_blocklist_safe == ContentFilterInfo(
+        stage="completion", triggers=(), harm=False, has_results=True
+    )
+    assert _retry_mode("service", list_blocklist_safe) == "completion"
+
+    list_blocklist_nondict = extract_content_filter_info(
+        response_metadata={
+            "finish_reason": "content_filter",
+            "content_filter_results": {
+                "hate": {"filtered": False, "severity": "safe"},
+                "custom_blocklists": ["opaque-item"],
+            },
+        }
+    )
+    assert list_blocklist_nondict == ContentFilterInfo(
+        stage="completion", triggers=("custom_blocklists",), harm=False, has_results=True
+    )
+    assert _retry_mode("service", list_blocklist_nondict) is None
+
+    # 9. Uninspectable scalar-only dict on completion -> fail closed (has_results=False)
+    uninspectable = extract_content_filter_info(
+        response_metadata={
+            "finish_reason": "content_filter",
+            "content_filter_results": {"unexpected": "scalar"},
+        }
+    )
+    assert uninspectable == ContentFilterInfo(
+        stage="completion", triggers=(), harm=False, has_results=False
+    )
+    assert _retry_mode("service", uninspectable) is None
+
+    # 10. ContentFilterFinishReasonError.response HTTP JSON extraction + malformed response fail-closed
+    cf_http_exc = openai.ContentFilterFinishReasonError()
+    cf_http_exc.response = httpx.Response(
+        200,
+        json={
+            "choices": [
+                {
+                    "finish_reason": "content_filter",
+                    "content_filter_results": {
+                        "hate": {"filtered": False},
+                        "protected_material_text": {"filtered": True, "detected": True},
+                    },
+                }
+            ]
+        },
+    )
+    assert extract_content_filter_info(cf_http_exc) == ContentFilterInfo(
+        stage="completion",
+        triggers=("protected_material_text",),
+        harm=False,
+        has_results=True,
+    )
+
+    cf_bad_http_exc = openai.ContentFilterFinishReasonError()
+    cf_bad_http_exc.response = httpx.Response(200, content=b"not-json")
+    assert extract_content_filter_info(cf_bad_http_exc) == ContentFilterInfo(
+        stage="completion",
+        triggers=(),
+        harm=False,
+        has_results=False,
+    )
+
 
 async def test_service_subagent_retries_once_on_completion_filter_without_reasoning(test_db, monkeypatch):
     user = await a_user(test_db)
