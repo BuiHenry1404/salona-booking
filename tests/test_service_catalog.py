@@ -184,7 +184,7 @@ async def test_price_range_sums(test_db):
         ("gội đầu", ["Gội sấy"]),
         ("đắp bột", ["Úp móng / đắp bột"]),
         ("sửa móng", ["Cắt da, sửa móng"]),
-        ("sơn móng tay", ["Sơn thường"]),
+        ("sơn móng tay", []),
     ],
 )
 async def test_search_table(test_db, text, names):
@@ -193,6 +193,53 @@ async def test_search_table(test_db, text, names):
     result = await catalog.search(text)
 
     assert sorted(str(s.id) for s in result) == sorted(ids[name] for name in names)
+
+
+@pytest.mark.parametrize(
+    "text, expected",
+    [
+        ("sơn thường", [("Sơn thường", "full")]),
+        ("son thuong", [("Sơn thường", "full")]),
+        ("sơn móng thường", [("Sơn thường", "full")]),
+        ("sơn móng tay", []),
+        ("son mong tay", []),
+        ("chị muốn làm móng", []),
+        ("làm móng", []),
+        ("móng tay", []),
+        ("sơn gel", [("Sơn gel", "full")]),
+        ("son gel", [("Sơn gel", "full")]),
+        ("sơn móng gel", [("Sơn gel", "full")]),
+        ("gel", [("Sơn gel", "partial")]),
+        ("cắt tóc", [("Cắt tóc nam", "partial"), ("Cắt tóc nữ", "partial")]),
+        ("cat toc", [("Cắt tóc nam", "partial"), ("Cắt tóc nữ", "partial")]),
+        ("cắt tóc nam", [("Cắt tóc nam", "full")]),
+        ("hấp dầu", [("Hấp dầu, phục hồi", "full")]),
+        ("phục hồi", [("Hấp dầu, phục hồi", "full")]),
+        ("úp móng", [("Úp móng / đắp bột", "full")]),
+        ("cắt da", [("Cắt da, sửa móng", "full")]),
+        ("móng chân", [("Chăm sóc móng chân", "partial")]),
+        ("gội", [("Gội sấy", "partial")]),
+        ("sơn thường và cắt tóc nữ", [("Sơn thường", "full"), ("Cắt tóc nữ", "full")]),
+        ("   /// , ", []),
+    ],
+)
+async def test_search_with_match_whole_word_diacritics_and_precedence(test_db, text, expected):
+    catalog, _ = await _seeded(test_db)
+
+    hits = await catalog.search_with_match(text)
+
+    assert [(svc.name, level) for svc, level in hits] == expected
+
+
+async def test_search_accented_query_does_not_strip_unaccented_words(test_db):
+    catalog, _ = await _seeded(test_db)
+    await catalog.upsert_many([
+        _service(category="nail", name="Đá", aliases=[], price_min=20000, price_max=20000),
+    ])
+
+    hits = await catalog.search_with_match("cắt da tay")
+
+    assert [(svc.name, level) for svc, level in hits] == [("Cắt da, sửa móng", "full")]
 
 
 async def test_inactive_service_hidden_from_search_but_readable_by_get(test_db):

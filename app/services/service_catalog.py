@@ -1,5 +1,5 @@
 from collections.abc import Sequence
-from typing import Optional
+from typing import Literal, Optional
 
 from motor.motor_asyncio import AsyncIOMotorDatabase
 
@@ -9,22 +9,45 @@ from app.core.text import normalize_for_match, strip_diacritics
 from app.models.service import Service, ServiceCategory, canonical_service_id
 from app.repositories.service import ServiceRepository
 
+MatchType = Literal["full", "partial"]
 
-def _match_keys(text: str) -> tuple[str, str]:
-    """Chuỗi chuẩn hoá có dấu và bỏ dấu, dùng để so khớp theo cả hai kiểu gõ."""
+
+def _tokens(text: str) -> list[str]:
     normalized = normalize_for_match(text)
-    return normalized, strip_diacritics(normalized)
+    return "".join(ch if ch.isalnum() else " " for ch in normalized).split()
 
 
-def _candidates_match(query: str, candidates: Sequence[str]) -> bool:
-    q_accented, q_bare = _match_keys(query)
+def _has_diacritics(text: str) -> bool:
+    return strip_diacritics(text) != text
+
+
+def _contains_subseq(haystack: Sequence[str], needle: Sequence[str]) -> bool:
+    n = len(needle)
+    if n == 0 or n > len(haystack):
+        return False
+    target = list(needle)
+    return any(list(haystack[i : i + n]) == target for i in range(len(haystack) - n + 1))
+
+
+def _match_level(query: str, candidates: Sequence[str]) -> Optional[MatchType]:
+    """So khớp cụm từ liên tiếp theo ranh giới từ (0 regex); chỉ bỏ dấu khi cả
+    truy vấn không dấu và luôn quét đủ `[name, *aliases]` để `full` thắng `partial`."""
+    q_toks = _tokens(query)
+    if not q_toks:
+        return None
+    use_bare = not any(_has_diacritics(tok) for tok in q_toks)
+    qq = [strip_diacritics(tok) for tok in q_toks] if use_bare else q_toks
+    partial = False
     for candidate in candidates:
-        c_accented, c_bare = _match_keys(candidate)
-        if q_accented in c_accented or c_accented in q_accented:
-            return True
-        if q_bare in c_bare or c_bare in q_bare:
-            return True
-    return False
+        c_toks = _tokens(candidate)
+        if not c_toks:
+            continue
+        cc = [strip_diacritics(tok) for tok in c_toks] if use_bare else c_toks
+        if _contains_subseq(qq, cc):
+            return "full"
+        if _contains_subseq(cc, qq):
+            partial = True
+    return "partial" if partial else None
 
 
 class ServiceCatalogService:
@@ -58,16 +81,20 @@ class ServiceCatalogService:
             result.append(service)
         return result
 
-    async def search(self, text: str) -> list[Service]:
-        """Chỉ dịch vụ đang hoạt động; khớp tên/alias theo cả hai chiều chứa
-        nhau, sau khi chuẩn hoá NFC + casefold + bỏ khoảng trắng thừa, có dấu
-        lẫn không dấu. Không phải từ điển từ khoá ý định — chỉ tra tên."""
+    async def search_with_match(self, text: str) -> list[tuple[Service, MatchType]]:
+        """Chỉ dịch vụ đang hoạt động; so khớp cụm từ liên tiếp theo ranh giới
+        từ (0 regex), phân loại `full` (chứa trọn tên/alias) hay `partial`."""
         services = await self.repo.find_active()
-        return [
-            service
-            for service in services
-            if _candidates_match(text, [service.name, *service.aliases])
-        ]
+        matched: list[tuple[Service, MatchType]] = []
+        for service in services:
+            level = _match_level(text, [service.name, *service.aliases])
+            if level is not None:
+                matched.append((service, level))
+        return matched
+
+    async def search(self, text: str) -> list[Service]:
+        """Chỉ dịch vụ đang hoạt động; trả danh sách dịch vụ khớp `search_with_match`."""
+        return [service for service, _ in await self.search_with_match(text)]
 
     async def list(self, category: Optional[ServiceCategory] = None) -> list[Service]:
         return await self.repo.find_active(category=category)
