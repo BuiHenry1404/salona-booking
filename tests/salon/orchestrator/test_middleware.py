@@ -1,6 +1,7 @@
 """TDD for Orchestrator middleware stack (Spec v1.14 §3.3)."""
 from __future__ import annotations
 
+import json
 import uuid
 from datetime import timedelta
 from typing import Any
@@ -254,37 +255,54 @@ async def test_middleware_stack_drops_reply_guard_and_turn_commit_and_uses_conte
 
 
 @pytest.mark.parametrize(
-    "filtered",
+    ("filtered", "expected_stage"),
     [
-        _content_filter_error(),
-        AIMessage("Filtered draft", response_metadata={"finish_reason": "content_filter"}),
+        (_content_filter_error(), "prompt"),
+        (AIMessage("Filtered draft", response_metadata={"finish_reason": "content_filter"}), "completion"),
     ],
     ids=["provider-error", "finish-reason"],
 )
-async def test_content_filter_middleware_returns_code_fallback_and_jumps_to_end(test_db, filtered):
+async def test_content_filter_middleware_returns_code_fallback_and_jumps_to_end(
+    test_db, filtered, expected_stage
+):
     await default_hours(test_db)
     user = await a_user(test_db)
     proposal = await _pending(test_db, user)
     model = recorder([filtered, final_reply("Unexpected retry")])
 
-    state = await _turn(test_db, user, model, "hỏi chút", saver=InMemorySaver())
+    with structlog.testing.capture_logs() as logs:
+        state = await _turn(test_db, user, model, "hỏi chút", saver=InMemorySaver())
 
     assert len(model.calls) == 1
     last = state["messages"][-1]
     assert last.additional_kwargs.get("salon_source") == "code"
     assert "đề xuất" in last.text.lower()
     assert await test_db.proposals.count_documents({"_id": proposal.id, "status": "pending"}) == 1
+    assert [event["extra"] for event in logs if event["event"] == "model_filtered"] == [
+        {
+            "category": "content_filter",
+            "model": "orchestrator",
+            "stage": expected_stage,
+            "triggers": [],
+            "retried": False,
+        },
+    ]
+    dumped = json.dumps(logs, default=str)
+    assert "sensitive provider details" not in dumped
+    assert "Filtered draft" not in dumped
 
 
 @pytest.mark.parametrize(
-    "filtered",
+    ("filtered", "expected_stage"),
     [
-        _content_filter_error(),
-        AIMessage("Sensitive summary draft", response_metadata={"finish_reason": "content_filter"}),
+        (_content_filter_error(), "prompt"),
+        (AIMessage("Sensitive summary draft", response_metadata={"finish_reason": "content_filter"}), "completion"),
     ],
     ids=["provider-error", "finish-reason"],
 )
-async def test_filtered_history_summary_falls_back_without_retry(test_db, monkeypatch, filtered):
+async def test_filtered_history_summary_falls_back_without_retry(
+    test_db, monkeypatch, filtered, expected_stage
+):
     await default_hours(test_db)
     user = await a_user(test_db)
     proposal = await _pending(test_db, user)
@@ -308,8 +326,17 @@ async def test_filtered_history_summary_falls_back_without_retry(test_db, monkey
     assert "đề xuất" in last.text.lower()
     assert await test_db.proposals.count_documents({"_id": proposal.id, "status": "pending"}) == 1
     assert [event["extra"] for event in logs if event["event"] == "model_filtered"] == [
-        {"category": "content_filter", "model": None},
+        {
+            "category": "content_filter",
+            "model": None,
+            "stage": expected_stage,
+            "triggers": [],
+            "retried": False,
+        },
     ]
+    dumped = json.dumps(logs, default=str)
+    assert "sensitive provider details" not in dumped
+    assert "Sensitive summary draft" not in dumped
 
 
 # ---------------------------------------------------------------------------

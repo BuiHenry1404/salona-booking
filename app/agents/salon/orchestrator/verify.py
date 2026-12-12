@@ -31,6 +31,10 @@ from app.agents.salon.shared.artifacts import (
 )
 from app.agents.salon.shared.context import SnapshotHolder
 from app.agents.salon.shared.text_scan import scan_money
+from app.agents.salon.subagents.dispatch import (
+    extract_content_filter_info,
+    is_content_filter,
+)
 from app.agents.salon.turn.ledger import TurnLedger
 from app.core.clock import ensure_aware, now_utc, to_local
 from app.core.logging import get_logger
@@ -378,7 +382,20 @@ async def verify_reply_truth(
             timeout=10.0,
         )
     except Exception as exc:
-        logger.warning("truth_verifier_failed", extra={"turn_id": turn_id, "error": f"{type(exc).__name__}: {exc}"})
+        if is_content_filter(exc):
+            info = extract_content_filter_info(exc)
+            logger.warning(
+                "model_filtered",
+                extra={
+                    "category": "content_filter",
+                    "model": "verifier",
+                    "stage": info.stage,
+                    "triggers": list(info.triggers),
+                    "retried": False,
+                },
+            )
+        else:
+            logger.warning("truth_verifier_failed", extra={"turn_id": turn_id, "error": f"{type(exc).__name__}: {exc}"})
         return ["verifier_error"], {"verifier_error": [type(exc).__name__]}, True
 
     if not isinstance(verdict, TruthVerdict):

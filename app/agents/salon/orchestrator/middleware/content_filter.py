@@ -14,7 +14,28 @@ from motor.motor_asyncio import AsyncIOMotorDatabase
 from app.agents.salon.orchestrator.state import SalonContext, SalonState
 from app.agents.salon.orchestrator.verify import code_fallback_reply
 from app.agents.salon.shared.context import SnapshotHolder
-from app.agents.salon.subagents.dispatch import is_content_filter
+from app.agents.salon.subagents.dispatch import (
+    ContentFilterInfo,
+    extract_content_filter_info,
+    is_content_filter,
+)
+from app.core.logging import get_logger
+
+logger = get_logger(__name__)
+
+
+def _log_model_filtered(info: ContentFilterInfo) -> None:
+    """Emit the privacy-safe 5-key model_filtered warning for the orchestrator."""
+    logger.warning(
+        "model_filtered",
+        extra={
+            "category": "content_filter",
+            "model": "orchestrator",
+            "stage": info.stage,
+            "triggers": list(info.triggers),
+            "retried": False,
+        },
+    )
 
 
 class ContentFilterMiddleware(AgentMiddleware[SalonState, SalonContext]):
@@ -47,9 +68,11 @@ class ContentFilterMiddleware(AgentMiddleware[SalonState, SalonContext]):
         except Exception as exc:
             if not is_content_filter(exc):
                 raise
+            _log_model_filtered(extract_content_filter_info(exc))
             return ModelResponse(result=[AIMessage(content="", response_metadata={"finish_reason": "content_filter"})])
         for msg in getattr(response, "result", ()):
             if isinstance(msg, AIMessage) and msg.response_metadata.get("finish_reason") == "content_filter":
+                _log_model_filtered(extract_content_filter_info(response_metadata=msg.response_metadata))
                 return ModelResponse(result=[AIMessage(content="", response_metadata={"finish_reason": "content_filter"})])
         return response
 

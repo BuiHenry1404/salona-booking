@@ -2,8 +2,10 @@ import json
 from datetime import timedelta
 from types import SimpleNamespace
 
+import httpx
 import openai
 import pytest
+import structlog.testing
 from langchain.agents.middleware import ModelRequest
 from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 
@@ -328,3 +330,68 @@ async def test_verify_reply_retry_hint_includes_no_apology_instruction(test_db):
     assert VERIFY_HINTS["claims_completed"] in ver_payload["hint"]
     assert ver_payload["hint"].endswith(REWRITE_DIRECTLY_HINT)
     assert ver_payload["hint"].count(REWRITE_DIRECTLY_HINT) == 1
+
+
+@pytest.mark.asyncio
+async def test_truth_verifier_logs_privacy_safe_model_filtered_on_content_filter(test_db):
+    user = await a_user(test_db)
+    await seed_mock_catalogue(test_db)
+    now = to_local(now_utc())
+    holder = SnapshotHolder(test_db, user, asked_at=now, thread_id="th-ver-cf")
+    ctx = SalonContext(
+        user_id=str(user.id),
+        turn_id="t-ver-cf",
+        thread_id="th-ver-cf",
+        asked_at=now,
+        question="đặt mai 3h",
+        preset=None,
+    )
+    runtime = SimpleNamespace(context=ctx)
+    await ProposalRepository(test_db).insert(
+        {
+            "intent_id": "iv-vcf",
+            "assembly_key": "ak-vcf",
+            "kind": "book",
+            "start_at": now + timedelta(days=1),
+            "duration_minutes": 45,
+            "service_ids": ["nail-son-gel"],
+            "status": "pending",
+            "expires_at": now + timedelta(minutes=10),
+            "recovery": {
+                "request": {"intent_id": "iv-vcf", "kind": "book", "service_ids": ["nail-son-gel"], "next_requests": []},
+                "commit_turn_id": "t-ver-cf",
+                "previous_digest": None,
+                "dropped_reported": False,
+            },
+        },
+        user_id=str(user.id),
+        thread_id="th-ver-cf",
+        now=now,
+    )
+    cf_exc = openai.BadRequestError(
+        "sensitive verifier prompt leak",
+        response=httpx.Response(400, request=httpx.Request("POST", "https://example.test")),
+        body={
+            "code": "content_filter",
+            "message": "sensitive verifier prompt leak",
+            "innererror": {"content_filter_result": {"jailbreak": {"filtered": True, "detected": True}}},
+        },
+    )
+    node = build_verify_reply_node(test_db, user, holder, verifier_model=_FakeVerifierModel(cf_exc))
+
+    with structlog.testing.capture_logs() as logs:
+        res = await node(
+            {"messages": [HumanMessage("đặt mai 3h"), AIMessage("Dạ em đã tạo đề xuất.")], "verify_retries": 0},
+            runtime,
+        )
+
+    assert res["verify_route"] == "done"
+    assert res["messages"][-1].additional_kwargs.get("salon_source") == "code"
+    assert [e["extra"] for e in logs if e["event"] == "model_filtered"] == [{
+        "category": "content_filter",
+        "model": "verifier",
+        "stage": "prompt",
+        "triggers": ["jailbreak"],
+        "retried": False,
+    }]
+    assert "sensitive verifier prompt leak" not in json.dumps(logs, default=str)
