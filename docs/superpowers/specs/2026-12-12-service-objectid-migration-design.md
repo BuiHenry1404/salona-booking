@@ -81,6 +81,7 @@ class Service(BaseDocument):
 ```
 
 - **Slug normalization validator (`mode="before"`):** Strip whitespace on `slug`; convert empty/whitespace-only strings to `None` so `slug=""` never enters the partial unique index.
+- **Canonical ID helper (`canonical_service_id(sid: str) -> str`):** Pure-Python helper (`str(ObjectId(sid)) if isinstance(sid, str) and ObjectId.is_valid(sid) else sid`, 0 regexes) shared across repositories, services, and agents so uppercase 24-hex inputs normalize cleanly to lowercase canonical keys everywhere.
 - **Range validator (`_validate_ranges`, unchanged):** `duration_minutes > 0 and duration_minutes % SLOT_MINUTES == 0` and `0 < price_min <= price_max`.
 - **Type boundary:** `service.id` is `Optional[PyObjectId]` (`bson.ObjectId` at runtime). Callers putting `service.id` into `str` keys, `set[str]`, `json.dumps`, JSON Schema `Literal`, or Pydantic `str` fields MUST pass `str(service.id)`.
 
@@ -110,7 +111,10 @@ In `app/infrastructure/database.py`:
 ### 4.3 Repository (`app/repositories/service.py`)
 
 `ServiceRepository(BaseRepository[Service])`:
-- **Inherited `BaseRepository` CRUD (`create`, `get_by_id`, `update`, `delete`, `find`, `count`, `find_one`, `delete_many`)** now works natively on `_id: ObjectId`.
+- **Safe `create` & `update` overrides (protecting against raw `BaseRepository` writes):**
+  - `create(self, data: Dict, *, session=None) -> Service`: validates `svc = Service(**data)` BEFORE inserting (normalizing blank `slug` -> `None` and enforcing `_validate_ranges`), dumps `doc = svc.model_dump(by_alias=True)` (guaranteeing `_id` and ZERO stray `"id"` field that would trip `verify_service_schema_migrated`), stamps `created_at`/`updated_at = now_utc()`, inserts `doc`, and returns `Service(**doc)`.
+  - `update(self, doc_id: str, update_data: Dict) -> Optional[Service]`: strips `"id"` / `"_id"`, normalizes `"slug"` (strip whitespace, `"" -> None`) if present, validates updated ranges if any of `duration_minutes`/`price_min`/`price_max` are modified, then delegates to `super().update(doc_id, cleaned)`.
+- **Inherited `BaseRepository` reads/deletes (`get_by_id`, `delete`, `find`, `count`, `find_one`, `delete_many`)** work natively on `_id: ObjectId`.
 - `find_by_service_id(self, service_id: str) -> Optional[Service]`:
   - Delegates to `await self.get_by_id(service_id)` (returns `None` for non-ObjectId strings; reads inactive services too).
 - `find_by_ids(self, ids: Sequence[str]) -> Dict[str, Service]`:
@@ -149,18 +153,16 @@ In `app/infrastructure/database.py`:
 - `price_range(ids: Sequence[str]) -> Tuple[int, int]`: keeps `get_many(ids)` (inactive-safe for reporting).
 - `upsert_many(services: Sequence[Service], *, overwrite: bool = False) -> Dict[str, str]`: delegates to `self.repo.upsert_many(services, overwrite=overwrite)`.
 
-Backend caller updates:
-1. `app/services/appointment.py:69-80` (`describe_appointments`):
-   - Replace `await catalog.get_many(all_ids)` with `by_id = await catalog.repo.find_by_ids(all_ids)` and look up `by_id.get(str(ObjectId(sid)))` (or normalized `sid`) — fail-soft so an unresolved/missing service ID omits that `ServiceRef` instead of throwing HTTP 400 on `GET /appointments/mine`, `GET /appointments/day/{day}`, `SocketNotifier`, or `TelegramNotifier` (matching its docstring and `shared/context.py:150-160`).
-2. `app/agents/salon/subagents/service/tools.py:22,33`:
-   - `_view(service)`: `"id": str(service.id)`.
-   - `make_service_tools`: `active_ids = [str(service.id) for service in await catalog.list()]`.
-3. `app/agents/salon/subagents/appointment/tools.py:208,212,217`:
-   - Normalize `selected_service_id` (if valid ObjectId, `str(ObjectId(selected_service_id))`), set `service_matches = [{"id": str(s.id), "name": s.name} for s in found]`, and `found_ids = {str(s.id) for s in found}`.
-4. `app/agents/salon/shared/context.py:153`:
-   - `{str(service.id): service.name for service in services}` (and normalize `service_id` key on fallback lookup).
-5. `app/agents/salon/booking/lifecycle.py:725-735` (`submit_proposal`):
-   - Normalize incoming `sids` via `[str(ObjectId(s)) if isinstance(s, str) and ObjectId.is_valid(s) else s for s in ...]` so uppercase 24-hex strings from LLM/callers match canonical lowercase keys in `catalog_map` and `_services_grounded`.
+Backend caller updates (all using `canonical_service_id` for lookup safety):
+1. `app/services/appointment.py` (`describe_appointments`, `create`, `reschedule`):
+   - `describe_appointments`: replace `await catalog.get_many(all_ids)` with `by_id = await catalog.repo.find_by_ids(all_ids)` (fail-soft) and look up `canonical = canonical_service_id(sid)` -> emit `ServiceRef(id=canonical, name=service.name)`.
+   - `create` & `reschedule`: normalize non-None `service_ids` via `canonical_service_id` before `duration_for` and `_create_booked`.
+2. `app/services/proposal_validator.py:88-89, 126, 133`: normalize `ids` via `canonical_service_id` before `find_by_ids` / `catalog[sid]` lookups.
+3. `app/agents/salon/subagents/service/tools.py:22,33`: `"id": str(service.id)` in `_view`, `active_ids = [str(service.id) for service in await catalog.list()]`.
+4. `app/agents/salon/subagents/appointment/tools.py:208,212,217`: canonicalize `selected_service_id`, `"id": str(s.id)`, and `found_ids = {str(s.id) for s in found}`.
+5. `app/agents/salon/shared/context.py:144-160, 174`: simplify `_service_names` to use `await catalog.repo.find_by_ids(ids)` directly returning `{str(s.id): s.name}` and look up `canonical_service_id(sid)` in `_appointment_view`.
+6. `app/agents/salon/orchestrator/verify.py:194-197, 279, 286` & `app/agents/salon/orchestrator/graph.py:134-135, 233-234`: canonicalize `service_ids` before dict lookup into `find_by_ids`.
+7. `app/agents/salon/booking/lifecycle.py:218-233, 287-288, 307, 713`: canonicalize `sids` at `submit_proposal` entry (`line 713`) and inside `_services_grounded`, `_service_names`, and `format_expired_drop_notice`.
 
 ### 4.5 Mock Seed Data, Evals, Scripts & Frontend Test
 
@@ -169,8 +171,8 @@ Backend caller updates:
   - `reset_db`: call `await drop_legacy_service_id_index(db)` before `await ensure_indexes(db)` so pre-existing `salon_booking_eval` never hits `E11000`.
   - Line 121 (`prepare`): `ids = {doc["name"]: str(doc["_id"]) async for doc in db["services"].find({}, {"name": 1})}`.
   - Line 138 (`_service_names`): `{str(doc["_id"]): doc["name"] async for doc in db["services"].find({}, {"name": 1})}`.
-- `scripts/seed_services.py`: accept optional `--overwrite` CLI flag, pass `overwrite=args.overwrite` to `upsert_many()`, print `len(seeded)`.
-- `scripts/test_live_10_turns.py`: update docstring/call cleanly (pass `overwrite=True` on dev reset).
+- `scripts/seed_services.py`: call `await verify_service_schema_migrated(db)` before `await ensure_indexes(db)`, accept optional `--overwrite` CLI flag, pass `overwrite=args.overwrite` to `upsert_many()`, print `len(seeded)`.
+- `scripts/test_live_10_turns.py`: call `await drop_legacy_service_id_index(db)` before `await ensure_indexes(db)` in `clear_database`, pass `overwrite=True` to `upsert_many`, and print `len(seeded)`.
 - `scripts/smoke_native_booking.py:95-108`: construct `Service(slug="nail-son-gel", ...)`, capture `ids = await ServiceCatalogService(db).upsert_many([...], overwrite=True)`, assert `proposal["service_ids"] == [ids["nail-son-gel"]]`.
 - `frontend/src/components/AppointmentCard.test.tsx:20`: update mock `ServiceRef.id` from `"toc-nhuom"` to a valid 24-hex ObjectId string.
 
@@ -189,15 +191,16 @@ Backend caller updates:
 - **Programmatic entry point:** `async def migrate(db, *, apply: bool = False, allow_unresolved: bool = False) -> dict`
 - **Migration marker:** `MIGRATION_ID = "2026-12-12-service-objectid"` stored in `db.migrations` (`status: "in_progress" | "completed"`).
 - **Pre-flight checks (before any writes):**
-  1. **Active transaction guard:** Fail fast (`ValueError`) if `await db.proposals.count_documents({"status": "approving"}) > 0` OR `await db.salon_turns.count_documents({"request": {"$exists": True}, "complete": {"$exists": False}}) > 0` (prevents deleting checkpoints out from under in-flight button approvals or uncompleted turn reservations in `run.py`).
-  2. **Scan `db.services`:** Build `slug_to_oid: dict[str, str]` and `existing_oid_set: set[str]`. Fail fast if any doc has conflicting `"id"` and `"slug"`, or if two distinct `_id` docs map to the same slug. Queue legacy docs (having `"id"`) for `$set` (`slug = doc["id"]`, backfill `created_at`/`updated_at` if missing) + `$unset: {"id": ""}`.
+  1. **Active transaction guard:** Fail fast (`ValueError`) if `await db.proposals.count_documents({"status": "approving"}) > 0` OR `await db.salon_turns.count_documents({"request": {"$ne": None}, "$or": [{"complete": {"$exists": False}}, {"complete": None}]}) > 0` (prevents deleting checkpoints out from under in-flight button approvals or uncompleted turn reservations in `run.py`).
+  2. **Scan `db.services`:** Build `slug_to_oid: dict[str, str]` (using `doc.get("id") if "id" in doc else doc.get("slug")` so mid-crash resumes after `services` already `$unset` `"id"` still resolve slugs!) and `existing_oid_set: set[str]`. Fail fast if any doc has conflicting `"id"` and `"slug"`, or if two distinct `_id` docs map to the same slug. Queue legacy docs (having `"id"`) for `$set` (`slug = doc["id"]`, backfill `created_at`/`updated_at` if missing) + `$unset: {"id": ""}`.
   3. **Scan `db.appointments`:** Rewrite non-empty `service_ids` using `_rewrite_ids(sids, slug_to_oid, existing_oid_set)`:
      - If `sid in slug_to_oid` -> `slug_to_oid[sid]`.
      - Else if `isinstance(sid, str) and ObjectId.is_valid(sid)` and `str(ObjectId(sid)) in existing_oid_set` -> `str(ObjectId(sid))`.
      - Else -> record `(collection="appointments", doc_id=str(doc["_id"]), sid=sid)` in `unresolved`.
-  4. **Scan `db.proposals`:** Rewrite `service_ids`, `recovery.request.service_ids`, and `recovery.request.next_requests[i].service_ids` using `_rewrite_ids(...)`. Do NOT modify `assembly_key`.
+  4. **Scan `db.proposals`:** Rewrite `service_ids`, `recovery.request.service_ids`, and `recovery.request.next_requests[i].service_ids` using `_rewrite_ids(...)`, safely handling nullable `recovery` (`(doc.get("recovery") or {})`, `(recovery.get("request") or {})`, `(req.get("next_requests") or [])`). Do NOT modify `assembly_key`.
   5. **Unresolved guard:** If `unresolved` is non-empty and `not allow_unresolved`, raise `ValueError` BEFORE any writes.
   6. **Work detection:** Check `legacy_index = await _has_legacy_id_index(db)`, `marker = await db.migrations.find_one({"_id": MIGRATION_ID})`, `resuming = bool(marker and marker.get("status") == "in_progress")`, `has_legacy_work = bool(service_updates or appointment_updates or proposal_updates or legacy_index)`.
+  7. **Dry-run post-cutover parity:** When `not has_legacy_work and not resuming`, report `expired_pending=0`, `checkpoints_deleted=0`, `checkpoint_writes_deleted=0` even in dry-run (`apply=False`) so dry-run matches `--apply`'s no-op behavior.
 - **Crash-safe apply order (when `apply=True` and `(has_legacy_work or resuming)`):**
   1. Record marker `{"_id": MIGRATION_ID}` with `status="in_progress"`, `started_at=now` (upsert).
   2. **Clean ephemeral state FIRST** (so a crash mid-migration NEVER leaves stale slug checkpoints behind on resume!):
