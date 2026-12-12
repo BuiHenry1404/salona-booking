@@ -9,7 +9,7 @@ from app.agents.salon.turn.events import AgentEvent
 from app.agents.salon.turn.ledger import LEDGER_COLLECTION
 from app.agents.salon.turn.run import ResumeAction
 from app.core.clock import TZ, now_utc, to_local
-from evals.runner import run_scenario
+from evals.runner import reset_db, run_scenario
 from evals.scenarios import Scenario
 
 # Ngày THẬT: lịch chặn được tạo qua AppointmentService, giờ quá khứ bị từ chối.
@@ -41,7 +41,7 @@ async def fake_turn(db, user, question, **scope):
         service = await db["services"].find_one({"name": "Sơn gel"})
         inserted = await db["proposals"].insert_one({
             "user_id": user_id, "thread_id": "eval", "kind": "book", "start_at": TOMORROW_4PM,
-            "service_ids": [service["id"]], "status": "pending",   # mã danh mục, như thật
+            "service_ids": [str(service["_id"])], "status": "pending",   # mã danh mục, như thật
             "created_at": now_utc(), "expires_at": now_utc() + timedelta(minutes=10)})
         payload = {"id": str(inserted.inserted_id)}
         answer, source = "Dạ em đề xuất sơn gel 4 giờ chiều mai, anh chị đồng ý không ạ?", "llm"
@@ -120,7 +120,7 @@ async def test_prepare_builds_own_appointments_closed_days_and_reads_state(test_
     assert hours["closed_days"] == [(CLOSED + 1) % 7]       # tiệm: 0 = Chủ nhật
     appt = await test_db["appointments"].find_one({})
     service = await test_db["services"].find_one({"name": "Cắt tóc nam"})
-    assert appt["service_ids"] == [service["id"]]
+    assert appt["service_ids"] == [str(service["_id"])]
     assert run.turns[0].record.self_address is None
 
 
@@ -171,3 +171,17 @@ async def test_side_inquiry_golden_requires_new_interrupt_on_same_thread_and_pro
 
     run = await run_scenario(test_db, scenario, turn_fn=simulate)
     assert run.passed is passed
+
+
+async def test_reset_db_drops_legacy_service_id_index_and_seeds_services(test_db):
+    await test_db["services"].create_index("id", unique=True)
+    await test_db["services"].insert_one({"id": "legacy-slug", "name": "Legacy"})
+    assert "id_1" in await test_db["services"].index_information()
+
+    await reset_db(test_db)
+
+    indexes = await test_db["services"].index_information()
+    assert "id_1" not in indexes
+    assert "uniq_service_slug" in indexes
+    assert await test_db["services"].count_documents({}) == 11
+    assert await test_db["services"].find_one({"id": {"$exists": True}}) is None

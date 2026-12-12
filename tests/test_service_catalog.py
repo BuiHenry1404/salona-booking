@@ -1,4 +1,5 @@
 import json
+from datetime import datetime
 from pathlib import Path
 
 import pytest
@@ -6,15 +7,24 @@ from bson import ObjectId
 from pydantic import ValidationError
 from pymongo.errors import DuplicateKeyError
 
+from app.core.clock import TZ
 from app.core.config import settings
 from app.core.errors import UnknownServiceError
 from app.infrastructure.database import (
     drop_legacy_service_id_index,
     verify_service_schema_migrated,
 )
+from app.models.appointment import Appointment
 from app.models.service import Service, canonical_service_id
+from app.models.user import User
 from app.repositories.service import ServiceRepository
+from app.services.appointment import (
+    AppointmentService,
+    ServiceRef,
+    describe_appointments,
+)
 from app.services.service_catalog import ServiceCatalogService
+from app.services.shop import ShopService
 
 DATA_PATH = Path(__file__).resolve().parent.parent / "data" / "mock" / "services.json"
 
@@ -304,3 +314,48 @@ async def test_verify_service_schema_migrated_and_drop_legacy_index(test_db):
     await test_db["services"].insert_one({"id": "legacy"})
     with pytest.raises(RuntimeError):
         await verify_service_schema_migrated(test_db)
+
+
+async def test_describe_appointments_is_fail_soft_and_canonicalizes_uppercase_oid(
+    test_db,
+):
+    catalog, ids = await _seeded(test_db)
+    gel_id = ids["nail-son-gel"]
+    appt = Appointment(
+        user_id=str(ObjectId()),
+        start_at=datetime(2099, 8, 7, 10, 0, tzinfo=TZ),
+        duration_minutes=45,
+        service_ids=[gel_id.upper(), str(ObjectId())],
+    )
+
+    details = await describe_appointments(catalog, [appt])
+
+    assert len(details) == 1
+    assert details[0].services == [ServiceRef(id=gel_id, name="Sơn gel")]
+
+
+async def test_appointment_create_rejects_inactive_service_and_normalizes_uppercase_oid(
+    test_db,
+):
+    catalog, ids = await _seeded(test_db)
+    await ShopService(test_db).set_hours("08:00", "19:00", [])
+    gel_id = ids["nail-son-gel"]
+    user = User(phone="0912345678", hashed_password="h", full_name="Cô Lan")
+    service = AppointmentService(test_db)
+
+    appt = await service.create(
+        user,
+        datetime(2099, 8, 7, 10, 0, tzinfo=TZ),
+        note=None,
+        service_ids=[gel_id.upper()],
+    )
+    assert appt.service_ids == [gel_id]
+
+    await catalog.repo.update(gel_id, {"active": False})
+    with pytest.raises(UnknownServiceError):
+        await service.create(
+            user,
+            datetime(2099, 8, 7, 14, 0, tzinfo=TZ),
+            note=None,
+            service_ids=[gel_id],
+        )

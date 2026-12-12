@@ -21,7 +21,7 @@ from app.agents.salon import ResumeAction, run_turn
 from app.agents.salon.turn.ledger import LEDGER_COLLECTION
 from app.core.clock import TZ, now_utc, to_local
 from app.core.config import settings
-from app.infrastructure.database import ensure_indexes
+from app.infrastructure.database import drop_legacy_service_id_index, ensure_indexes
 from app.models.service import Service
 from app.models.user import User
 from app.services.appointment import AppointmentService
@@ -94,6 +94,7 @@ async def reset_db(db: AsyncIOMotorDatabase) -> None:
     await db["shop_status"].update_one(
         {"_id": "singleton"},
         {"$set": {"is_busy": False, "busy_until": None, "updated_at": now_utc()}}, upsert=True)
+    await drop_legacy_service_id_index(db)
     await ensure_indexes(db)
     await ShopService(db).set_hours("08:00", "19:00", [])     # qua service: cập nhật cả cache
     raw = json.loads(DATA_PATH.read_text(encoding="utf-8"))
@@ -118,7 +119,7 @@ async def prepare(db: AsyncIOMotorDatabase, scenario: Scenario, today: date) -> 
     appointments = AppointmentService(db)
     customer = await auth.create_user(CUSTOMER_PHONE, EVAL_PASSWORD, scenario.customer.full_name)
     if scenario.own:
-        ids = {doc["name"]: doc["id"] async for doc in db["services"].find({}, {"id": 1, "name": 1})}
+        ids = {doc["name"]: str(doc["_id"]) async for doc in db["services"].find({}, {"name": 1})}
         for own in scenario.own:
             if own.service is not None and own.service not in ids:
                 raise ValueError(f"{scenario.id}: dịch vụ {own.service!r} không có trong danh mục")
@@ -133,13 +134,7 @@ async def prepare(db: AsyncIOMotorDatabase, scenario: Scenario, today: date) -> 
 
 
 async def _service_names(db: AsyncIOMotorDatabase) -> dict[str, str]:
-    names: dict[str, str] = {}
-    # Đề xuất lưu dịch vụ theo mã danh mục (`id`, vd "nail-son-gel"), không theo `_id`.
-    async for doc in db["services"].find({}, {"id": 1, "name": 1}):
-        names[str(doc["_id"])] = doc["name"]
-        if doc.get("id"):
-            names[doc["id"]] = doc["name"]
-    return names
+    return {str(doc["_id"]): doc["name"] async for doc in db["services"].find({}, {"name": 1})}
 
 
 async def check_context(db: AsyncIOMotorDatabase, today: date) -> CheckContext:

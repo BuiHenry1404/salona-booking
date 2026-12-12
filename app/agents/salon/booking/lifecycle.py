@@ -21,6 +21,7 @@ from app.core.logging import get_logger
 from app.core.slots import booking_slot_keys, quantize
 from app.core.vi_format import format_vi_datetime
 from app.models.proposal import Proposal
+from app.models.service import canonical_service_id
 from app.models.user import User
 from app.services.appointment import AppointmentService
 from app.services.proposal import PendingProposalConflict, ProposalService, assembly_key
@@ -215,9 +216,9 @@ def _services_grounded(
 ) -> bool:
     grounded_sids: set[str] = set()
     if target_appt is not None:
-        grounded_sids.update(target_appt.service_ids)
+        grounded_sids.update(canonical_service_id(s) for s in target_appt.service_ids)
     if active_rev is not None:
-        grounded_sids.update(active_rev.get("service_ids") or [])
+        grounded_sids.update(canonical_service_id(s) for s in (active_rev.get("service_ids") or []))
     for art in recent:
         if art.get("domain") != "service":
             continue
@@ -225,12 +226,14 @@ def _services_grounded(
         for entry in _valid_entries(art):
             st, res = entry.get("source_tool"), entry["result"]
             if st == "get_service" and isinstance(res.get("service"), dict) and res["service"].get("id"):
-                grounded_sids.add(res["service"]["id"])
+                grounded_sids.add(canonical_service_id(res["service"]["id"]))
             elif st == "search_services":
                 rows = res.get("services") or []
                 if len(rows) == 1 or (len(rows) > 1 and sub_status == "ok"):
-                    grounded_sids.update(r["id"] for r in rows if isinstance(r, dict) and r.get("id"))
-    return all(sid in grounded_sids for sid in sids)
+                    grounded_sids.update(
+                        canonical_service_id(r["id"]) for r in rows if isinstance(r, dict) and r.get("id")
+                    )
+    return all(canonical_service_id(sid) in grounded_sids for sid in sids)
 
 
 def _is_swap_conflict(
@@ -274,14 +277,14 @@ async def _service_names(
     *,
     target_id: str | None = None,
 ) -> list[str]:
-    ids = list(service_ids) if service_ids else []
+    ids = [canonical_service_id(s) for s in service_ids] if service_ids else []
     if not ids:
         if target_appt is not None:
-            ids = list(target_appt.service_ids)
+            ids = [canonical_service_id(s) for s in target_appt.service_ids]
         elif target_id:
             appt = await appts.repo.get_by_id(target_id)
             if appt is not None:
-                ids = list(appt.service_ids)
+                ids = [canonical_service_id(s) for s in appt.service_ids]
     if not ids:
         return []
     found = await appts.catalog.repo.find_by_ids(ids)
@@ -304,7 +307,11 @@ def format_expired_drop_notice(items: Sequence[dict], *, address: str, catalog_n
     parts = []
     for it in items:
         verb = _KIND_VI.get(it.get("kind", ""), "đặt lịch")
-        svcs = ", ".join(catalog_names[s] for s in (it.get("service_ids") or []) if s in catalog_names)
+        svcs = ", ".join(
+            catalog_names[canonical]
+            for s in (it.get("service_ids") or [])
+            if (canonical := canonical_service_id(s)) in catalog_names
+        )
         raw_day = it.get("day")
         day_label = raw_day.get("spoken") if isinstance(raw_day, dict) else (it.get("day_spoken") or raw_day or "")
         when = (it.get("held") or it.get("previous_at") or {}).get("spoken") or day_label or ""
@@ -710,7 +717,7 @@ class _Lifecycle:
             else None
         )
         appts = AppointmentService(self.proposals.repo.collection.database)
-        sids = list(service_ids or []) if kind != "cancel" else []
+        sids = [canonical_service_id(s) for s in (service_ids or [])] if kind != "cancel" else []
 
         # Pure synchronous checks before acquiring lock (0 awaits before lock so parallel calls cannot overtake)
         parsed_at: datetime | None = None

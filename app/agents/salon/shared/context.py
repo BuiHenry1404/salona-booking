@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import asyncio
 from datetime import date, datetime, timedelta
-from typing import Literal, Optional
+from typing import Literal
 
 from motor.motor_asyncio import AsyncIOMotorDatabase
 from pydantic import BaseModel
@@ -15,11 +15,11 @@ from app.agents.salon.shared.schemas import (
 )
 from app.agents.salon.shared.text_scan import spoken_price
 from app.core.clock import to_local
-from app.core.errors import UnknownServiceError
 from app.core.text import single_line
 from app.core.vi_format import derive_address, format_vi_datetime, format_vi_hhmm
 from app.models.appointment import NOTE_MAX, Appointment
 from app.models.proposal import Proposal
+from app.models.service import canonical_service_id
 from app.models.shop import ShopHours, ShopStatusView
 from app.models.user import FULL_NAME_MAX, STAFF_NOTE_MAX, User
 from app.services.appointment import AppointmentService
@@ -82,7 +82,7 @@ class CustomerView(BaseModel):
     id: str
     display_name: str
     address_phrase: str
-    staff_note: Optional[str] = None
+    staff_note: str | None = None
 
 
 class AppointmentView(BaseModel):
@@ -91,7 +91,7 @@ class AppointmentView(BaseModel):
     service_names: list[str]
     # Id dịch vụ của lịch — dời lịch THÊM dịch vụ truyền cả id cũ lẫn id mới (spec §6.2).
     service_ids: list[str] = []
-    note: Optional[str] = None
+    note: str | None = None
 
 
 class TurnSnapshot(BaseModel):
@@ -102,7 +102,7 @@ class TurnSnapshot(BaseModel):
     shop_hours: ShopHours
     shop_status: ShopStatusView
     upcoming: list[AppointmentView]
-    pending: Optional[PendingView] = None
+    pending: PendingView | None = None
 
 
 Audience = Literal["orchestrator", "appointment", "shop_info", "service"]
@@ -142,22 +142,12 @@ def _calendar_14d(today: date, closed_days: list[int]) -> list[tuple[date, str]]
 
 
 async def _service_names(catalog: ServiceCatalogService, ids: list[str]) -> dict[str, str]:
-    """Tên dịch vụ theo `id`, tra một lần cho cả danh sách. `get_many` ném
-    `UnknownServiceError` cho id lạ (lịch cũ có thể tham chiếu dịch vụ đã bị
-    xoá khỏi danh mục) — khối bối cảnh fail-soft: tra lại từng cái, bỏ qua id
-    không còn trong danh mục thay vì làm hỏng cả lượt."""
+    """Tên dịch vụ theo `id`, tra một lần cho cả danh sách (fail-soft: id không
+    còn trong danh mục bị bỏ qua thay vì làm hỏng cả lượt)."""
     if not ids:
         return {}
-    try:
-        services = await catalog.get_many(ids)
-        return {service.id: service.name for service in services}
-    except UnknownServiceError:
-        names: dict[str, str] = {}
-        for service_id in ids:
-            service = await catalog.get(service_id)
-            if service is not None:
-                names[service_id] = service.name
-        return names
+    found = await catalog.repo.find_by_ids(ids)
+    return {sid: svc.name for sid, svc in found.items()}
 
 
 def _local_moment(dt: datetime) -> Moment:
@@ -171,13 +161,17 @@ def _appointment_view(appt: Appointment, names_by_id: dict[str, str]) -> Appoint
     return AppointmentView(
         id=str(appt.id),
         at=_local_moment(appt.start_at),
-        service_names=[names_by_id[sid] for sid in appt.service_ids if sid in names_by_id],
+        service_names=[
+            names_by_id[canonical]
+            for sid in appt.service_ids
+            if (canonical := canonical_service_id(sid)) in names_by_id
+        ],
         service_ids=list(appt.service_ids),
         note=single_line(appt.note, NOTE_MAX),
     )
 
 
-def _pending_view(proposal, *, now: datetime) -> Optional[PendingView]:
+def _pending_view(proposal, *, now: datetime) -> PendingView | None:
     """Chỉ đề xuất CÒN HẠN mới vào khối bối cảnh — hết hạn phải kiểm bằng
     code lúc đọc (CONTEXT.md bẫy 4), không dựa TTL Mongo.
 
@@ -227,7 +221,7 @@ async def load_snapshot(
     )
 
     upcoming_appts = upcoming_appts[:_MAX_UPCOMING]
-    all_ids = sorted({sid for appt in upcoming_appts for sid in appt.service_ids})
+    all_ids = sorted({canonical_service_id(sid) for appt in upcoming_appts for sid in appt.service_ids})
     names_by_id = await _service_names(catalog, all_ids)
     upcoming = [_appointment_view(appt, names_by_id) for appt in upcoming_appts]
 
@@ -338,7 +332,7 @@ def _render_facts(turn_facts: list[TurnFact]) -> str:
     return "\n".join(lines)
 
 
-def _render_memory(memory_text: Optional[str]) -> Optional[str]:
+def _render_memory(memory_text: str | None) -> str | None:
     if not memory_text:
         return None
     return f"{MEMORY_LABEL}\n{memory_text}"
@@ -359,7 +353,7 @@ _AUDIENCE_BLOCKS = {
 
 def render_context(
     snapshot: TurnSnapshot, *, audience: Audience, turn_facts: list[TurnFact],
-    memory_text: Optional[str], now: datetime,
+    memory_text: str | None, now: datetime,
 ) -> str:
     """Khối bối cảnh của một lượt — luôn đứng NGAY SAU system prompt, dòng
     đầu nêu ngày hôm nay (bẫy 8-9: không nằm trong phần prompt được cache,
@@ -400,7 +394,7 @@ class SnapshotHolder:
         self._user = user
         self._asked_at = asked_at
         self._thread_id = thread_id
-        self._snapshot: Optional[TurnSnapshot] = None
+        self._snapshot: TurnSnapshot | None = None
         # Tăng mỗi lần `mark_stale()` (Task 13): một lần đọc bắt đầu TRƯỚC khi
         # DB đổi (vd hai tool cùng vòng, một cái vừa duyệt đề xuất) không được
         # thành bối cảnh của cả lượt — đọc lại tới khi không ai báo cũ giữa chừng.

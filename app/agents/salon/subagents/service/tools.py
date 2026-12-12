@@ -19,7 +19,7 @@ def _dumps(payload: dict) -> str:
 def _view(service: Service) -> dict:
     """Một dịch vụ cho model: giá là KHOẢNG (VND), thời lượng tính bằng phút."""
     return {
-        "id": service.id,
+        "id": str(service.id),
         "name": service.name,
         "category": service.category,
         "price_min": service.price_min,
@@ -30,7 +30,7 @@ def _view(service: Service) -> dict:
 
 async def make_service_tools(ctx: RunContext) -> list[BaseTool]:
     catalog = ServiceCatalogService(ctx.db)
-    active_ids = [service.id for service in await catalog.list()]
+    active_ids = [str(service.id) for service in await catalog.list()]
 
     async def search_services(query: str) -> str:
         found = await catalog.search(query)

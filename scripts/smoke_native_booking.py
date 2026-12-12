@@ -92,9 +92,9 @@ async def has_proposed_booking(book):
 async def flow(db):
     await ensure_indexes(db)
     await ShopService(db).set_hours("08:00", "19:00", [])
-    await ServiceCatalogService(db).upsert_many([
-        Service(id="nail-son-gel", category="nail", name="Sơn gel", price_min=120000,
-                price_max=120000, duration_minutes=45)])
+    ids = await ServiceCatalogService(db).upsert_many([
+        Service(slug="nail-son-gel", category="nail", name="Sơn gel", price_min=120000,
+                price_max=120000, duration_minutes=45)], overwrite=True)
     user = await AuthService(db).create_user("0911000001", token_urlsafe(24), "Khách thử nghiệm")
     owner = {"user_id": str(user.id)}
     date = to_local(now_utc()).date() + timedelta(days=1)
@@ -102,7 +102,7 @@ async def flow(db):
     require(first["interrupt"] and first["proposal"], "Booking did not produce an approval gate")
     proposal_id = first["proposal"]["id"]
     proposal = await db.proposals.find_one({"_id": ObjectId(proposal_id), **owner})
-    require(proposal and proposal["status"] == "pending" and proposal["service_ids"] == ["nail-son-gel"]
+    require(proposal and proposal["status"] == "pending" and proposal["service_ids"] == [ids["nail-son-gel"]]
             and to_local(proposal["start_at"]).date() == date
             and to_local(proposal["start_at"]).strftime("%H:%M") == "15:00",
             "Pending proposal differs from the requested service or slot")

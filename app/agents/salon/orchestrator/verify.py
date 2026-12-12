@@ -40,6 +40,7 @@ from app.core.clock import ensure_aware, now_utc, to_local
 from app.core.logging import get_logger
 from app.core.vi_format import format_vi_datetime
 from app.models.proposal import Proposal
+from app.models.service import canonical_service_id
 from app.models.user import User
 from app.repositories.proposal import ProposalRepository
 from app.services.appointment import AppointmentService
@@ -179,18 +180,18 @@ async def _resolve_service_info(
     pending_sids: list[str] = []
     if live is not None:
         if live.service_ids:
-            pending_sids = list(live.service_ids)
+            pending_sids = [canonical_service_id(s) for s in live.service_ids]
         elif live.appointment_id:
             target = await AppointmentService(db).repo.get_by_id(live.appointment_id)
             if target:
-                pending_sids = list(target.service_ids)
+                pending_sids = [canonical_service_id(s) for s in target.service_ids]
         needed.update(pending_sids)
         for q in (live.recovery.request.get("next_requests") if live.recovery else []) or []:
-            needed.update(q.get("service_ids") or [])
+            needed.update(canonical_service_id(s) for s in (q.get("service_ids") or []))
     if retime_revision:
-        needed.update(retime_revision.get("service_ids") or [])
+        needed.update(canonical_service_id(s) for s in (retime_revision.get("service_ids") or []))
         for q in retime_revision.get("next_requests") or []:
-            needed.update(q.get("service_ids") or [])
+            needed.update(canonical_service_id(s) for s in (q.get("service_ids") or []))
     found = await ServiceCatalogService(db).repo.find_by_ids(list(needed)) if needed else {}
     names = {sid: svc.name for sid, svc in found.items()}
     ranges = [(svc.price_min, svc.price_max) for svc in found.values()]
@@ -276,14 +277,22 @@ def build_verifier_state(
         snames = (
             list(pending_service_names)
             if pending_service_names is not None
-            else [catalog_names[s] for s in (pending.service_ids or []) if s in catalog_names]
+            else [
+                catalog_names[canonical]
+                for s in (pending.service_ids or [])
+                if (canonical := canonical_service_id(s)) in catalog_names
+            ]
         )
         queued_rows = (pending.recovery.request.get("next_requests") if pending.recovery else []) or []
         queued = [
             {
                 "kind": q.get("kind"),
                 "when": (q.get("held") or q.get("previous_at") or {}).get("spoken"),
-                "services": [catalog_names[s] for s in (q.get("service_ids") or []) if s in catalog_names],
+                "services": [
+                    catalog_names[canonical]
+                    for s in (q.get("service_ids") or [])
+                    if (canonical := canonical_service_id(s)) in catalog_names
+                ],
             }
             for q in queued_rows
         ]

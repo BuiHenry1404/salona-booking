@@ -49,7 +49,7 @@ from app.agents.salon.turn.ledger import LEDGER_COLLECTION
 from app.core.clock import TZ, local_day_bounds, now_utc, to_local
 from app.core.config import settings
 from app.core.vi_format import format_vi_hhmm
-from app.infrastructure.database import ensure_indexes
+from app.infrastructure.database import drop_legacy_service_id_index, ensure_indexes
 from app.models.service import Service
 from app.models.user import User
 from app.repositories.user import UserRepository
@@ -99,6 +99,7 @@ async def clear_database(db) -> None:
     )
     print("  - đặt lại shop_status: rảnh, shop_hours: 08:00 - 19:00")
 
+    await drop_legacy_service_id_index(db)
     await ensure_indexes(db)
     print("  - đã đảm bảo index")
 
@@ -116,8 +117,8 @@ async def seed_services(db) -> None:
     print("=" * 60)
     raw = json.loads(DATA_PATH.read_text(encoding="utf-8"))
     services = [Service(**row) for row in raw]
-    count = await ServiceCatalogService(db).upsert_many(services)
-    print(f"  - đã nạp {count} dịch vụ")
+    seeded = await ServiceCatalogService(db).upsert_many(services, overwrite=True)
+    print(f"  - đã nạp {len(seeded)} dịch vụ")
 
 
 async def create_blocking_appointment(db) -> datetime:

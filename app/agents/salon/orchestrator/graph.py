@@ -35,6 +35,7 @@ from app.core.clock import ensure_aware, to_local
 from app.core.config import settings
 from app.core.vi_format import format_vi_datetime
 from app.models.proposal import Proposal
+from app.models.service import canonical_service_id
 from app.models.user import User
 from app.services.appointment import AppointmentService
 from app.services.proposal import ProposalService
@@ -124,13 +125,13 @@ def build_salon_graph(db: AsyncIOMotorDatabase, user: User, holder: SnapshotHold
             if retime_rev and ensure_aware(ctx.asked_at) >= ensure_aware(datetime.fromisoformat(retime_rev["expires_at"])):
                 expired_rev_items = [retime_rev, *(retime_rev.get("next_requests") or [])]
                 for it in expired_rev_items:
-                    needed_sids.update(it.get("service_ids") or [])
+                    needed_sids.update(canonical_service_id(s) for s in (it.get("service_ids") or []))
                 retime_rev = None
             await proposals.repo.expire_pending(str(user.id), thread_id=ctx.thread_id, now=ensure_aware(ctx.asked_at))
             unreported = await proposals.repo.unreported_expired_with_queue(str(user.id), thread_id=ctx.thread_id)
             for exp_prop in unreported:
                 for q in (exp_prop.recovery.request.get("next_requests") if exp_prop.recovery else []) or []:
-                    needed_sids.update(q.get("service_ids") or [])
+                    needed_sids.update(canonical_service_id(s) for s in (q.get("service_ids") or []))
             found_svcs = await ServiceCatalogService(db).repo.find_by_ids(list(needed_sids)) if needed_sids else {}
             catalog_names = {sid: svc.name for sid, svc in found_svcs.items()}
             addr = address_phrase(user)
@@ -225,11 +226,11 @@ def build_salon_graph(db: AsyncIOMotorDatabase, user: User, holder: SnapshotHold
                 "decision_target": None,
             }
         # Resolve service names for card summary (fallback to target appointment for move with service_ids=None)
-        sids = list(proposal.service_ids or [])
+        sids = [canonical_service_id(s) for s in (proposal.service_ids or [])]
         if not sids and proposal.appointment_id:
             target = await AppointmentService(db).repo.get_by_id(proposal.appointment_id)
             if target:
-                sids = list(target.service_ids)
+                sids = [canonical_service_id(s) for s in target.service_ids]
         found = await ServiceCatalogService(db).repo.find_by_ids(sids) if sids else {}
         snames = [found[s].name for s in sids if s in found]
 
