@@ -2252,6 +2252,7 @@ async def test_checkpoint_answer_recovers_persisted_promotion_failures(test_db, 
         recovery={"request": {**req1, "next_requests": [req2]}, "commit_turn_id": "seed", "dropped_reported": False},
         asked_at=now,
     )
+    await asyncio.sleep(0.01)
     holder = context_module.SnapshotHolder(test_db, user, asked_at=now, thread_id=thread_id, turn_id="prep")
     graph = run_module.build_salon_graph(test_db, user, holder)
     cfg = {"configurable": {"thread_id": thread_id}}

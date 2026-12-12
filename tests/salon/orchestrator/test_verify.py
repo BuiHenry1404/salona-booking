@@ -518,10 +518,12 @@ async def test_code_fallback_reply_reads_same_turn_consumed_retime_revision_from
         {
             "intent_id": "p-src-optb",
             "assembly_key": "k-src-optb",
-            "kind": "book",
+            "kind": "move",
             "start_at": start,
             "duration_minutes": 45,
             "service_ids": [ids["Sơn gel"]],
+            "appointment_id": "appt-old",
+            "target_snapshot": {"status": "booked", "start_at": start - timedelta(hours=1)},
             "status": "pending",
             "expires_at": now + timedelta(minutes=10),
         },
@@ -531,7 +533,7 @@ async def test_code_fallback_reply_reads_same_turn_consumed_retime_revision_from
     )
     rev = build_retime_revision(src, [queued], expires_at=now + timedelta(minutes=30))
     await ProposalService(test_db).supersede(user, str(src.id), thread_id="th-optb", retime_revision=rev)
-    # Mark consumed in turn "t-optb" and create a different-day pending proposal in "t-optb"
+    # Mark consumed in turn "t-optb" and create an unrelated kind="book" proposal in "t-optb"
     await test_db.proposals.update_one(
         {"_id": src.id},
         {"$set": {"retime_revision.consumed_at": now, "retime_revision.consumed_by_turn_id": "t-optb"}},
@@ -559,11 +561,24 @@ async def test_code_fallback_reply_reads_same_turn_consumed_retime_revision_from
     )
     holder = SnapshotHolder(test_db, user, asked_at=now, thread_id="th-optb", turn_id="t-optb")
     ctx = SalonContext(user_id=str(user.id), turn_id="t-optb", thread_id="th-optb", asked_at=now, question="đặt ngày kia", preset=None)
+    prop_msg = ToolMessage(
+        content="{}",
+        name="propose_book",
+        tool_call_id="c-optb",
+        status="success",
+        artifact={
+            "turn_id": "t-optb",
+            "domain": "proposal",
+            "status": "proposed",
+            "kind": "book",
+            "target_id": None,
+        },
+    )
     reply = await code_fallback_reply(
         test_db,
         holder,
+        {"messages": [HumanMessage("đặt ngày kia"), prop_msg], "dropped_notices": []},
         ctx,
-        {"messages": [HumanMessage("đặt ngày kia")], "dropped_notices": []},
     )
     assert "đề xuất" in reply.lower()
     assert "chưa làm" in reply and "Sơn gel" in reply

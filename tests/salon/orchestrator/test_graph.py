@@ -482,8 +482,11 @@ async def test_blocked_queue_expires_or_advances_at_the_gate(test_db, harness, a
         record = await TurnLedger(test_db).decision_for_turn(
             user_id=str(user.id), thread_id=THREAD_ID, turn_id=ctx.turn_id,
         )
+        promoted = await ProposalService(test_db).get_live_pending(user, thread_id=THREAD_ID)
         assert new.id != gate.id and new.value["proposal_id"] != original
-        assert record is not None and new.value["proposal_id"] == record.decision.next_proposal_id
+        assert promoted is not None and promoted.intent_id == "second"
+        assert new.value["proposal_id"] == str(promoted.id)
+        assert record is not None and record.decision.proposal_id == original
         assert await test_db.proposals.count_documents({"status": "pending"}) == 1
 
 
@@ -1147,7 +1150,8 @@ async def test_legacy_checkpoint_with_removed_booking_keys_runs_cleanly(test_db,
             "retime_revision": {"kind": "book", "day": "2026-12-14"},
             "pending_decided": True,
         })
-        await saver.aput(tup.config, legacy_cp, tup.metadata, {})
+        parent_cfg = tup.parent_config or {"configurable": {"thread_id": THREAD_ID, "checkpoint_ns": ""}}
+        await saver.aput(parent_cfg, legacy_cp, tup.metadata, {})
 
         graph2, ctx2 = await build("legacy-2", "Hỏi chút")
         state = await graph2.ainvoke({}, CONFIG, context=ctx2)

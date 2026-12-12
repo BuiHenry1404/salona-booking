@@ -223,8 +223,10 @@ async def _fallback(turn: _Turn, opener: HumanMessage, context: SalonContext, *,
     text = await code_fallback_reply(turn.db, turn.holder, state, context)
     drop = set(broken_message_ids(segment))
     drop.update(m.id for m in segment if m.id is not None and (is_verify_hint(m) or (isinstance(m, AIMessage) and not m.tool_calls)))
-    messages = [m for m in messages if m.id not in drop]
-    messages.append(AIMessage(text, id=f"reply-{turn.turn_id}", additional_kwargs=dict(CODE_SOURCE)))
+    reply_id = f"reply-{turn.turn_id}"
+    messages = [m for m in messages if m.id not in drop and m.id != reply_id]
+    messages.append(AIMessage(text, id=reply_id, additional_kwargs=dict(CODE_SOURCE)))
+    state["turn_id"] = turn.turn_id
     state["messages"] = messages
     state["verify_route"] = "done"
     await turn.agent.aupdate_state(turn.config, state, as_node="verify_reply")
@@ -361,7 +363,9 @@ async def _checkpoint_answer(turn: _Turn, record: dict, context: SalonContext, o
                 opener = HumanMessage(label[record["request"]["action"]], id=opener.id,
                                       additional_kwargs={BUTTON_MARK: True})
             messages.append(opener)
-        messages.append(AIMessage(reply, id=f"reply-{turn.turn_id}", additional_kwargs=dict(CODE_SOURCE)))
+        reply_id = f"reply-{turn.turn_id}"
+        messages = [m for m in messages if m.id != reply_id]
+        messages.append(AIMessage(reply, id=reply_id, additional_kwargs=dict(CODE_SOURCE)))
         await turn.agent.aupdate_state(
             turn.config,
             {"turn_id": turn.turn_id, "decision_status": "decided", "messages": messages},

@@ -250,6 +250,10 @@ async def promote_next_requests(
 
     # Pass 2: validate and create the first valid queued request if none was already promoted.
     if next_proposal is None:
+        if outcome.promotion_failures:
+            return PromotionResult(
+                next_proposal=None, failures=list(outcome.promotion_failures), outcome=outcome,
+            )
         live = await proposals.get_outstanding(user, thread_id=thread_id)
         if live is not None:
             return PromotionResult(next_proposal=None, failures=[], outcome=outcome)

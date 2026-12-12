@@ -30,6 +30,12 @@ def _salon_package_edges() -> set[tuple[str, str, str]]:
                 dst_pkg = node.module.split(".")[3]
                 if dst_pkg != src_pkg:
                     edges.add((src_pkg, dst_pkg, str(path.relative_to(ROOT))))
+            elif isinstance(node, ast.Import):
+                for alias in node.names:
+                    if alias.name.startswith("app.agents.salon."):
+                        dst_pkg = alias.name.split(".")[3]
+                        if dst_pkg != src_pkg:
+                            edges.add((src_pkg, dst_pkg, str(path.relative_to(ROOT))))
     return edges
 
 

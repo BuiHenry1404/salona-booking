@@ -310,3 +310,25 @@ async def test_simultaneous_decisions_and_cancel_cannot_change_time(scope, ids):
     assert res_bad.status == "invalid_action"
     assert (await ProposalService(scope["db"]).get(scope["user"], str(cancel_card.id), thread_id="main")).status == "pending"
     assert await scope["db"].salon_turns.count_documents({"turn_id": "dec-bad", "decision": {"$ne": None}}) == 0
+
+
+async def test_promote_replay_after_all_items_failed_does_not_create_contradictory_proposal(scope, ids):
+    other = await a_user(scope["db"], phone="0987654321")
+    blocker = await AppointmentService(scope["db"]).create(other, tomorrow_at(14), None)
+    card = await _create_card(scope, _req(ids, "one", 10), _req(ids, "blocked-two", 14))
+    res = await _run_decision(scope, str(card.id), "approve", turn_id="dec-all-fail")
+    assert res.next_proposal is None
+    assert len(res.outcome.promotion_failures) == 1
+    assert await scope["db"].proposals.count_documents({"status": "pending"}) == 0
+
+    # Blocker disappears before crash replay — replay must keep persisted failure, NOT mint a new card
+    await AppointmentService(scope["db"]).cancel(other, str(blocker.id))
+    closed = await ProposalService(scope["db"]).get(scope["user"], str(card.id), thread_id="main")
+    replay = await promote_next_requests(
+        scope["db"], scope["user"], thread_id="main", proposal=closed,
+        outcome=res.outcome, asked_at=scope["asked_at"] + timedelta(seconds=10),
+        holder=scope["holder"], ledger=TurnLedger(scope["db"]), turn_id="dec-all-fail",
+    )
+    assert replay.next_proposal is None
+    assert len(replay.failures) == 1
+    assert await scope["db"].proposals.count_documents({"status": "pending"}) == 0
