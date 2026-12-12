@@ -125,14 +125,51 @@ async def ensure_indexes(db: AsyncIOMotorDatabase) -> None:
     await db["rate_limits"].create_index("expires_at", expireAfterSeconds=0)
     await db["rate_limits"].create_index([("key", 1), ("created_at", 1)])
 
-    # Danh mục dịch vụ: `id` là khoá nghiệp vụ dùng để upsert và tra cứu
-    # (không phải `_id` của Mongo); `active` tách riêng để lọc tra cứu nhanh.
-    await db["services"].create_index("id", unique=True)
+    # Danh mục dịch vụ: `_id` là khoá chính (`ObjectId`); `slug` là duy nhất
+    # khi là chuỗi (partial index tránh đụng nhau ở `slug: null`); `active`
+    # tách riêng để lọc tra cứu nhanh.
+    await db["services"].create_index(
+        "slug",
+        unique=True,
+        name="uniq_service_slug",
+        partialFilterExpression={"slug": {"$type": "string"}},
+    )
     await db["services"].create_index("active")
 
     # Cuộc trò chuyện = thread của Orchestrator (spec §3.4): tra cuộc mới nhất
     # của một khách để quyết định dùng tiếp hay mở cuộc mới.
     await db["conversation_threads"].create_index([("user_id", 1), ("started_at", 1)])
+
+
+async def drop_legacy_service_id_index(db: AsyncIOMotorDatabase) -> bool:
+    """Drop legacy unique `id` index on `services` if present (migration/reset only)."""
+    if "services" not in await db.list_collection_names():
+        return False
+    indexes = await db["services"].index_information()
+    dropped = False
+    for name, info in indexes.items():
+        if list(info.get("key", [])) == [("id", 1)]:
+            await db["services"].drop_index(name)
+            dropped = True
+    return dropped
+
+
+async def verify_service_schema_migrated(db: AsyncIOMotorDatabase) -> None:
+    """Fail startup if `services` still has the legacy `id` field or `id_1` index."""
+    if "services" not in await db.list_collection_names():
+        return
+    indexes = await db["services"].index_information()
+    has_legacy_index = any(
+        list(info.get("key", [])) == [("id", 1)] for info in indexes.values()
+    )
+    has_legacy_doc = (
+        await db["services"].find_one({"id": {"$exists": True}}, {"_id": 1})
+    ) is not None
+    if has_legacy_index or has_legacy_doc:
+        raise RuntimeError(
+            "Legacy services schema detected; run "
+            "scripts/migrate_service_ids.py --db <name> --apply first"
+        )
 
 
 async def create_mongodb_connection(uri: str = None, db_name: str = None) -> MongoDatabase:

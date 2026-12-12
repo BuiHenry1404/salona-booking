@@ -37,7 +37,11 @@ async def lifespan(app: FastAPI):
         app.state.db = mongo_db.get_database()
         app.state.settings = settings
 
-        from app.infrastructure.database import ensure_indexes
+        from app.infrastructure.database import (
+            ensure_indexes,
+            verify_service_schema_migrated,
+        )
+        await verify_service_schema_migrated(app.state.db)
         await ensure_indexes(app.state.db)
 
         # Migration một lần, idempotent (Task 13): tiền tố admin gõ sẵn trong

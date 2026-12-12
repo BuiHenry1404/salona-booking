@@ -1,6 +1,6 @@
 [
   {
-    "id": "nail-son-thuong",
+    "slug": "nail-son-thuong",
     "category": "nail",
     "name": "Sơn thường",
     "aliases": ["sơn móng thường", "sơn móng tay"],
@@ -10,7 +10,7 @@
     "active": true
   },
   {
-    "id": "nail-son-gel",
+    "slug": "nail-son-gel",
     "category": "nail",
     "name": "Sơn gel",
     "aliases": ["sơn móng gel"],
@@ -20,7 +20,7 @@
     "active": true
   },
   {
-    "id": "nail-up-bot",
+    "slug": "nail-up-bot",
     "category": "nail",
     "name": "Úp móng / đắp bột",
     "aliases": ["đắp bột", "úp bột"],
@@ -30,7 +30,7 @@
     "active": true
   },
   {
-    "id": "nail-cat-da",
+    "slug": "nail-cat-da",
     "category": "nail",
     "name": "Cắt da, sửa móng",
     "aliases": ["cắt da tay", "sửa móng"],
@@ -40,7 +40,7 @@
     "active": true
   },
   {
-    "id": "nail-chan-spa",
+    "slug": "nail-chan-spa",
     "category": "nail",
     "name": "Chăm sóc móng chân",
     "aliases": ["spa chân", "chăm sóc chân"],
@@ -50,7 +50,7 @@
     "active": true
   },
   {
-    "id": "toc-goi-say",
+    "slug": "toc-goi-say",
     "category": "toc",
     "name": "Gội sấy",
     "aliases": ["gội đầu", "sấy tóc"],
@@ -60,7 +60,7 @@
     "active": true
   },
   {
-    "id": "toc-cat-nu",
+    "slug": "toc-cat-nu",
     "category": "toc",
     "name": "Cắt tóc nữ",
     "aliases": ["cắt tóc cho nữ"],
@@ -70,7 +70,7 @@
     "active": true
   },
   {
-    "id": "toc-cat-nam",
+    "slug": "toc-cat-nam",
     "category": "toc",
     "name": "Cắt tóc nam",
     "aliases": ["cắt tóc cho nam"],
@@ -80,7 +80,7 @@
     "active": true
   },
   {
-    "id": "toc-nhuom",
+    "slug": "toc-nhuom",
     "category": "toc",
     "name": "Nhuộm",
     "aliases": ["nhuộm tóc", "nhuộm màu"],
@@ -90,7 +90,7 @@
     "active": true
   },
   {
-    "id": "toc-uon",
+    "slug": "toc-uon",
     "category": "toc",
     "name": "Uốn",
     "aliases": ["uốn tóc"],
@@ -100,7 +100,7 @@
     "active": true
   },
   {
-    "id": "toc-hap-dau",
+    "slug": "toc-hap-dau",
     "category": "toc",
     "name": "Hấp dầu, phục hồi",
     "aliases": ["hấp dầu", "phục hồi tóc"],
