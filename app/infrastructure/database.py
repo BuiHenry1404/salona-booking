@@ -125,15 +125,8 @@ async def ensure_indexes(db: AsyncIOMotorDatabase) -> None:
     await db["rate_limits"].create_index("expires_at", expireAfterSeconds=0)
     await db["rate_limits"].create_index([("key", 1), ("created_at", 1)])
 
-    # Danh mục dịch vụ: `_id` là khoá chính (`ObjectId`); `slug` là duy nhất
-    # khi là chuỗi (partial index tránh đụng nhau ở `slug: null`); `active`
-    # tách riêng để lọc tra cứu nhanh.
-    await db["services"].create_index(
-        "slug",
-        unique=True,
-        name="uniq_service_slug",
-        partialFilterExpression={"slug": {"$type": "string"}},
-    )
+    # Danh mục dịch vụ: `_id` là khoá chính (`ObjectId`); `active` tách riêng
+    # để lọc tra cứu nhanh.
     await db["services"].create_index("active")
 
     # Cuộc trò chuyện = thread của Orchestrator (spec §3.4): tra cuộc mới nhất
@@ -142,13 +135,16 @@ async def ensure_indexes(db: AsyncIOMotorDatabase) -> None:
 
 
 async def drop_legacy_service_id_index(db: AsyncIOMotorDatabase) -> bool:
-    """Drop legacy unique `id` index on `services` if present (migration/reset only)."""
+    """Drop legacy `id` and `slug` indexes on `services` if present (migration/reset only)."""
     if "services" not in await db.list_collection_names():
         return False
     indexes = await db["services"].index_information()
     dropped = False
     for name, info in indexes.items():
-        if list(info.get("key", [])) == [("id", 1)]:
+        if name == "uniq_service_slug" or list(info.get("key", [])) in (
+            [("id", 1)],
+            [("slug", 1)],
+        ):
             await db["services"].drop_index(name)
             dropped = True
     return dropped

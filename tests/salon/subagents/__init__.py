@@ -73,13 +73,13 @@ async def default_hours(db) -> None:
 
 async def seed_services(db) -> dict[str, str]:
     return await ServiceCatalogService(db).upsert_many([
-        Service(slug="toc-nhuom", category="toc", name="Nhuộm", price_min=350000,
+        Service(category="toc", name="Nhuộm", price_min=350000,
                 price_max=700000, duration_minutes=120),
-        Service(slug="nail-sua", category="nail", name="Sửa móng", price_min=30000,
+        Service(category="nail", name="Sửa móng", price_min=30000,
                 price_max=30000, duration_minutes=15),
-        Service(slug="blk-60", category="toc", name="Gội hấp", price_min=100000,
+        Service(category="toc", name="Gội hấp", price_min=100000,
                 price_max=100000, duration_minutes=60),
-        Service(slug="blk-45", category="nail", name="Sơn gel", price_min=120000,
+        Service(category="nail", name="Sơn gel", price_min=120000,
                 price_max=180000, duration_minutes=45),
     ], overwrite=True)
 

@@ -5,7 +5,6 @@ from pathlib import Path
 import pytest
 from bson import ObjectId
 from pydantic import ValidationError
-from pymongo.errors import DuplicateKeyError
 
 from app.core.clock import TZ
 from app.core.config import settings
@@ -31,7 +30,6 @@ DATA_PATH = Path(__file__).resolve().parent.parent / "data" / "mock" / "services
 
 def _service(**overrides) -> Service:
     base = {
-        "slug": "svc-test",
         "category": "nail",
         "name": "Dịch vụ test",
         "aliases": [],
@@ -57,27 +55,26 @@ async def test_service_rejects_duration_not_multiple_of_15():
         _service(duration_minutes=40)
 
 
-async def test_service_inherits_base_document_and_normalizes_blank_slug():
+async def test_service_inherits_base_document_without_slug():
     svc = Service(
-        slug="  ",
         category="nail",
         name="Test",
         price_min=10000,
         price_max=10000,
         duration_minutes=30,
     )
-    assert svc.slug is None
+    assert not hasattr(svc, "slug")
+    assert "slug" not in svc.model_dump()
     assert isinstance(svc.id, ObjectId)
     assert canonical_service_id(str(svc.id).upper()) == str(svc.id)
     assert canonical_service_id("not-an-oid") == "not-an-oid"
 
 
-async def test_admin_crud_via_repository_validates_normalizes_and_allows_null_slugs(test_db):
+async def test_admin_crud_via_repository_validates_and_strips_id(test_db):
     repo = ServiceRepository(test_db)
 
     s1 = await repo.create(
         {
-            "slug": "  ",
             "category": "nail",
             "name": "A",
             "price_min": 50000,
@@ -87,7 +84,6 @@ async def test_admin_crud_via_repository_validates_normalizes_and_allows_null_sl
     )
     s2 = await repo.create(
         {
-            "slug": "",
             "category": "nail",
             "name": "B",
             "price_min": 60000,
@@ -95,16 +91,13 @@ async def test_admin_crud_via_repository_validates_normalizes_and_allows_null_sl
             "duration_minutes": 30,
         }
     )
-    assert s1.slug is None
-    assert s2.slug is None
 
     raw1 = await test_db["services"].find_one({"_id": s1.id})
     raw2 = await test_db["services"].find_one({"_id": s2.id})
-    assert raw1 is not None and raw1["slug"] is None and "id" not in raw1
-    assert raw2 is not None and raw2["slug"] is None and "id" not in raw2
+    assert raw1 is not None and "slug" not in raw1 and "id" not in raw1
+    assert raw2 is not None and "slug" not in raw2 and "id" not in raw2
 
     dumped = Service(
-        slug="s1",
         category="nail",
         name="C",
         price_min=70000,
@@ -113,7 +106,7 @@ async def test_admin_crud_via_repository_validates_normalizes_and_allows_null_sl
     ).model_dump()
     s3 = await repo.create(dumped)
     raw3 = await test_db["services"].find_one({"_id": s3.id})
-    assert raw3 is not None and "id" not in raw3
+    assert raw3 is not None and "id" not in raw3 and "slug" not in raw3
 
     with pytest.raises(ValidationError):
         await repo.create(
@@ -128,30 +121,21 @@ async def test_admin_crud_via_repository_validates_normalizes_and_allows_null_sl
     assert await test_db["services"].count_documents({"name": "Bad"}) == 0
 
     updated = await repo.update(
-        str(s1.id), {"slug": "  ", "price_min": 60000, "price_max": 60000}
+        str(s1.id), {"price_min": 60000, "price_max": 60000}
     )
     assert updated is not None
-    assert updated.slug is None
     assert updated.price_min == 60000
     raw_updated = await test_db["services"].find_one({"_id": s1.id})
-    assert raw_updated is not None and raw_updated["slug"] is None and "id" not in raw_updated
+    assert raw_updated is not None and "slug" not in raw_updated and "id" not in raw_updated
 
     with pytest.raises(ValidationError):
         await repo.update(str(s1.id), {"price_min": 999999})
     still_s1 = await repo.get_by_id(str(s1.id))
     assert still_s1 is not None and still_s1.price_min == 60000
 
-    with pytest.raises(DuplicateKeyError):
-        await repo.create(
-            {
-                "slug": "s1",
-                "category": "nail",
-                "name": "Dup",
-                "price_min": 50000,
-                "price_max": 50000,
-                "duration_minutes": 30,
-            }
-        )
+    found = await repo.find_by_name("A")
+    assert found is not None and found.id == s1.id
+    assert await repo.find_by_name("Không có") is None
 
     assert await repo.delete(str(s1.id)) is True
     assert await repo.get_by_id(str(s1.id)) is None
@@ -160,9 +144,9 @@ async def test_admin_crud_via_repository_validates_normalizes_and_allows_null_sl
 async def test_get_many_keeps_order_and_rejects_unknown(test_db):
     catalog, ids = await _seeded(test_db)
 
-    result = await catalog.get_many([ids["toc-nhuom"], ids["nail-son-gel"]])
+    result = await catalog.get_many([ids["Nhuộm"], ids["Sơn gel"]])
 
-    assert [str(s.id) for s in result] == [ids["toc-nhuom"], ids["nail-son-gel"]]
+    assert [str(s.id) for s in result] == [ids["Nhuộm"], ids["Sơn gel"]]
     with pytest.raises(UnknownServiceError):
         await catalog.get_many(["x"])
 
@@ -170,51 +154,50 @@ async def test_get_many_keeps_order_and_rejects_unknown(test_db):
 async def test_duration_for_sums_and_defaults(test_db):
     catalog, ids = await _seeded(test_db)
 
-    assert await catalog.duration_for([ids["nail-son-gel"], ids["toc-goi-say"]]) == 75
+    assert await catalog.duration_for([ids["Sơn gel"], ids["Gội sấy"]]) == 75
     assert await catalog.duration_for([]) == settings.booking_slot_minutes
 
 
 async def test_price_range_sums(test_db):
     catalog, ids = await _seeded(test_db)
 
-    assert await catalog.price_range([ids["nail-son-gel"], ids["toc-goi-say"]]) == (
+    assert await catalog.price_range([ids["Sơn gel"], ids["Gội sấy"]]) == (
         170000,
         250000,
     )
 
 
 @pytest.mark.parametrize(
-    "text, slugs",
+    "text, names",
     [
-        ("sơn gel", ["nail-son-gel"]),
-        ("son gel", ["nail-son-gel"]),
-        ("nhuộm tóc", ["toc-nhuom"]),
-        ("NHUỘM", ["toc-nhuom"]),
+        ("sơn gel", ["Sơn gel"]),
+        ("son gel", ["Sơn gel"]),
+        ("nhuộm tóc", ["Nhuộm"]),
+        ("NHUỘM", ["Nhuộm"]),
         ("xăm", []),
         # Live try 15/11 (L4b): "cắt tóc" names neither haircut in full.
-        ("cắt tóc", ["toc-cat-nu", "toc-cat-nam"]),
-        ("cắt tóc nam", ["toc-cat-nam"]),
-        ("cắt tóc nữ", ["toc-cat-nu"]),
+        ("cắt tóc", ["Cắt tóc nữ", "Cắt tóc nam"]),
+        ("cắt tóc nam", ["Cắt tóc nam"]),
+        ("cắt tóc nữ", ["Cắt tóc nữ"]),
         # Residual R1: one alias match is one service — no extra question.
-        ("hấp dầu", ["toc-hap-dau"]),
-        ("gội đầu", ["toc-goi-say"]),
-        ("đắp bột", ["nail-up-bot"]),
-        ("sửa móng", ["nail-cat-da"]),
-        ("sơn móng tay", ["nail-son-thuong"]),
+        ("hấp dầu", ["Hấp dầu, phục hồi"]),
+        ("gội đầu", ["Gội sấy"]),
+        ("đắp bột", ["Úp móng / đắp bột"]),
+        ("sửa móng", ["Cắt da, sửa móng"]),
+        ("sơn móng tay", ["Sơn thường"]),
     ],
 )
-async def test_search_table(test_db, text, slugs):
+async def test_search_table(test_db, text, names):
     catalog, ids = await _seeded(test_db)
 
     result = await catalog.search(text)
 
-    assert sorted(str(s.id) for s in result) == sorted(ids[slug] for slug in slugs)
+    assert sorted(str(s.id) for s in result) == sorted(ids[name] for name in names)
 
 
 async def test_inactive_service_hidden_from_search_but_readable_by_get(test_db):
     catalog, _ = await _seeded(test_db)
     inactive = _service(
-        slug="nail-tay-trang",
         name="Tẩy trắng móng",
         aliases=["tẩy trắng"],
         active=False,
@@ -222,12 +205,12 @@ async def test_inactive_service_hidden_from_search_but_readable_by_get(test_db):
     inserted = await catalog.upsert_many([inactive])
 
     assert await catalog.search("tẩy trắng") == []
-    got = await catalog.get(inserted["nail-tay-trang"])
+    got = await catalog.get(inserted["Tẩy trắng móng"])
     assert got is not None
     assert got.active is False
 
 
-async def test_seed_is_idempotent(test_db):
+async def test_seed_is_idempotent_with_zero_slugs(test_db):
     _, ids1 = await _seeded(test_db)
     first_count = await test_db["services"].count_documents({})
 
@@ -236,9 +219,11 @@ async def test_seed_is_idempotent(test_db):
 
     assert first_count == second_count == 11
     assert ids1 == ids2
+    assert await test_db["services"].count_documents({"slug": {"$exists": True}}) == 0
+    assert "uniq_service_slug" not in await test_db["services"].index_information()
 
 
-async def test_upsert_many_preserves_oid_and_respects_overwrite_flag(test_db):
+async def test_upsert_many_matches_category_and_name_and_respects_overwrite_flag(test_db):
     raw = json.loads(DATA_PATH.read_text(encoding="utf-8"))
     services = [Service(**row) for row in raw]
     catalog = ServiceCatalogService(test_db)
@@ -246,25 +231,33 @@ async def test_upsert_many_preserves_oid_and_respects_overwrite_flag(test_db):
     ids1 = await catalog.upsert_many(services)
     assert len(ids1) == 11
     assert all(ObjectId.is_valid(v) for v in ids1.values())
+    assert await test_db["services"].count_documents({"slug": {"$exists": True}}) == 0
 
     await catalog.repo.update(
-        ids1["nail-son-gel"],
+        ids1["Sơn gel"],
         {"price_min": 200000, "price_max": 250000, "active": False},
     )
 
     ids2 = await catalog.upsert_many(services)
     assert ids2 == ids1
-    gel2 = await catalog.get(ids1["nail-son-gel"])
+    gel2 = await catalog.get(ids1["Sơn gel"])
     assert gel2 is not None
     assert gel2.price_min == 200000
     assert gel2.active is False
 
     ids3 = await catalog.upsert_many(services, overwrite=True)
     assert ids3 == ids1
-    gel3 = await catalog.get(ids1["nail-son-gel"])
+    gel3 = await catalog.get(ids1["Sơn gel"])
     assert gel3 is not None
     assert gel3.price_min == 120000
     assert gel3.active is True
+
+    # Same name in a different category creates a distinct document rather than overwriting.
+    await catalog.upsert_many([
+        _service(category="nail", name="Combo VIP", price_min=100000, price_max=100000),
+        _service(category="toc", name="Combo VIP", price_min=200000, price_max=200000),
+    ])
+    assert await test_db["services"].count_documents({"name": "Combo VIP"}) == 2
 
 
 async def test_lookup_rejects_legacy_slugs_normalizes_uppercase_oid_and_sorts_active(
@@ -276,10 +269,14 @@ async def test_lookup_rejects_legacy_slugs_normalizes_uppercase_oid_and_sorts_ac
     with pytest.raises(UnknownServiceError):
         await catalog.get_many(["nail-son-gel"])
 
-    gel_id = ids["nail-son-gel"]
+    gel_id = ids["Sơn gel"]
     got = await catalog.get_many([gel_id.upper()])
     assert len(got) == 1
     assert str(got[0].id) == gel_id
+
+    by_name = await catalog.get_by_name("Sơn gel")
+    assert by_name is not None and str(by_name.id) == gel_id
+    assert await catalog.get_by_name("nail-son-gel") is None
 
     listed = await catalog.list()
     assert [(s.category, s.name) for s in listed] == sorted(
@@ -289,7 +286,7 @@ async def test_lookup_rejects_legacy_slugs_normalizes_uppercase_oid_and_sorts_ac
 
 async def test_duration_for_rejects_inactive_service_by_default(test_db):
     catalog, ids = await _seeded(test_db)
-    sid = ids["nail-son-gel"]
+    sid = ids["Sơn gel"]
     await catalog.repo.update(sid, {"active": False})
 
     with pytest.raises(UnknownServiceError):
@@ -305,11 +302,20 @@ async def test_verify_service_schema_migrated_and_drop_legacy_index(test_db):
     assert await drop_legacy_service_id_index(test_db) is False
 
     await test_db["services"].create_index("id", unique=True)
+    await test_db["services"].create_index(
+        "slug",
+        unique=True,
+        name="uniq_service_slug",
+        partialFilterExpression={"slug": {"$type": "string"}},
+    )
     with pytest.raises(RuntimeError):
         await verify_service_schema_migrated(test_db)
 
     assert await drop_legacy_service_id_index(test_db) is True
     assert await drop_legacy_service_id_index(test_db) is False
+    indexes = await test_db["services"].index_information()
+    assert "id_1" not in indexes
+    assert "uniq_service_slug" not in indexes
 
     await test_db["services"].insert_one({"id": "legacy"})
     with pytest.raises(RuntimeError):
@@ -320,7 +326,7 @@ async def test_describe_appointments_is_fail_soft_and_canonicalizes_uppercase_oi
     test_db,
 ):
     catalog, ids = await _seeded(test_db)
-    gel_id = ids["nail-son-gel"]
+    gel_id = ids["Sơn gel"]
     appt = Appointment(
         user_id=str(ObjectId()),
         start_at=datetime(2099, 8, 7, 10, 0, tzinfo=TZ),
@@ -339,7 +345,7 @@ async def test_appointment_create_rejects_inactive_service_and_normalizes_upperc
 ):
     catalog, ids = await _seeded(test_db)
     await ShopService(test_db).set_hours("08:00", "19:00", [])
-    gel_id = ids["nail-son-gel"]
+    gel_id = ids["Sơn gel"]
     user = User(phone="0912345678", hashed_password="h", full_name="Cô Lan")
     service = AppointmentService(test_db)
 

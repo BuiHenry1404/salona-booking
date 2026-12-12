@@ -67,12 +67,12 @@ async def test_created_with_services_includes_names_when_db_given(test_db):
     được, chỉ `services` rỗng (hai test trên, SocketNotifier(spy) không `db`)."""
     ids = await ServiceCatalogService(test_db).upsert_many([
         Service(
-            slug="toc-nhuom", category="toc", name="Nhuộm",
+            category="toc", name="Nhuộm",
             aliases=["nhuộm tóc"], price_min=350000, price_max=700000,
             duration_minutes=120,
         ),
     ], overwrite=True)
-    toc_nhuom_id = ids["toc-nhuom"]
+    toc_nhuom_id = ids["Nhuộm"]
     spy = SpySocketIO()
 
     await SocketNotifier(spy, test_db).appointment_created(
@@ -108,12 +108,12 @@ async def test_cancelled_goes_to_admins_with_same_shape_as_created():
 async def test_cancelled_with_services_includes_names_when_db_given(test_db):
     ids = await ServiceCatalogService(test_db).upsert_many([
         Service(
-            slug="toc-nhuom", category="toc", name="Nhuộm",
+            category="toc", name="Nhuộm",
             aliases=["nhuộm tóc"], price_min=350000, price_max=700000,
             duration_minutes=120,
         ),
     ], overwrite=True)
-    toc_nhuom_id = ids["toc-nhuom"]
+    toc_nhuom_id = ids["Nhuộm"]
     spy = SpySocketIO()
 
     await SocketNotifier(spy, test_db).appointment_cancelled(

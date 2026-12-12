@@ -38,8 +38,8 @@ class ServiceCatalogService:
         """Đọc một dịch vụ kể cả đã ngừng (`active=False`)."""
         return await self.repo.find_by_service_id(service_id)
 
-    async def get_by_slug(self, slug: str) -> Optional[Service]:
-        return await self.repo.find_by_slug(slug)
+    async def get_by_name(self, name: str) -> Optional[Service]:
+        return await self.repo.find_by_name(name)
 
     async def get_many(
         self, ids: Sequence[str], *, active_only: bool = False

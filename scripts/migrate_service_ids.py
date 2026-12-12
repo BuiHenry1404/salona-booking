@@ -47,6 +47,16 @@ async def _has_legacy_id_index(db: AsyncIOMotorDatabase) -> bool:
     return any(list(info.get("key", [])) == [("id", 1)] for info in indexes.values())
 
 
+async def _has_legacy_slug_index(db: AsyncIOMotorDatabase) -> bool:
+    if "services" not in await db.list_collection_names():
+        return False
+    indexes = await db["services"].index_information()
+    return any(
+        name == "uniq_service_slug" or list(info.get("key", [])) == [("slug", 1)]
+        for name, info in indexes.items()
+    )
+
+
 async def _check_active_transactions(db: AsyncIOMotorDatabase) -> None:
     approving = await db.proposals.count_documents({"status": "approving"})
     if approving > 0:
@@ -65,10 +75,10 @@ async def _check_active_transactions(db: AsyncIOMotorDatabase) -> None:
 
 async def _scan_services(
     db: AsyncIOMotorDatabase,
-) -> tuple[dict[str, str], set[str], list[tuple[Any, str | None, bool]]]:
-    slug_to_oid: dict[str, str] = {}
+) -> tuple[dict[str, str], set[str], list[tuple[Any, bool, bool, bool]]]:
+    legacy_id_to_oid: dict[str, str] = {}
     existing_oids: set[str] = set()
-    service_updates: list[tuple[Any, str | None, bool]] = []
+    service_updates: list[tuple[Any, bool, bool, bool]] = []
 
     async for doc in db.services.find({}):
         oid_str = str(doc["_id"])
@@ -76,29 +86,29 @@ async def _scan_services(
 
         has_id = "id" in doc
         has_slug = "slug" in doc
-        if has_id and has_slug and doc["id"] != doc["slug"]:
+        if has_id and has_slug and doc["slug"] is not None and doc["id"] != doc["slug"]:
             raise ValueError(
                 f"Service {oid_str} has conflicting id={doc['id']!r} and slug={doc['slug']!r}"
             )
 
-        raw_slug = doc.get("id") if has_id else doc.get("slug")
-        slug = raw_slug.strip() or None if isinstance(raw_slug, str) else raw_slug
-        if isinstance(slug, str):
-            if slug in slug_to_oid and slug_to_oid[slug] != oid_str:
+        raw_legacy = doc.get("id") if has_id else doc.get("slug")
+        legacy = raw_legacy.strip() or None if isinstance(raw_legacy, str) else raw_legacy
+        if isinstance(legacy, str):
+            if legacy in legacy_id_to_oid and legacy_id_to_oid[legacy] != oid_str:
                 raise ValueError(
-                    f"Duplicate service slug {slug!r} across {slug_to_oid[slug]} and {oid_str}"
+                    f"Duplicate legacy service id {legacy!r} across {legacy_id_to_oid[legacy]} and {oid_str}"
                 )
-            slug_to_oid[slug] = oid_str
+            legacy_id_to_oid[legacy] = oid_str
 
-        if has_id:
-            service_updates.append((doc["_id"], slug, doc.get("created_at") is None))
+        if has_id or has_slug:
+            service_updates.append((doc["_id"], has_id, has_slug, doc.get("created_at") is None))
 
-    return slug_to_oid, existing_oids, service_updates
+    return legacy_id_to_oid, existing_oids, service_updates
 
 
 async def _scan_appointments(
     db: AsyncIOMotorDatabase,
-    slug_to_oid: dict[str, str],
+    legacy_id_to_oid: dict[str, str],
     existing_oids: set[str],
     unresolved: list[tuple[str, str, Any]],
 ) -> list[tuple[Any, dict[str, Any]]]:
@@ -107,7 +117,7 @@ async def _scan_appointments(
         sids = doc.get("service_ids")
         if not isinstance(sids, list) or not sids:
             continue
-        new_sids, changed, bad = _rewrite_ids(sids, slug_to_oid, existing_oids)
+        new_sids, changed, bad = _rewrite_ids(sids, legacy_id_to_oid, existing_oids)
         unresolved.extend(("appointments", str(doc["_id"]), sid) for sid in bad)
         if changed:
             updates.append((doc["_id"], {"service_ids": new_sids}))
@@ -116,7 +126,7 @@ async def _scan_appointments(
 
 async def _scan_proposals(
     db: AsyncIOMotorDatabase,
-    slug_to_oid: dict[str, str],
+    legacy_id_to_oid: dict[str, str],
     existing_oids: set[str],
     unresolved: list[tuple[str, str, Any]],
 ) -> list[tuple[Any, dict[str, Any]]]:
@@ -127,7 +137,7 @@ async def _scan_proposals(
 
         sids = doc.get("service_ids")
         if isinstance(sids, list) and sids:
-            new_sids, changed, bad = _rewrite_ids(sids, slug_to_oid, existing_oids)
+            new_sids, changed, bad = _rewrite_ids(sids, legacy_id_to_oid, existing_oids)
             unresolved.extend(("proposals", doc_id, sid) for sid in bad)
             if changed:
                 patch["service_ids"] = new_sids
@@ -139,7 +149,7 @@ async def _scan_proposals(
                 req_sids = req.get("service_ids")
                 if isinstance(req_sids, list) and req_sids:
                     new_req_sids, changed, bad = _rewrite_ids(
-                        req_sids, slug_to_oid, existing_oids
+                        req_sids, legacy_id_to_oid, existing_oids
                     )
                     unresolved.extend(("proposals", doc_id, sid) for sid in bad)
                     if changed:
@@ -153,7 +163,7 @@ async def _scan_proposals(
                         nr_sids = nr.get("service_ids")
                         if isinstance(nr_sids, list) and nr_sids:
                             new_nr_sids, changed, bad = _rewrite_ids(
-                                nr_sids, slug_to_oid, existing_oids
+                                nr_sids, legacy_id_to_oid, existing_oids
                             )
                             unresolved.extend(("proposals", doc_id, sid) for sid in bad)
                             if changed:
@@ -174,10 +184,12 @@ async def migrate(
 ) -> dict[str, Any]:
     await _check_active_transactions(db)
 
-    slug_to_oid, existing_oids, service_updates = await _scan_services(db)
+    legacy_id_to_oid, existing_oids, service_updates = await _scan_services(db)
     unresolved: list[tuple[str, str, Any]] = []
-    appointment_updates = await _scan_appointments(db, slug_to_oid, existing_oids, unresolved)
-    proposal_updates = await _scan_proposals(db, slug_to_oid, existing_oids, unresolved)
+    appointment_updates = await _scan_appointments(
+        db, legacy_id_to_oid, existing_oids, unresolved
+    )
+    proposal_updates = await _scan_proposals(db, legacy_id_to_oid, existing_oids, unresolved)
 
     if unresolved and not allow_unresolved:
         raise ValueError(
@@ -187,13 +199,19 @@ async def migrate(
         for coll, doc_id, sid in unresolved:
             print(f"unresolved {coll} _id={doc_id} sid={sid!r}")
 
-    legacy_index = await _has_legacy_id_index(db)
+    legacy_id_index = await _has_legacy_id_index(db)
+    legacy_slug_index = await _has_legacy_slug_index(db)
+    has_legacy_id_docs = any(has_id for _, has_id, _, _ in service_updates)
+    has_slug_docs = any(has_slug for _, _, has_slug, _ in service_updates)
+
     marker = await db.migrations.find_one({"_id": MIGRATION_ID})
     resuming = bool(marker and marker.get("status") == "in_progress")
-    has_legacy_work = bool(
-        service_updates or appointment_updates or proposal_updates or legacy_index
+    has_legacy_id_work = bool(
+        has_legacy_id_docs or appointment_updates or proposal_updates or legacy_id_index
     )
-    will_cutover = has_legacy_work or resuming
+    has_slug_cleanup = bool(has_slug_docs or legacy_slug_index)
+    will_cutover = has_legacy_id_work or has_slug_cleanup or resuming
+    should_clean_ephemeral = has_legacy_id_work or resuming
 
     if will_cutover:
         if apply:
@@ -204,29 +222,26 @@ async def migrate(
                 upsert=True,
             )
 
-            # Clean ephemeral state first so a mid-run crash cannot leave stale
-            # slug-referencing checkpoints or pending proposals on resume.
-            exp_res = await db.proposals.update_many(
-                {"status": "pending"},
-                {"$set": {"status": "expired", "updated_at": now}},
-            )
-            expired_pending = exp_res.modified_count
-            cp_res = await db.checkpoints.delete_many({})
-            checkpoints_deleted = cp_res.deleted_count
-            cpw_res = await db.checkpoint_writes.delete_many({})
-            checkpoint_writes_deleted = cpw_res.deleted_count
-
-            dropped_legacy_index = await drop_legacy_service_id_index(db)
-
-            for doc_id, slug, needs_created_at in service_updates:
-                set_fields: dict[str, Any] = {"slug": slug, "updated_at": now}
-                if needs_created_at:
-                    set_fields["created_at"] = now
-                await db.services.update_one(
-                    {"_id": doc_id},
-                    {"$set": set_fields, "$unset": {"id": ""}},
+            # Clean ephemeral state only when migrating legacy id/slug references
+            # or resuming from an interrupted run; purely stripping leftover
+            # `slug` / `uniq_service_slug` leaves active post-cutover state intact.
+            if should_clean_ephemeral:
+                exp_res = await db.proposals.update_many(
+                    {"status": "pending"},
+                    {"$set": {"status": "expired", "updated_at": now}},
                 )
+                expired_pending = exp_res.modified_count
+                cp_res = await db.checkpoints.delete_many({})
+                checkpoints_deleted = cp_res.deleted_count
+                cpw_res = await db.checkpoint_writes.delete_many({})
+                checkpoint_writes_deleted = cpw_res.deleted_count
+            else:
+                expired_pending = 0
+                checkpoints_deleted = 0
+                checkpoint_writes_deleted = 0
 
+            # Rewrite references BEFORE unsetting `id` / `slug` on services so a
+            # mid-run crash can still read `services.id` on resume.
             for doc_id, patch in appointment_updates:
                 await db.appointments.update_one(
                     {"_id": doc_id},
@@ -239,6 +254,17 @@ async def migrate(
                     {"$set": {**patch, "updated_at": now}},
                 )
 
+            dropped_legacy_index = await drop_legacy_service_id_index(db)
+
+            for doc_id, _has_id, _has_slug, needs_created_at in service_updates:
+                set_fields: dict[str, Any] = {"updated_at": now}
+                if needs_created_at:
+                    set_fields["created_at"] = now
+                await db.services.update_one(
+                    {"_id": doc_id},
+                    {"$set": set_fields, "$unset": {"id": "", "slug": ""}},
+                )
+
             await ensure_indexes(db)
             await verify_service_schema_migrated(db)
 
@@ -247,10 +273,15 @@ async def migrate(
                 {"$set": {"status": "completed", "completed_at": now}},
             )
         else:
-            expired_pending = await db.proposals.count_documents({"status": "pending"})
-            checkpoints_deleted = await db.checkpoints.count_documents({})
-            checkpoint_writes_deleted = await db.checkpoint_writes.count_documents({})
-            dropped_legacy_index = legacy_index
+            if should_clean_ephemeral:
+                expired_pending = await db.proposals.count_documents({"status": "pending"})
+                checkpoints_deleted = await db.checkpoints.count_documents({})
+                checkpoint_writes_deleted = await db.checkpoint_writes.count_documents({})
+            else:
+                expired_pending = 0
+                checkpoints_deleted = 0
+                checkpoint_writes_deleted = 0
+            dropped_legacy_index = legacy_id_index or legacy_slug_index
     else:
         expired_pending = 0
         checkpoints_deleted = 0

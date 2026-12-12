@@ -11,9 +11,9 @@ from app.repositories.base import BaseRepository
 
 
 class ServiceRepository(BaseRepository[Service]):
-    """Kho dịch vụ dùng `_id` (`ObjectId`) làm khoá chính và `slug` tuỳ chọn
-    với partial unique index; override `create`/`update` để ép validate qua
-    `Service` và chặn ghi nhầm field `id` thô vào MongoDB."""
+    """Kho dịch vụ dùng `_id` (`ObjectId`) làm khoá chính; override
+    `create`/`update` để ép validate qua `Service` và chặn ghi nhầm field `id`
+    thô vào MongoDB."""
 
     def __init__(self, db: AsyncIOMotorDatabase):
         super().__init__(db, Service, "services")
@@ -41,8 +41,6 @@ class ServiceRepository(BaseRepository[Service]):
         cleaned = dict(update_data)
         cleaned.pop("id", None)
         cleaned.pop("_id", None)
-        if "slug" in cleaned and isinstance(cleaned["slug"], str):
-            cleaned["slug"] = cleaned["slug"].strip() or None
         existing = await self.collection.find_one({"_id": ObjectId(doc_id)})
         if existing is None:
             return None
@@ -64,8 +62,8 @@ class ServiceRepository(BaseRepository[Service]):
         docs = await cursor.to_list(length=None)
         return {str(doc["_id"]): Service(**doc) for doc in docs}
 
-    async def find_by_slug(self, slug: str) -> Optional[Service]:
-        return await self.find_one({"slug": slug})
+    async def find_by_name(self, name: str) -> Optional[Service]:
+        return await self.find_one({"name": name})
 
     async def find_active(
         self, category: Optional[ServiceCategory] = None
@@ -80,64 +78,47 @@ class ServiceRepository(BaseRepository[Service]):
     async def upsert_many(
         self, services: Sequence[Service], *, overwrite: bool = False
     ) -> dict[str, str]:
-        """Upsert danh mục; mặc định `overwrite=False` chỉ chèn mới để không
-        ghi đè chỉnh sửa của Admin hay bật lại dịch vụ đã ngừng (`active=False`)."""
+        """Upsert danh mục theo `(category, name)`; mặc định `overwrite=False`
+        chỉ chèn mới để không ghi đè chỉnh sửa của Admin hay bật lại dịch vụ
+        đã ngừng (`active=False`)."""
         now = now_utc()
         result: dict[str, str] = {}
         for service in services:
             mutable = {
-                "category": service.category,
-                "name": service.name,
                 "aliases": list(service.aliases),
                 "price_min": service.price_min,
                 "price_max": service.price_max,
                 "duration_minutes": service.duration_minutes,
                 "active": service.active,
             }
+            filt = {"category": service.category, "name": service.name}
             oid = service.id or ObjectId()
-            if service.slug is not None:
-                filt: dict = {"slug": service.slug}
-                if overwrite:
-                    update_doc: dict = {
-                        "$set": {**mutable, "updated_at": now},
-                        "$setOnInsert": {
-                            "_id": oid,
-                            "slug": service.slug,
-                            "created_at": now,
-                        },
-                    }
-                else:
-                    update_doc = {
-                        "$setOnInsert": {
-                            "_id": oid,
-                            "slug": service.slug,
-                            **mutable,
-                            "created_at": now,
-                            "updated_at": now,
-                        }
-                    }
+            if overwrite:
+                update_doc: dict = {
+                    "$set": {**mutable, "updated_at": now},
+                    "$setOnInsert": {
+                        "_id": oid,
+                        "category": service.category,
+                        "name": service.name,
+                        "created_at": now,
+                    },
+                }
             else:
-                filt = {"_id": oid}
-                if overwrite:
-                    update_doc = {
-                        "$set": {"slug": None, **mutable, "updated_at": now},
-                        "$setOnInsert": {"created_at": now},
+                update_doc = {
+                    "$setOnInsert": {
+                        "_id": oid,
+                        "category": service.category,
+                        "name": service.name,
+                        **mutable,
+                        "created_at": now,
+                        "updated_at": now,
                     }
-                else:
-                    update_doc = {
-                        "$setOnInsert": {
-                            "slug": None,
-                            **mutable,
-                            "created_at": now,
-                            "updated_at": now,
-                        }
-                    }
+                }
             doc = await self.collection.find_one_and_update(
                 filt,
                 update_doc,
                 upsert=True,
                 return_document=ReturnDocument.AFTER,
             )
-            key = doc.get("slug") or str(doc["_id"])
-            result[key] = str(doc["_id"])
+            result[doc["name"]] = str(doc["_id"])
         return result

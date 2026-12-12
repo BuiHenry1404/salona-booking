@@ -175,13 +175,22 @@ async def test_side_inquiry_golden_requires_new_interrupt_on_same_thread_and_pro
 
 async def test_reset_db_drops_legacy_service_id_index_and_seeds_services(test_db):
     await test_db["services"].create_index("id", unique=True)
-    await test_db["services"].insert_one({"id": "legacy-slug", "name": "Legacy"})
+    await test_db["services"].create_index(
+        "slug",
+        unique=True,
+        name="uniq_service_slug",
+        partialFilterExpression={"slug": {"$type": "string"}},
+    )
+    await test_db["services"].insert_one({"id": "legacy-slug", "slug": "legacy-slug", "name": "Legacy"})
     assert "id_1" in await test_db["services"].index_information()
+    assert "uniq_service_slug" in await test_db["services"].index_information()
 
     await reset_db(test_db)
 
     indexes = await test_db["services"].index_information()
     assert "id_1" not in indexes
-    assert "uniq_service_slug" in indexes
+    assert "uniq_service_slug" not in indexes
+    assert "active_1" in indexes
     assert await test_db["services"].count_documents({}) == 11
     assert await test_db["services"].find_one({"id": {"$exists": True}}) is None
+    assert await test_db["services"].find_one({"slug": {"$exists": True}}) is None

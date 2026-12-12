@@ -46,8 +46,8 @@ async def test_move_keeps_duration(test_db):
     ids = await seed_services(test_db)
     user = make_user()
     original = await AppointmentService(test_db).create(
-        user, future_local(14), None, service_ids=[ids["nail-son-gel"]])
-    await test_db.services.update_one({"slug": "nail-son-gel"}, {"$set": {"duration_minutes": 30}})
+        user, future_local(14), None, service_ids=[ids["Sơn gel"]])
+    await test_db.services.update_one({"_id": ObjectId(ids["Sơn gel"])}, {"$set": {"duration_minutes": 30}})
     intent = request("move", target=original, at=future_local(14, 15))
     result = await validate(test_db, user, intent)
     assert result == {
@@ -55,7 +55,7 @@ async def test_move_keeps_duration(test_db):
         "start_at": future_local(14, 15).isoformat(), "target_id": str(original.id),
         "previous_at": future_local(14).isoformat(),
     }
-    intent["service_ids"] = [ids["nail-son-gel"], ids["toc-nhuom"]]
+    intent["service_ids"] = [ids["Sơn gel"], ids["Nhuộm"]]
     updated = await validate(test_db, user, intent)
     assert (updated["service_ids"], updated["duration_minutes"]) == (intent["service_ids"], 150)
 
@@ -68,21 +68,21 @@ async def test_invalid_fields_union(test_db):
     missing_id = str(ObjectId())
     intent = request(
         "move",
-        ids=[ids["toc-nhuom"], ids["nail-son-gel"], missing_id],
+        ids=[ids["Nhuộm"], ids["Sơn gel"], missing_id],
         target=target,
     )
     assert future_local(14) in await svc.find_free_slots(future_local(14).date(), limit=100)
     await svc.create(make_user(), future_local(14), None)
     await svc.cancel(user, str(target.id))
-    await test_db.services.update_one({"slug": "nail-son-gel"}, {"$set": {"active": False}})
+    await test_db.services.update_one({"_id": ObjectId(ids["Sơn gel"])}, {"$set": {"active": False}})
     result = await validate(test_db, user, intent)
     assert set(result["invalid_fields"]) == {"held", "target_id", "service_ids"}
-    assert result["invalid_service_ids"] == [ids["nail-son-gel"], missing_id]
+    assert result["invalid_service_ids"] == [ids["Sơn gel"], missing_id]
     assert result["nearest"] == [moment(future_local(13)), moment(future_local(15)),
                                  moment(future_local(12, 45))]
     updated = BookingIntentController.apply_invalidations(intent, result)
     assert updated == {**intent, "target_id": None, "previous_at": None, "held": None,
-                       "service_ids": [ids["toc-nhuom"]], "asks": ["which_appointment", "time"]}
+                       "service_ids": [ids["Nhuộm"]], "asks": ["which_appointment", "time"]}
     assert intent["held"] and intent["target_id"] and len(intent["service_ids"]) == 3
 
 
@@ -116,14 +116,14 @@ async def test_invalid_kept_service_requires_replacement(test_db):
     ids = await seed_services(test_db)
     user = make_user()
     target = await AppointmentService(test_db).create(
-        user, future_local(9), None, service_ids=[ids["toc-nhuom"]])
-    await test_db.services.update_one({"slug": "toc-nhuom"}, {"$set": {"active": False}})
+        user, future_local(9), None, service_ids=[ids["Nhuộm"]])
+    await test_db.services.update_one({"_id": ObjectId(ids["Nhuộm"])}, {"$set": {"active": False}})
     intent = request("move", target=target)
     result = await validate(test_db, user, intent)
-    assert result["invalid_service_ids"] == [ids["toc-nhuom"]]
+    assert result["invalid_service_ids"] == [ids["Nhuộm"]]
     updated = BookingIntentController.apply_invalidations(intent, result)
     assert updated["asks"] == BookingIntentController.missing(updated) == ["service"]
-    repaired = {**updated, "service_ids": [ids["nail-son-gel"]], "asks": []}
+    repaired = {**updated, "service_ids": [ids["Sơn gel"]], "asks": []}
     assert BookingIntentController.missing(repaired) == []
     assert (await validate(test_db, user, repaired))["duration_minutes"] == 45
 
@@ -138,7 +138,7 @@ async def test_invalid_kept_service_requires_replacement(test_db):
 async def test_fixed_window_grid_and_future(test_db, at, asked, valid):
     ids = await seed_services(test_db)
     result = await validate(
-        test_db, make_user(), request(at=at, ids=[ids["toc-nhuom"]]), asked_at=asked,
+        test_db, make_user(), request(at=at, ids=[ids["Nhuộm"]]), asked_at=asked,
     )
     if valid:
         assert (result["status"], result["duration_minutes"]) == ("valid", 120)
@@ -186,13 +186,13 @@ async def test_move_retains_active_inherited_services(test_db):
     user = make_user()
     target = await AppointmentService(test_db).create(
         user, future_local(9), None,
-        service_ids=[ids["toc-goi-say"], ids["toc-nhuom"], ids["nail-son-gel"]],
+        service_ids=[ids["Gội sấy"], ids["Nhuộm"], ids["Sơn gel"]],
     )
-    await test_db.services.update_one({"slug": "toc-nhuom"}, {"$set": {"active": False}})
+    await test_db.services.update_one({"_id": ObjectId(ids["Nhuộm"])}, {"$set": {"active": False}})
     intent = request("move", target=target)
     invalid = await validate(test_db, user, intent)
-    assert invalid["invalid_service_ids"] == [ids["toc-nhuom"]]
+    assert invalid["invalid_service_ids"] == [ids["Nhuộm"]]
     updated = BookingIntentController.apply_invalidations(intent, invalid)
-    assert updated == {**intent, "service_ids": [ids["toc-goi-say"], ids["nail-son-gel"]]}
+    assert updated == {**intent, "service_ids": [ids["Gội sấy"], ids["Sơn gel"]]}
     validated = await validate(test_db, user, updated)
     assert (validated["service_ids"], validated["duration_minutes"]) == (updated["service_ids"], 75)

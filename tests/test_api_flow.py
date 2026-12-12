@@ -129,12 +129,12 @@ async def _seed_toc_nhuom(test_db) -> str:
 
     ids = await ServiceCatalogService(test_db).upsert_many([
         Service(
-            slug="toc-nhuom", category="toc", name="Nhuộm",
+            category="toc", name="Nhuộm",
             aliases=["nhuộm tóc"], price_min=350000, price_max=700000,
             duration_minutes=120,
         ),
     ], overwrite=True)
-    return ids["toc-nhuom"]
+    return ids["Nhuộm"]
 
 
 async def test_create_with_service_ids_returns_names_and_end(async_client, user_headers, test_db):

@@ -208,16 +208,17 @@ async def test_apply_migrates_all_collections_drops_legacy_index_and_is_strictly
 
     indexes = await test_db.services.index_information()
     assert "id_1" not in indexes
-    assert "uniq_service_slug" in indexes
+    assert "uniq_service_slug" not in indexes
+    assert "active_1" in indexes
     await verify_service_schema_migrated(test_db)
 
     migrated_svc1 = await test_db.services.find_one({"_id": svc1["_id"]})
     migrated_svc2 = await test_db.services.find_one({"_id": svc2["_id"]})
-    assert migrated_svc1["slug"] == "nail-son-gel"
+    assert "slug" not in migrated_svc1
     assert "id" not in migrated_svc1
     assert migrated_svc1["created_at"] is not None
     assert migrated_svc1["updated_at"] is not None
-    assert migrated_svc2["slug"] == "toc-nhuom"
+    assert "slug" not in migrated_svc2
     assert "id" not in migrated_svc2
     assert migrated_svc2["created_at"] == old_created
     assert migrated_svc2["updated_at"] is not None
@@ -244,13 +245,12 @@ async def test_apply_migrates_all_collections_drops_legacy_index_and_is_strictly
     assert marker is not None
     assert marker["status"] == "completed"
 
-    # Insert post-cutover services with slug=None (must not hit E11000) and new ephemeral state
+    # Insert post-cutover services without `slug` and new ephemeral state
     now = _now()
     await test_db.services.insert_many(
         [
             {
                 "_id": ObjectId(),
-                "slug": None,
                 "category": "nail",
                 "name": "Custom 1",
                 "aliases": [],
@@ -263,7 +263,6 @@ async def test_apply_migrates_all_collections_drops_legacy_index_and_is_strictly
             },
             {
                 "_id": ObjectId(),
-                "slug": None,
                 "category": "toc",
                 "name": "Custom 2",
                 "aliases": [],
@@ -403,18 +402,18 @@ async def test_preflight_guards_block_approving_incomplete_turns_conflicts_and_u
 @pytest.mark.asyncio
 async def test_crash_recovery_resumes_when_marker_is_in_progress(test_db):
     now = _now()
-    # Simulate mid-migration crash:
-    # - services already has "slug" (no "id")
-    # - uniq_service_slug was dropped (or not yet restored)
-    # - appointments still has legacy slug
+    # Simulate mid-migration crash under the crash-safe order:
+    # - services still has "id" (since "id" is only unset AFTER appointments & proposals)
+    # - legacy index id_1 (or uniq_service_slug) may still exist
+    # - appointments & proposals still have legacy slugs
     # - pending proposal & stale checkpoints remain
     # - db.migrations marker stuck in "in_progress"
-    await test_db.services.drop_index("uniq_service_slug")
+    await test_db.services.create_index("id", unique=True, name="id_1")
     svc_id = ObjectId()
     await test_db.services.insert_one(
         {
             "_id": svc_id,
-            "slug": "nail-son-gel",
+            "id": "nail-son-gel",
             "category": "nail",
             "name": "Son gel",
             "aliases": [],
@@ -448,13 +447,17 @@ async def test_crash_recovery_resumes_when_marker_is_in_progress(test_db):
     res = await migrate(test_db, apply=True)
 
     assert res["resumed"] is True
-    assert res["services"] == 0
+    assert res["services"] == 1
     assert res["appointments"] == 1
     assert res["proposals"] == 1
     assert res["expired_pending"] == 1
     assert res["checkpoints_deleted"] == 1
     assert res["checkpoint_writes_deleted"] == 1
     assert res["unresolved"] == 0
+    assert res["dropped_legacy_index"] is True
+
+    migrated_svc = await test_db.services.find_one({"_id": svc_id})
+    assert "id" not in migrated_svc and "slug" not in migrated_svc
 
     migrated_appt = await test_db.appointments.find_one({"_id": appt["_id"]})
     assert migrated_appt["service_ids"] == [str(svc_id)]
@@ -467,8 +470,106 @@ async def test_crash_recovery_resumes_when_marker_is_in_progress(test_db):
     assert await test_db.checkpoint_writes.count_documents({}) == 0
 
     indexes = await test_db.services.index_information()
-    assert "uniq_service_slug" in indexes
+    assert "id_1" not in indexes
+    assert "uniq_service_slug" not in indexes
 
     marker = await test_db.migrations.find_one({"_id": MIGRATION_ID})
     assert marker["status"] == "completed"
     await verify_service_schema_migrated(test_db)
+
+
+@pytest.mark.asyncio
+async def test_strip_leftover_slugs_preserves_post_cutover_ephemeral_state(test_db):
+    now = _now()
+    await test_db.services.create_index(
+        "slug",
+        unique=True,
+        name="uniq_service_slug",
+        partialFilterExpression={"slug": {"$type": "string"}},
+    )
+    svc1_id = ObjectId()
+    svc2_id = ObjectId()
+    await test_db.services.insert_many(
+        [
+            {
+                "_id": svc1_id,
+                "slug": "nail-son-gel",
+                "category": "nail",
+                "name": "Sơn gel",
+                "aliases": [],
+                "price_min": 120_000,
+                "price_max": 180_000,
+                "duration_minutes": 45,
+                "active": True,
+                "created_at": now,
+                "updated_at": now,
+            },
+            {
+                "_id": svc2_id,
+                "slug": None,
+                "category": "toc",
+                "name": "Custom",
+                "aliases": [],
+                "price_min": 50_000,
+                "price_max": 100_000,
+                "duration_minutes": 30,
+                "active": True,
+                "created_at": now,
+                "updated_at": now,
+            },
+        ]
+    )
+    appt = _appointment([str(svc1_id)])
+    await test_db.appointments.insert_one(appt)
+    pending_prop = _proposal(
+        status="pending",
+        service_ids=[str(svc1_id)],
+        assembly_key="asm-active-1",
+        thread_id=str(ObjectId()),
+    )
+    await test_db.proposals.insert_one(pending_prop)
+    await test_db.checkpoints.insert_one({"thread_id": "active-t1"})
+    await test_db.checkpoint_writes.insert_one({"thread_id": "active-t1", "task_id": "w1"})
+
+    dry = await migrate(test_db, apply=False)
+    assert dry == {
+        "services": 2,
+        "appointments": 0,
+        "proposals": 0,
+        "expired_pending": 0,
+        "checkpoints_deleted": 0,
+        "checkpoint_writes_deleted": 0,
+        "unresolved": 0,
+        "dropped_legacy_index": True,
+        "resumed": False,
+    }
+
+    applied = await migrate(test_db, apply=True)
+    assert applied == dry
+
+    indexes = await test_db.services.index_information()
+    assert "uniq_service_slug" not in indexes
+    assert "active_1" in indexes
+    assert await test_db.services.count_documents({"slug": {"$exists": True}}) == 0
+
+    # Existing _ids, appointments, active pending proposals & checkpoints are untouched.
+    assert (await test_db.appointments.find_one({"_id": appt["_id"]}))["service_ids"] == [
+        str(svc1_id)
+    ]
+    assert (await test_db.proposals.find_one({"_id": pending_prop["_id"]}))["status"] == "pending"
+    assert await test_db.checkpoints.count_documents({}) == 1
+    assert await test_db.checkpoint_writes.count_documents({}) == 1
+
+    # Strictly idempotent on re-run.
+    noop = await migrate(test_db, apply=True)
+    assert noop == {
+        "services": 0,
+        "appointments": 0,
+        "proposals": 0,
+        "expired_pending": 0,
+        "checkpoints_deleted": 0,
+        "checkpoint_writes_deleted": 0,
+        "unresolved": 0,
+        "dropped_legacy_index": False,
+        "resumed": False,
+    }

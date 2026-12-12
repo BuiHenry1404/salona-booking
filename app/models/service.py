@@ -1,7 +1,7 @@
-from typing import Any, Literal, Optional
+from typing import Literal
 
 from bson import ObjectId
-from pydantic import Field, field_validator, model_validator
+from pydantic import Field, model_validator
 
 from app.core.slots import SLOT_MINUTES
 from app.models.base import BaseDocument
@@ -17,9 +17,8 @@ def canonical_service_id(sid: str) -> str:
 class Service(BaseDocument):
     """Một dòng trong danh mục dịch vụ. Khoá chính là `_id` (`ObjectId` từ
     `BaseDocument`) để Admin đổi tên / thêm / xoá mềm dịch vụ mà không vỡ
-    tham chiếu lịch cũ; `slug` tuỳ chọn chỉ dùng cho seed idempotent."""
+    tham chiếu lịch cũ."""
 
-    slug: Optional[str] = None
     category: ServiceCategory
     name: str
     aliases: list[str] = Field(default_factory=list)
@@ -27,14 +26,6 @@ class Service(BaseDocument):
     price_max: int
     duration_minutes: int
     active: bool = True
-
-    @field_validator("slug", mode="before")
-    @classmethod
-    def _normalize_slug(cls, v: Any) -> Any:
-        if isinstance(v, str):
-            stripped = v.strip()
-            return stripped or None
-        return v
 
     @model_validator(mode="after")
     def _validate_ranges(self) -> "Service":

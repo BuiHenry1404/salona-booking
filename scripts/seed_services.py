@@ -1,6 +1,6 @@
 """Nạp danh mục dịch vụ mock vào collection `services`. Chạy lại nhiều lần an
-toàn (upsert theo `slug`; mặc định chỉ chèn mới, truyền `--overwrite` để ghi
-đè thông tin từ JSON).
+toàn (upsert theo `(category, name)`; mặc định chỉ chèn mới, truyền
+`--overwrite` để ghi đè thông tin từ JSON).
 
     PYTHONPATH=. python scripts/seed_services.py [--overwrite]
 
