@@ -2,7 +2,7 @@ import pytest
 from langchain_core.messages import HumanMessage
 from langgraph.checkpoint.memory import InMemorySaver
 from langgraph.errors import is_invalid_resume
-from langgraph.graph import END, START, StateGraph
+from langgraph.graph import END, START, StateGraph, add_messages
 from langgraph.types import Command, interrupt
 from pydantic import TypeAdapter, ValidationError
 
@@ -73,7 +73,10 @@ def test_resume_schema():
         response = interrupt({"proposal_id": "proposal-1"}, response_schema=ProposalInterruptResume)
         handled_messages.append(response["client_message_id"])
         return {
-            "messages": [HumanMessage(response["message"], id=response["client_message_id"])],
+            "messages": add_messages(
+                state.get("messages", []),
+                [HumanMessage(response["message"], id=response["client_message_id"])],
+            ),
             "decision_status": "decided",
         }
 
