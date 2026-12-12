@@ -46,7 +46,7 @@
 
 - [ ] **Step 1: Write failing tests in `tests/test_service_catalog.py`**
 
-Update `test_search_table` (removing the legacy `"sơn móng tay" -> ["Sơn thường"]` row) and add `test_search_with_match_whole_word_diacritics_and_precedence`:
+Update `test_search_table` (changing `("sơn móng tay", ["Sơn thường"])` to `("sơn móng tay", [])` so `catalog.search()` explicitly pins the alias removal) and add `test_search_with_match_whole_word_diacritics_and_precedence`:
 
 ```python
 @pytest.mark.parametrize(
@@ -167,7 +167,7 @@ git commit -m "feat(catalog): replace substring search with 0-regex whole-word f
    - `service_query="massage chân"` -> `res_none["service_query_unmatched"] is True` (both multi-booking and solo-booking users).
    - `service_query="sơn gel"` -> `res["service_query_unmatched"] is False`.
    - `selected_service_id=<id>` (with or without `service_query`) or empty `service_query` -> `service_query_unmatched is False`.
-5. `tests/salon/booking/test_submit_proposal.py` — `test_check_4b_and_strict_grounding_rules`:
+5. `tests/salon/booking/test_submit_proposal.py` — extend `_svc_msg(..., purpose: str | None = None, question_fields: list[str] | None = None)` (stamping `"purpose"` only when `purpose is not None` so existing tests keep exercising legacy `purpose=None` artifacts) and add `test_check_4b_and_strict_grounding_rules`:
    - 1-hit `search_services` with `match_type="partial"` -> `propose_book(sids=[id])` refused with `unverified_service`.
    - Multi-hit `search_services` with `subagent_status="ok"` -> `propose_book(sids=[id])` refused with `unverified_service`.
    - `service_task(purpose="book")` returning `list_services` with `status="ok"` (0 grounded rows) -> `propose_book(sids=[])` refused with `service_needs_clarification` AND `artifact["question_fields"] == ["service"]`.
@@ -198,13 +198,13 @@ Expected: FAIL on the new assertions.
    - Add `"defender_for_ai"` to `KNOWN_FILTER_CATEGORIES`.
    - Add `purpose: str | None = None` keyword param to `run_subagent(...)`. When `purpose is not None`: append `f"Purpose: {purpose}"` to `base_parts` right before `f"Orchestrator request: {request}"`, and set `artifact["purpose"] = purpose`.
 4. `app/agents/salon/shared/artifacts.py`:
-   - Add `grounded_service_rows(artifact: dict) -> list[dict]` (0 regexes): skip non-dict / `error` / `stale` / non-success entries; return `[res["service"]]` for `get_service` with truthy `id`, and `[rows[0]]` for `search_services` ONLY when `len(rows) == 1` and `rows[0].get("id")` and `rows[0].get("match_type", "full") == "full"`.
+   - Add `grounded_service_rows(artifact: dict) -> list[dict]` (0 regexes): return `[]` immediately if `artifact.get("domain") != "service"`; skip non-dict / `error` / `stale` / non-success entries; return `[res["service"]]` for `get_service` with truthy `id`, and `[rows[0]]` for `search_services` ONLY when `len(rows) == 1` and `rows[0].get("id")` and `rows[0].get("match_type", "full") == "full"`.
 5. `app/agents/salon/booking/lifecycle.py`:
    - Refactor `_services_grounded` to use `grounded_service_rows(art)`.
    - Add optional `question_fields: Sequence[str] | None = None` to `_refusal(...)` (setting `artifact["question_fields"] = list(question_fields)` when provided).
-   - Add Check 4b right after `if sids:` for `kind in {"book", "move"} and not sids` per spec §4.3 (`want_purpose = "book" if kind == "book" else "change_service"`, `service_needs_clarification` with `question_fields=["service"]`, then raw `ToolMessage` scan -> `service_lookup_failed`).
+   - Add Check 4b right after `if sids:` for `kind in {"book", "move"} and not sids` per spec §4.3 (`want_purpose = "book" if kind == "book" else "change_service"`, `service_needs_clarification` with `question_fields=["service"]`, then raw `ToolMessage` scan checking `turn_id`, `domain == "service"`, `purpose == want_purpose`, `not msg.artifact.get("stale")`, and `msg.status == "error" or msg.artifact.get("error")` -> `service_lookup_failed`).
 6. `app/agents/salon/orchestrator/middleware/context.py`:
-   - Refactor `_render_recently_verified` `dom == "service"` branch to iterate `grounded_service_rows(art)`.
+   - Refactor `_render_recently_verified` `dom == "service"` branch to iterate `grounded_service_rows(art)` and key `seen_svcs` by `canonical_service_id(s["id"])` (preventing case-variant duplicates across turns).
 7. `app/agents/salon/orchestrator/verify.py`:
    - In `_fallback_hints_from_turn`: append `"service"` to `qfields` when `art.get("reason") == "service_needs_clarification"` (if not already present).
 
@@ -255,7 +255,7 @@ git commit -m "feat(salon): unify strict service grounding, add Check 4b guards,
    - `tests/salon/orchestrator/test_middleware.py` (line 534)
    - `tests/salon/turn/test_native_booking_flows.py` (lines 254, 307)
    - `tests/salon/turn/test_run.py` (`DYE_PRICE` -> `"inquiry"`, `DYE` -> `"book"`, `HAIR_LIST` -> `"inquiry"`, plus inline calls at lines 824, 901, 952, 1063).
-   - Add an end-to-end turn test in `tests/salon/turn/test_run.py` (`test_vague_nail_booking_blocked_by_check_4b_even_if_service_task_returns_ok`): customer says `"mai 10 giờ chị qua làm móng nhé"`, `service_task(..., purpose="book")` returns `list_services("nail")` with `status="ok"`, Orchestrator tries `propose_book(start_at=..., service_ids=[])` -> Check 4b refuses with `service_needs_clarification`, `no_proposal` holds, and `question_fields` contains `"service"`.
+   - Add an end-to-end turn test in `tests/salon/turn/test_run.py` (`test_vague_nail_booking_blocked_by_check_4b_even_if_service_task_returns_ok`): customer says `"mai 10 giờ chị qua làm móng nhé"`, `service_task(..., purpose="book")` returns `list_services("nail")` with `status="ok"`, Orchestrator tries `propose_book(start_at=..., service_ids=[])` -> Check 4b refuses with `service_needs_clarification`, `done["proposal"] is None` and 0 DB proposals exist, and inspecting the saved LangGraph checkpoint messages (`checkpoint.get_checkpointer().aget_tuple(...)`, matching `evals/runner.py:169-177`) confirms `"service"` is present in current-turn `artifact["question_fields"]`.
 
 - [ ] **Step 2: Run targeted tests to verify they fail**
 
@@ -265,6 +265,7 @@ Expected: FAIL (`bad_args` on `purpose`, prompt substring assertions fail).
 - [ ] **Step 3: Update orchestrator tools and the 3 prompts (pure English)**
 
 1. `app/agents/salon/orchestrator/tools.py`:
+   - Update module docstring on line 1 (`"Read-only domain specialist tools, direct propose_* tools, and address control."` — `service_task` now takes 2 required args).
    - Import `Literal` from `typing`.
    - Define `_SERVICE_REQUEST_DESCRIPTION` verbatim from spec §4.2.
    - Update `service_task` signature to accept `purpose: Annotated[Literal["book", "change_service", "inquiry"], Field(...)]` and forward `purpose=purpose` to `run_subagent(...)`.
@@ -349,6 +350,7 @@ Capture `{name: str(_id)}` from `salon_booking.services` before and after runnin
 - Exact same `{name: str(_id)}` mapping before and after (zero `_id` churn).
 - `"Sơn thường"` has `aliases == ["sơn móng thường"]`.
 - `"Úp móng / đắp bột"` includes `"úp móng"`, `"Cắt da, sửa móng"` includes `"cắt da"`, `"Hấp dầu, phục hồi"` includes `"phục hồi"`.
+- *(Note: `salon_booking_eval` does not need a manual seed sync because `evals/runner.py:reset_db` wipes and re-seeds `services` from `data/mock/services.json` before each eval scenario.)*
 
 - [ ] **Step 4: Re-run startup & checkpoint tests against synced `salon_booking`**
 
