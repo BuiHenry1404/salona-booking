@@ -156,7 +156,12 @@ def offered_tools(
 
 
 class ContextMiddleware(AgentMiddleware[SalonState, SalonContext]):
-    def __init__(self, db: AsyncIOMotorDatabase, holder: SnapshotHolder, store: Any = None) -> None:
+    def __init__(
+        self,
+        db: AsyncIOMotorDatabase,
+        holder: SnapshotHolder | None = None,
+        store: Any = None,
+    ) -> None:
         super().__init__()
         self.db = db
         self.holder = holder
@@ -169,9 +174,12 @@ class ContextMiddleware(AgentMiddleware[SalonState, SalonContext]):
     ) -> ModelResponse:
         state = request.state
         messages = list(request.messages)
-        snapshot = await self.holder.current()
-        memory_text = None
         context = request.runtime.context if request.runtime is not None else None
+        active_holder = (getattr(context, "holder", None) if context is not None else None) or self.holder
+        if active_holder is None:
+            raise ValueError("ContextMiddleware requires holder on SalonContext or constructor")
+        snapshot = await active_holder.current()
+        memory_text = None
         if self.store is not None:
             user_id = getattr(context, "user_id", None)
             if user_id:

@@ -70,16 +70,31 @@ def resolve_known_day(
 
 def make_orchestrator_tools(
     db: AsyncIOMotorDatabase,
-    user: User,
-    holder: SnapshotHolder,
+    user: User | None = None,
+    holder: SnapshotHolder | None = None,
 ) -> list[BaseTool]:
-    """Build per-turn Orchestrator tools with invariant JSON schemas."""
-    turn_lock = asyncio.Lock()
+    """Build Orchestrator tools with invariant JSON schemas (user/holder/lock resolve per turn via SalonContext)."""
+    fallback_lock = asyncio.Lock()
 
-    def _budget() -> list[BudgetMiddleware]:
+    def _user(runtime: ToolRuntime[SalonContext, SalonState]) -> User:
+        active = getattr(runtime.context, "user", None) or user
+        if active is None:
+            raise ValueError("Orchestrator tools require user on SalonContext or constructor")
+        return active
+
+    def _holder(runtime: ToolRuntime[SalonContext, SalonState]) -> SnapshotHolder:
+        active = getattr(runtime.context, "holder", None) or holder
+        if active is None:
+            raise ValueError("Orchestrator tools require holder on SalonContext or constructor")
+        return active
+
+    def _lock(runtime: ToolRuntime[SalonContext, SalonState]) -> asyncio.Lock:
+        return getattr(runtime.context, "turn_lock", None) or fallback_lock
+
+    def _budget(active_user: User) -> list[BudgetMiddleware]:
         # Lời gọi model của agent con cũng tính vào `orch_llm_calls_per_user_per_hour`
         # (spec §3.3); `run_subagent` đặt nó trong cùng, dưới retry.
-        return [BudgetMiddleware(db, str(user.id))]
+        return [BudgetMiddleware(db, str(active_user.id))]
 
     def _protect(runtime: ToolRuntime[SalonContext, SalonState]) -> None:
         if runtime.context.mark_protected is not None:
@@ -91,7 +106,8 @@ def make_orchestrator_tools(
         runtime: ToolRuntime[SalonContext, SalonState],
     ) -> ToolMessage:
         """Check availability, validate booking or move slots, resolve existing appointments, or list upcoming appointments."""
-        snapshot = await holder.current()
+        active_user = _user(runtime)
+        snapshot = await _holder(runtime).current()
         active_rev = (
             snapshot.retime_revision.to_context_dict()
             if snapshot.retime_revision is not None
@@ -108,8 +124,8 @@ def make_orchestrator_tools(
             request=request,
             runtime=runtime,
             db=db,
-            user=user,
-            middleware=_budget(),
+            user=active_user,
+            middleware=_budget(active_user),
             known_day=kd,
             snapshot=snapshot,
             retime_revision=active_rev,
@@ -128,13 +144,14 @@ def make_orchestrator_tools(
         runtime: ToolRuntime[SalonContext, SalonState],
     ) -> ToolMessage:
         """Look up active catalog services, price ranges in VND, and durations."""
+        active_user = _user(runtime)
         return await run_subagent(
             SERVICE,
             request=request,
             runtime=runtime,
             db=db,
-            user=user,
-            middleware=_budget(),
+            user=active_user,
+            middleware=_budget(active_user),
             purpose=purpose,
         )
 
@@ -144,14 +161,15 @@ def make_orchestrator_tools(
         runtime: ToolRuntime[SalonContext, SalonState],
     ) -> ToolMessage:
         """Read shop opening hours, closed days, or current busy status."""
+        active_user = _user(runtime)
         return await run_subagent(
             SHOP_INFO,
             request=request,
             runtime=runtime,
             db=db,
-            user=user,
-            middleware=_budget(),
-            snapshot=await holder.current(),
+            user=active_user,
+            middleware=_budget(active_user),
+            snapshot=await _holder(runtime).current(),
         )
 
     @tool
@@ -168,16 +186,16 @@ def make_orchestrator_tools(
         _protect(runtime)
         content, artifact = await submit_proposal(
             db=db,
-            user=user,
+            user=_user(runtime),
             thread_id=runtime.context.thread_id,
             turn_id=runtime.context.turn_id,
             asked_at=runtime.context.asked_at,
-            holder=holder,
+            holder=_holder(runtime),
             messages=runtime.state["messages"],
             kind="book",
             start_at=start_at,
             service_ids=service_ids,
-            lock=turn_lock,
+            lock=_lock(runtime),
         )
         return ToolMessage(
             content=json.dumps(content, ensure_ascii=False),
@@ -204,17 +222,17 @@ def make_orchestrator_tools(
         _protect(runtime)
         content, artifact = await submit_proposal(
             db=db,
-            user=user,
+            user=_user(runtime),
             thread_id=runtime.context.thread_id,
             turn_id=runtime.context.turn_id,
             asked_at=runtime.context.asked_at,
-            holder=holder,
+            holder=_holder(runtime),
             messages=runtime.state["messages"],
             kind="move",
             target_id=target_id,
             start_at=start_at,
             service_ids=service_ids,
-            lock=turn_lock,
+            lock=_lock(runtime),
         )
         return ToolMessage(
             content=json.dumps(content, ensure_ascii=False),
@@ -235,15 +253,15 @@ def make_orchestrator_tools(
         _protect(runtime)
         content, artifact = await submit_proposal(
             db=db,
-            user=user,
+            user=_user(runtime),
             thread_id=runtime.context.thread_id,
             turn_id=runtime.context.turn_id,
             asked_at=runtime.context.asked_at,
-            holder=holder,
+            holder=_holder(runtime),
             messages=runtime.state["messages"],
             kind="cancel",
             target_id=target_id,
-            lock=turn_lock,
+            lock=_lock(runtime),
         )
         return ToolMessage(
             content=json.dumps(content, ensure_ascii=False),
@@ -268,9 +286,11 @@ def make_orchestrator_tools(
         # object `holder` đang giữ — `load_snapshot` không đọc lại user (chỉ
         # nhận nó qua tham số), nên không sửa object này thì `mark_stale()`
         # vẫn dựng lại bối cảnh với `self_address` cũ.
-        await UserRepository(db).set_self_address(str(user.id), form)
-        user.self_address = form
-        holder.mark_stale()
+        active_user = _user(runtime)
+        active_holder = _holder(runtime)
+        await UserRepository(db).set_self_address(str(active_user.id), form)
+        active_user.self_address = form
+        active_holder.mark_stale()
         return Command(update={
             "messages": [ToolMessage(
                 content=json.dumps({"ok": True}),

@@ -75,7 +75,7 @@ def _bad_args(request: ToolCallRequest) -> bool:
 class ToolRulesMiddleware(AgentMiddleware[SalonState, Any]):
     """Deterministic code rules for all Orchestrator control-tool calls."""
 
-    def __init__(self, holder: SnapshotHolder) -> None:
+    def __init__(self, holder: SnapshotHolder | None = None) -> None:
         super().__init__()
         self.holder = holder
         self._cancel_gates: dict[frozenset[str], dict[str, Any]] = {}
@@ -140,6 +140,10 @@ class ToolRulesMiddleware(AgentMiddleware[SalonState, Any]):
 
         gate: dict[str, Any] | None = None
         if name in _PROPOSE_TOOLS:
+            ctx = request.runtime.context if request.runtime is not None else None
+            gates = getattr(ctx, "cancel_gates", None)
+            if not isinstance(gates, dict):
+                gates = self._cancel_gates
             ai_calls = None
             for m in reversed(request.state.get("messages", [])):
                 if isinstance(m, AIMessage) and any(c.get("id") == cid for c in (m.tool_calls or [])):
@@ -150,7 +154,7 @@ class ToolRulesMiddleware(AgentMiddleware[SalonState, Any]):
                 if cancels:
                     key = frozenset(c["id"] for c in ai_calls if c.get("id"))
                     if key:
-                        gate = self._cancel_gates.setdefault(
+                        gate = gates.setdefault(
                             key,
                             {"remaining": len(cancels), "event": asyncio.Event()},
                         )

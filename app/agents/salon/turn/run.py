@@ -20,7 +20,7 @@ from app.agents.salon.booking.queue import promote_next_requests
 from app.agents.salon.memory.long_term import consolidate_memory
 from app.agents.salon.memory.store import get_store
 from app.agents.salon.orchestrator.agent import recursion_limit
-from app.agents.salon.orchestrator.graph import build_salon_graph
+from app.agents.salon.orchestrator.graph import build_salon_graph, get_salon_graph  # noqa: F401
 from app.agents.salon.orchestrator.middleware.budget import LlmBudgetExceeded
 from app.agents.salon.orchestrator.middleware.turn_start import broken_message_ids
 from app.agents.salon.orchestrator.middleware.turns import BUTTON_MARK, has_calls
@@ -114,7 +114,8 @@ class _Turn:
         return SalonContext(user_id=str(self.user.id), turn_id=self.turn_id,
                             thread_id=self.thread_id, asked_at=self.asked_at,
                             question=question, preset=None,
-                            mark_protected=self.mark_protected)
+                            mark_protected=self.mark_protected,
+                            user=self.user, holder=self.holder)
 
 
 # ---------------------------------------------------------------------------
@@ -491,7 +492,7 @@ async def _open_gate(db, user, thread_id, day):
     if candidate is None or candidate.expires_at <= now:
         return result
     holder = SnapshotHolder(db, user, asked_at=now, thread_id=thread_id)
-    graph = build_salon_graph(db, user, holder)
+    graph = get_salon_graph(db)
     config = {"configurable": {"thread_id": thread_id}, "recursion_limit": recursion_limit(graph)}
     snapshot = await graph.aget_state(config)
     if not current_interrupt(snapshot):
@@ -502,7 +503,9 @@ async def _open_gate(db, user, thread_id, day):
             previous = await TurnLedger(db).reservation(previous_id)
             if previous and previous.get("dispatch_mode") and not previous.get("complete"):
                 return result
-        context = SalonContext(user_id, f"open-{thread_id}", thread_id, now, "", None)
+        context = SalonContext(
+            user_id, f"open-{thread_id}", thread_id, now, "", None, user=user, holder=holder,
+        )
         await graph.ainvoke({"prepare_only": True}, config, context=context)
         snapshot = await graph.aget_state(config)
     current, projection = await _live_projections(db, user, thread_id, snapshot)
@@ -600,7 +603,7 @@ async def _supersede(turn: _Turn, running: _Running, record: dict):
 def _build_turn(db, user, ledger, record, *, mark_protected: Callable[[], None] | None = None):
     turn_id, thread_id, asked_at = record["turn_id"], record["thread_id"], record["asked_at"]
     holder = SnapshotHolder(db, user, asked_at=asked_at, thread_id=thread_id, turn_id=turn_id)
-    agent = build_salon_graph(db, user, holder)
+    agent = get_salon_graph(db)
     metadata = get_trace_metadata(user_id=str(user.id), conversation_id=thread_id)
     return _Turn(db, user, turn_id, thread_id, asked_at, record["kind"], ledger, holder, agent, {
         "configurable": {"thread_id": thread_id}, "recursion_limit": recursion_limit(agent),

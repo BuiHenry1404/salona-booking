@@ -1157,3 +1157,55 @@ async def test_legacy_checkpoint_with_removed_booking_keys_runs_cleanly(test_db,
         state = await graph2.ainvoke({}, CONFIG, context=ctx2)
         assert state["messages"][-1].text == "Dạ vâng ạ."
         assert "booking_intent" not in state and "retime_revision" not in state
+
+
+async def test_get_salon_graph_reuses_compiled_instance_and_isolates_customers(test_db, harness):
+    from app.agents.salon.orchestrator.graph import get_salon_graph
+
+    user_a, model, _ = harness
+    user_b = await a_user(test_db, phone="0987654321", name="Chú Hùng")
+    g1 = get_salon_graph(test_db)
+    g2 = get_salon_graph(test_db)
+    assert g1 is g2
+
+    model.replies.extend([AIMessage("Dạ em chào chị Lan ạ."), AIMessage("Dạ em chào chú Hùng ạ.")])
+    ledger = TurnLedger(test_db)
+    at = now_utc() + timedelta(seconds=1)
+    for idx, (cust, tid, thread) in enumerate([(user_a, "t-cache-a", "th-a"), (user_b, "t-cache-b", "th-b")]):
+        await ledger.start(turn_id=tid, user_id=str(cust.id), thread_id=thread, asked_at=at, kind="typed")
+        holder = SnapshotHolder(test_db, cust, asked_at=at, thread_id=thread, turn_id=tid)
+        ctx = SalonContext(str(cust.id), tid, thread, at, "Chào em", None, user=cust, holder=holder)
+        await g1.ainvoke({}, {"configurable": {"thread_id": thread}}, context=ctx)
+        assert len(model.calls) == idx + 1
+
+    assert "Address: chị Lan" in model.calls[0][1].content
+    assert "Address: chú Hùng" in model.calls[1][1].content
+    assert await test_db.rate_limits.count_documents({"key": f"llm:user:{user_a.id}"}) == 1
+    assert await test_db.rate_limits.count_documents({"key": f"llm:user:{user_b.id}"}) == 1
+
+
+async def test_get_salon_graph_rebuilds_when_wiring_or_settings_change(test_db, harness, monkeypatch):
+    from langgraph.checkpoint.memory import InMemorySaver
+
+    from app.agents.salon.orchestrator.graph import get_salon_graph, reset_salon_graph
+    from app.core.config import settings
+
+    _, _, _ = harness
+    g1 = get_salon_graph(test_db)
+    assert get_salon_graph(test_db) is g1
+
+    monkeypatch.setattr(settings, "salon_model_calls_per_turn", settings.salon_model_calls_per_turn + 1)
+    g2 = get_salon_graph(test_db)
+    assert g2 is not g1
+
+    checkpoint.set_checkpointer(InMemorySaver())
+    g3 = get_salon_graph(test_db)
+    assert g3 is not g2
+
+    monkeypatch.setattr(agent, "build_chat_model", lambda **kwargs: recorder([]))
+    g4 = get_salon_graph(test_db)
+    assert g4 is not g3
+
+    reset_salon_graph()
+    g5 = get_salon_graph(test_db)
+    assert g5 is not g4

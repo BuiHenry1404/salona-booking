@@ -80,10 +80,13 @@ def memory_checkpointer():
     from langgraph.checkpoint.memory import InMemorySaver
 
     from app.agents import checkpoint
+    from app.agents.salon.orchestrator.graph import reset_salon_graph
     previous = checkpoint._checkpointer
     saver = InMemorySaver()
     checkpoint.set_checkpointer(saver)
+    reset_salon_graph()
     yield saver
+    reset_salon_graph()
     checkpoint.set_checkpointer(previous)
 
 

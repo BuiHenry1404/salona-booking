@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
+from dataclasses import dataclass
+from typing import Any
 
 from langchain_core.messages import AIMessage, HumanMessage
 from langchain_core.runnables import RunnableConfig
@@ -67,16 +69,33 @@ def approval_gate(state: SalonGraphState, runtime: Runtime[SalonContext]):
     return {"resume_request": response, "resume_turn_id": runtime.context.turn_id}
 
 
-def build_salon_graph(db: AsyncIOMotorDatabase, user: User, holder: SnapshotHolder) -> CompiledStateGraph:
+def build_salon_graph(
+    db: AsyncIOMotorDatabase,
+    user: User | None = None,
+    holder: SnapshotHolder | None = None,
+) -> CompiledStateGraph:
     proposals = ProposalService(db)
     ledger = TurnLedger(db)
 
+    def _user(ctx: SalonContext) -> User:
+        active = ctx.user or user
+        if active is None:
+            raise ValueError("SalonGraph requires user on SalonContext or constructor")
+        return active
+
+    def _holder(ctx: SalonContext) -> SnapshotHolder:
+        active = ctx.holder or holder
+        if active is None:
+            raise ValueError("SalonGraph requires holder on SalonContext or constructor")
+        return active
+
     async def turn_entry(state: SalonGraphState, runtime: Runtime[SalonContext], config: RunnableConfig):
         ctx = runtime.context
-        if ctx.user_id != str(user.id) or ctx.thread_id != config["configurable"]["thread_id"]:
+        active_user = _user(ctx)
+        if ctx.user_id != str(active_user.id) or ctx.thread_id != config["configurable"]["thread_id"]:
             raise ValueError("customer context mismatch")
         if state.get("prepare_only", False):
-            live = await proposals.get_live_pending(user, thread_id=ctx.thread_id)
+            live = await proposals.get_live_pending(active_user, thread_id=ctx.thread_id)
             return {
                 "prepare_only": False,
                 "prepared_turn_id": ctx.turn_id,
@@ -102,7 +121,7 @@ def build_salon_graph(db: AsyncIOMotorDatabase, user: User, holder: SnapshotHold
         dropped_retime_proposal_ids: list[str] = []
         if not button:
             drops = await proposals.expire_and_collect_unreported_drops(
-                user, thread_id=ctx.thread_id, now=ctx.asked_at,
+                active_user, thread_id=ctx.thread_id, now=ctx.asked_at,
             )
             needed_sids: set[str] = set()
             retime_item_groups: list[tuple[str, list[dict]]] = []
@@ -120,7 +139,7 @@ def build_salon_graph(db: AsyncIOMotorDatabase, user: User, holder: SnapshotHold
 
             found_svcs = await ServiceCatalogService(db).find_by_ids(list(needed_sids)) if needed_sids else {}
             catalog_names = {sid: svc.name for sid, svc in found_svcs.items()}
-            addr = address_phrase(user)
+            addr = address_phrase(active_user)
             for prop_id, items in retime_item_groups:
                 msg = format_expired_drop_notice(items, address=addr, catalog_names=catalog_names)
                 if msg:
@@ -157,6 +176,8 @@ def build_salon_graph(db: AsyncIOMotorDatabase, user: User, holder: SnapshotHold
 
     async def decision(state: SalonGraphState, runtime: Runtime[SalonContext]):
         ctx = runtime.context
+        active_user = _user(ctx)
+        active_holder = _holder(ctx)
         action = state["decision_action"]
         target = state["decision_target"]
         record = await ledger.decision_for_turn(user_id=ctx.user_id, thread_id=ctx.thread_id, turn_id=ctx.turn_id)
@@ -167,16 +188,16 @@ def build_salon_graph(db: AsyncIOMotorDatabase, user: User, holder: SnapshotHold
 
         if record is not None:
             if record.decision.proposal_id == target and record.decision.outcome != "not_approvable":
-                proposal = await proposals.get(user, record.decision.proposal_id, thread_id=ctx.thread_id)
+                proposal = await proposals.get(active_user, record.decision.proposal_id, thread_id=ctx.thread_id)
                 if proposal is not None:
                     promo = await promote_next_requests(
                         db,
-                        user,
+                        active_user,
                         thread_id=ctx.thread_id,
                         proposal=proposal,
                         outcome=record.decision,
                         asked_at=ctx.asked_at,
-                        holder=holder,
+                        holder=active_holder,
                         ledger=ledger,
                         turn_id=ctx.turn_id,
                     )
@@ -188,12 +209,12 @@ def build_salon_graph(db: AsyncIOMotorDatabase, user: User, holder: SnapshotHold
         else:
             res = await decide_and_advance(
                 db,
-                user,
+                active_user,
                 proposal_id=target,
                 label="change" if action == "change_time" else action,
                 change="time" if action == "change_time" else None,
                 thread_id=ctx.thread_id,
-                holder=holder,
+                holder=active_holder,
                 asked_at=ctx.asked_at,
                 ledger=ledger,
                 turn_id=ctx.turn_id,
@@ -202,7 +223,7 @@ def build_salon_graph(db: AsyncIOMotorDatabase, user: User, holder: SnapshotHold
             outcome = res.outcome
             decision_route = END if res.status == "stale" else "prepare_approval"
 
-        snapshot = await holder.current()
+        snapshot = await active_holder.current()
         address = snapshot.customer.address_phrase
         if decision_status == "invalid_action":
             reply = "Đề xuất hủy lịch chỉ có thể xác nhận hoặc từ chối."
@@ -225,7 +246,7 @@ def build_salon_graph(db: AsyncIOMotorDatabase, user: User, holder: SnapshotHold
 
     async def prepare_approval(state: SalonGraphState, runtime: Runtime[SalonContext]) -> dict:
         ctx = runtime.context
-        proposal = await proposals.get_live_pending(user, thread_id=ctx.thread_id)
+        proposal = await proposals.get_live_pending(_user(ctx), thread_id=ctx.thread_id)
         if proposal is None:
             return {
                 "proposal_interrupt_payload": None,
@@ -264,3 +285,62 @@ def build_salon_graph(db: AsyncIOMotorDatabase, user: User, holder: SnapshotHold
                                 state.get("proposal_interrupt_payload") else END, ["approval_gate", END])
     graph.add_edge("approval_gate", "turn_entry")
     return graph.compile(checkpointer=get_checkpointer(), name="SalonGraph")
+
+
+@dataclass
+class _GraphCacheEntry:
+    db: AsyncIOMotorDatabase
+    checkpointer: Any
+    store: Any
+    agent_model_builder: Any
+    summary_model_builder: Any
+    limits: tuple[int, int, int, int]
+    graph: CompiledStateGraph
+
+
+_CACHED_GRAPH: _GraphCacheEntry | None = None
+
+
+def get_salon_graph(db: AsyncIOMotorDatabase) -> CompiledStateGraph:
+    """Return the process-cached compiled SalonGraph (auto-rebuilds if wiring or settings change)."""
+    global _CACHED_GRAPH
+    from app.agents.salon.memory.store import get_store
+    from app.agents.salon.orchestrator import agent as agent_module
+    from app.agents.salon.orchestrator import middleware as middleware_pkg
+
+    cp = get_checkpointer()
+    st = get_store()
+    limits = (
+        settings.salon_model_calls_per_turn,
+        settings.salon_tool_calls_per_turn,
+        settings.salon_summary_trigger_tokens,
+        settings.salon_summary_keep_messages,
+    )
+    entry = _CACHED_GRAPH
+    if (
+        entry is not None
+        and entry.db is db
+        and entry.checkpointer is cp
+        and entry.store is st
+        and entry.agent_model_builder is agent_module.build_chat_model
+        and entry.summary_model_builder is middleware_pkg.build_chat_model
+        and entry.limits == limits
+    ):
+        return entry.graph
+    compiled = build_salon_graph(db)
+    _CACHED_GRAPH = _GraphCacheEntry(
+        db=db,
+        checkpointer=cp,
+        store=st,
+        agent_model_builder=agent_module.build_chat_model,
+        summary_model_builder=middleware_pkg.build_chat_model,
+        limits=limits,
+        graph=compiled,
+    )
+    return compiled
+
+
+def reset_salon_graph() -> None:
+    """Clear the cached compiled SalonGraph (for lifespan shutdown and test isolation)."""
+    global _CACHED_GRAPH
+    _CACHED_GRAPH = None

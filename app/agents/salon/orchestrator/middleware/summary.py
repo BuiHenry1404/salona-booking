@@ -24,7 +24,7 @@ def _checked_summary(message):
 
 
 class HistorySummaryMiddleware(SummarizationMiddleware[SalonContext]):
-    def __init__(self, *, db, holder, **kwargs):
+    def __init__(self, *, db, holder=None, **kwargs):
         super().__init__(**kwargs)
         self.db = db
         self.holder = holder
@@ -51,7 +51,8 @@ class HistorySummaryMiddleware(SummarizationMiddleware[SalonContext]):
                 "retried": False,
             },
         )
-        text = await code_fallback_reply(self.db, self.holder, state, runtime.context)
+        active_holder = runtime.context.holder or self.holder
+        text = await code_fallback_reply(self.db, active_holder, state, runtime.context)
         return {
             "messages": [AIMessage(content=text, id=f"reply-{runtime.context.turn_id}", additional_kwargs={"salon_source": "code"})],
             "jump_to": "end",

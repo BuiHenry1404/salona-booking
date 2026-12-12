@@ -59,24 +59,27 @@ async def consume_llm_budget(db: AsyncIOMotorDatabase, user_id: str) -> None:
 
 
 class BudgetMiddleware(AgentMiddleware[Any, Any]):
-    def __init__(self, db: AsyncIOMotorDatabase, user_id: str) -> None:
+    def __init__(self, db: AsyncIOMotorDatabase, user_id: str | None = None) -> None:
         super().__init__()
         self.db = db
         self.rate_limit = RateLimitService(db)
         self.user_id = user_id
-        self.key = LLM_KEY.format(user_id=user_id)
+        self.key = LLM_KEY.format(user_id=user_id) if user_id else None
 
     async def awrap_model_call(
         self, request: ModelRequest,
         handler: Callable[[ModelRequest], Awaitable[ModelResponse]],
     ) -> ModelResponse:
+        context = request.runtime.context if request.runtime is not None else None
+        uid = self.user_id or (getattr(context, "user_id", None) if context is not None else None)
+        if not uid:
+            raise ValueError("BudgetMiddleware requires user_id on constructor or SalonContext")
         try:
-            await consume_llm_budget(self.db, self.user_id)
+            await consume_llm_budget(self.db, uid)
         except LlmBudgetExceeded:
             # Agent con không có context của lượt — log những gì có.
-            context = request.runtime.context if request.runtime is not None else None
             logger.warning("llm_budget_exceeded", extra={
-                "user_id": self.user_id, "turn_id": getattr(context, "turn_id", None),
+                "user_id": uid, "turn_id": getattr(context, "turn_id", None),
                 "thread_id": getattr(context, "thread_id", None),
             })
             raise

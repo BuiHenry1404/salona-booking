@@ -61,11 +61,11 @@ __all__ = [
 
 def orchestrator_middleware(
     db: AsyncIOMotorDatabase,
-    user: User,
-    holder: SnapshotHolder,
-    store: Any,
+    user: User | None = None,
+    holder: SnapshotHolder | None = None,
+    store: Any = None,
 ) -> list[AgentMiddleware]:
-    """Orchestrator middleware stack for one turn, outer -> inner."""
+    """Orchestrator middleware stack (stateless across turns when user/holder come from SalonContext)."""
     return [
         TurnStartMiddleware(),
         # Model nén nhỏ, tag riêng, không stream. Lời gọi này đi thẳng, không qua
@@ -94,5 +94,5 @@ def orchestrator_middleware(
         ModelCallLimitMiddleware(run_limit=settings.salon_model_calls_per_turn, exit_behavior="error"),
         DomainToolCallLimitMiddleware(run_limit=settings.salon_tool_calls_per_turn, exit_behavior="error"),
         # Trong cùng: mỗi lần thử lại cũng được đếm.
-        BudgetMiddleware(db, str(user.id)),
+        BudgetMiddleware(db, str(user.id) if user is not None else None),
     ]

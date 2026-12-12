@@ -161,6 +161,9 @@ async def lifespan(app: FastAPI):
         await app.state.socketio_service.sio.shutdown()
         logger.info("Socket.IO connections closed")
 
+    from app.agents.salon.orchestrator.graph import reset_salon_graph
+    reset_salon_graph()
+
     if getattr(app.state, 'memory_store', None) is not None:
         from app.agents.salon.memory.store import set_store
         set_store(None)

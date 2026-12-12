@@ -18,10 +18,10 @@ from app.models.user import User
 
 def build_orchestrator(
     db: AsyncIOMotorDatabase,
-    user: User,
-    holder: SnapshotHolder,
+    user: User | None = None,
+    holder: SnapshotHolder | None = None,
 ) -> CompiledStateGraph:
-    """Build the plain-text Orchestrator agent for one turn (`streaming=False`, `max_retries=0`)."""
+    """Build the plain-text Orchestrator agent (`streaming=False`, `max_retries=0`)."""
     store = get_store()
     return create_agent(
         model=build_chat_model(

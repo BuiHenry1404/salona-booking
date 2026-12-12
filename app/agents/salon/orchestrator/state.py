@@ -1,7 +1,8 @@
 """Checkpointed per-turn controls and per-invocation salon context."""
-from dataclasses import dataclass
+import asyncio
+from dataclasses import dataclass, field
 from datetime import datetime
-from typing import Callable, Literal, Optional
+from typing import Any, Callable, Literal, Optional
 
 from langchain.agents import AgentState
 from typing_extensions import NotRequired
@@ -13,7 +14,9 @@ from app.agents.salon.booking.contracts import (
     EntryRoute,
     VerifyRoute,
 )
+from app.agents.salon.shared.context import SnapshotHolder
 from app.agents.salon.shared.schemas import PendingOutcome
+from app.models.user import User
 
 
 class SalonState(AgentState[dict]):
@@ -41,6 +44,10 @@ class SalonContext:
     question: str                    # what the customer typed; "" on a button press
     preset: Optional[PendingOutcome]  # the button's decision; None when the customer typed
     mark_protected: Optional[Callable[[], None]] = None
+    user: Optional[User] = None
+    holder: Optional[SnapshotHolder] = None
+    turn_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+    cancel_gates: dict[frozenset[str], dict[str, Any]] = field(default_factory=dict)
 
 
 class SalonGraphState(SalonState):

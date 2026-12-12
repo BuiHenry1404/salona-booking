@@ -39,12 +39,13 @@ def _log_model_filtered(info: ContentFilterInfo) -> None:
 
 
 class ContentFilterMiddleware(AgentMiddleware[SalonState, SalonContext]):
-    def __init__(self, db: AsyncIOMotorDatabase, holder: SnapshotHolder) -> None:
+    def __init__(self, db: AsyncIOMotorDatabase, holder: SnapshotHolder | None = None) -> None:
         self.db = db
         self.holder = holder
 
     async def _fallback_end(self, state: SalonState, runtime: Runtime[SalonContext], *, replace_id: str | None = None) -> dict:
-        text = await code_fallback_reply(self.db, self.holder, state, runtime.context)
+        active_holder = runtime.context.holder or self.holder
+        text = await code_fallback_reply(self.db, active_holder, state, runtime.context)
         msg_id = replace_id or f"reply-{runtime.context.turn_id}"
         return {
             "messages": [AIMessage(content=text, id=msg_id, additional_kwargs={"salon_source": "code"})],

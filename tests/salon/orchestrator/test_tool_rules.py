@@ -357,17 +357,18 @@ async def test_cancel_first_gate_orders_cancel_before_move_and_releases_on_refus
     ]
     state = {"messages": [HumanMessage("Hủy A rồi dời B"), AIMessage(content="", tool_calls=ai_calls)]}
     asked_at = now_utc()
+    ctx_1 = _context(user, asked_at=asked_at)
     req_move = ToolCallRequest(
         tool_call=ai_calls[0],
         tool=tools["propose_move"],
         state=state,
-        runtime=ToolRuntime(state=state, context=_context(user, asked_at=asked_at), config={}, stream_writer=lambda _: None, tool_call_id=move_id, store=None),
+        runtime=ToolRuntime(state=state, context=ctx_1, config={}, stream_writer=lambda _: None, tool_call_id=move_id, store=None),
     )
     req_cancel = ToolCallRequest(
         tool_call=ai_calls[1],
         tool=tools["propose_cancel"],
         state=state,
-        runtime=ToolRuntime(state=state, context=_context(user, asked_at=asked_at), config={}, stream_writer=lambda _: None, tool_call_id=cancel_id, store=None),
+        runtime=ToolRuntime(state=state, context=ctx_1, config={}, stream_writer=lambda _: None, tool_call_id=cancel_id, store=None),
     )
 
     order: list[str] = []
@@ -379,9 +380,12 @@ async def test_cancel_first_gate_orders_cancel_before_move_and_releases_on_refus
         order.append(f"end:{req.tool_call['name']}")
         return ToolMessage(content="ran", name=req.tool_call["name"], tool_call_id=req.tool_call["id"])
 
-    await asyncio.gather(
-        mw.awrap_tool_call(req_move, recording_handler),
-        mw.awrap_tool_call(req_cancel, recording_handler),
+    await asyncio.wait_for(
+        asyncio.gather(
+            mw.awrap_tool_call(req_move, recording_handler),
+            mw.awrap_tool_call(req_cancel, recording_handler),
+        ),
+        timeout=1.0,
     )
     assert order == [
         "start:propose_cancel",
@@ -397,17 +401,18 @@ async def test_cancel_first_gate_orders_cancel_before_move_and_releases_on_refus
         {"name": "propose_cancel", "args": {}, "id": bad_cancel_id, "type": "tool_call"},
     ]
     state_2 = {"messages": [HumanMessage("Hủy A rồi dời B"), AIMessage(content="", tool_calls=ai_calls_2)]}
+    ctx_2 = _context(user, asked_at=asked_at)
     req_move_2 = ToolCallRequest(
         tool_call=ai_calls_2[0],
         tool=tools["propose_move"],
         state=state_2,
-        runtime=ToolRuntime(state=state_2, context=_context(user, asked_at=asked_at), config={}, stream_writer=lambda _: None, tool_call_id=bad_move_id, store=None),
+        runtime=ToolRuntime(state=state_2, context=ctx_2, config={}, stream_writer=lambda _: None, tool_call_id=bad_move_id, store=None),
     )
     req_cancel_2 = ToolCallRequest(
         tool_call=ai_calls_2[1],
         tool=tools["propose_cancel"],
         state=state_2,
-        runtime=ToolRuntime(state=state_2, context=_context(user, asked_at=asked_at), config={}, stream_writer=lambda _: None, tool_call_id=bad_cancel_id, store=None),
+        runtime=ToolRuntime(state=state_2, context=ctx_2, config={}, stream_writer=lambda _: None, tool_call_id=bad_cancel_id, store=None),
     )
     res_move, res_cancel = await asyncio.wait_for(
         asyncio.gather(

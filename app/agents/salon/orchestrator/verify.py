@@ -487,8 +487,8 @@ async def code_fallback_reply(
 
 def build_verify_reply_node(
     db: AsyncIOMotorDatabase,
-    user: User,
-    holder: SnapshotHolder,
+    user: User | None = None,
+    holder: SnapshotHolder | None = None,
     *,
     verifier_model=None,
 ):
@@ -496,6 +496,9 @@ def build_verify_reply_node(
 
     async def verify_reply(state: SalonGraphState, runtime: Runtime[SalonContext]) -> dict[str, Any]:
         ctx = runtime.context
+        active_holder = ctx.holder or holder
+        if active_holder is None:
+            raise ValueError("verify_reply requires holder on SalonContext or constructor")
         messages = list(state.get("messages", []))
         last = messages[-1] if messages else None
 
@@ -572,7 +575,7 @@ def build_verify_reply_node(
                     "verify_route": "retry",
                 }
 
-            fallback = await code_fallback_reply(db, holder, state, ctx)
+            fallback = await code_fallback_reply(db, active_holder, state, ctx)
             cleaned = _clean_turn_messages(messages, drop_draft=True, drop_hints=True)
             return {
                 "messages": [
@@ -583,7 +586,7 @@ def build_verify_reply_node(
             }
 
         # Pass: strip any VERIFY_HINT_MARK and append dropped / Option B notices if any
-        snapshot = await holder.current()
+        snapshot = await active_holder.current()
         notices = list(state.get("dropped_notices") or [])
         opt_b = evaluate_option_b_drop_notice(
             retime_rev,
