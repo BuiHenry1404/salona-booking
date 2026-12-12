@@ -64,6 +64,12 @@ class ServiceCatalogService:
     async def get_by_name(self, name: str) -> Optional[Service]:
         return await self.repo.find_by_name(name)
 
+    async def find_by_ids(self, ids: Sequence[str]) -> dict[str, Service]:
+        """Fail-soft lookup by canonical service ids; missing ids are omitted."""
+        if not ids:
+            return {}
+        return await self.repo.find_by_ids(ids)
+
     async def get_many(
         self, ids: Sequence[str], *, active_only: bool = False
     ) -> list[Service]:

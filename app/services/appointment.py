@@ -192,6 +192,10 @@ class AppointmentService:
         if not fits_before_closing(await self.shop.read_current_hours(session=session), start, settings.booking_slot_minutes):
             raise OutsideShopHoursError()
 
+    async def get_by_id(self, appointment_id: str, *, session=None) -> Optional[Appointment]:
+        """Read an appointment by id without ownership enforcement."""
+        return await self.repo.get_by_id(appointment_id, session=session)
+
     async def own_booked(self, user: User, appointment_id: str, *, session=None) -> Appointment:
         """Lịch còn hiệu lực của chính khách (admin thì của ai cũng được)."""
         appt = await self.repo.get_by_id(appointment_id, session=session)

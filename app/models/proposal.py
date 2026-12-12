@@ -1,3 +1,4 @@
+from copy import deepcopy
 from datetime import datetime, timezone
 from typing import Any, List, Literal, Optional
 
@@ -32,8 +33,53 @@ class AssemblyRecovery(BaseModel):
 
     request: dict
     commit_turn_id: str | None = None
+    # Legacy field kept optional for backward-compatible reads of historical Mongo documents.
     previous_digest: str | None = None
     dropped_reported: bool = False
+
+
+class RetimeMoment(BaseModel):
+    iso: str
+    spoken: str
+
+
+class RetimeRevisionDoc(BaseModel):
+    """Active 'change_time' / 'slot_taken' re-time context (30-min TTL) stored
+    atomically on the closed Proposal document in MongoDB."""
+
+    kind: Literal["book", "move"]
+    day: str
+    day_spoken: str
+    service_ids: list[str] = Field(default_factory=list)
+    target_id: Optional[str] = None
+    previous_at: Optional[RetimeMoment] = None
+    next_requests: list[dict] = Field(default_factory=list)
+    source_proposal_id: str
+    expires_at: datetime
+    consumed_at: Optional[datetime] = None
+    consumed_by_turn_id: Optional[str] = None
+    dropped_reported: bool = False
+
+    @field_validator("expires_at", "consumed_at", mode="after")
+    @classmethod
+    def _ensure_retime_tz(cls, v: Optional[datetime]) -> Optional[datetime]:
+        if v is not None and v.tzinfo is None:
+            return v.replace(tzinfo=timezone.utc)
+        return v
+
+    def to_context_dict(self) -> dict:
+        """Plain-dict projection matching the RetimeRevision contract."""
+        return {
+            "kind": self.kind,
+            "day": self.day,
+            "day_spoken": self.day_spoken,
+            "service_ids": list(self.service_ids),
+            "target_id": self.target_id,
+            "previous_at": self.previous_at.model_dump() if self.previous_at else None,
+            "next_requests": deepcopy(self.next_requests),
+            "source_proposal_id": self.source_proposal_id,
+            "expires_at": self.expires_at.isoformat(),
+        }
 
 
 class Proposal(BaseDocument):
@@ -64,6 +110,7 @@ class Proposal(BaseDocument):
     approved_at: Optional[datetime] = None
     result_appointment_id: Optional[str] = None
     error: Optional[str] = None
+    retime_revision: Optional[RetimeRevisionDoc] = None
 
     @field_validator("start_at", "expires_at", "approving_at", "approved_at", mode="before")
     @classmethod

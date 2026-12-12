@@ -73,6 +73,9 @@ PROPOSAL_INDEXES = (
                partialFilterExpression={"assembly_key": {"$type": "string"}}),
     IndexModel([("user_id", 1), ("thread_id", 1)], unique=True, name="uniq_pending_proposal_per_thread",
                partialFilterExpression={"status": "pending", "thread_id": {"$type": "string"}}),
+    IndexModel([("user_id", 1), ("thread_id", 1), ("created_at", -1), ("_id", -1)],
+               name="idx_proposal_thread_retime",
+               partialFilterExpression={"retime_revision.expires_at": {"$type": "date"}}),
 )
 
 
