@@ -50,16 +50,16 @@ def future_local(h, mi=0):
 
 
 async def test_new_appointment_message_has_services_and_end_time(test_db, telegram):
-    await ServiceCatalogService(test_db).upsert_many([
+    ids = await ServiceCatalogService(test_db).upsert_many([
         Service(
-            id="toc-nhuom", category="toc", name="Nhuộm",
+            slug="toc-nhuom", category="toc", name="Nhuộm",
             aliases=["nhuộm tóc"], price_min=350000, price_max=700000,
             duration_minutes=120,
         ),
-    ])
+    ], overwrite=True)
 
     await AppointmentService(test_db).create(
-        make_user(), future_local(9), note="làm tóc", service_ids=["toc-nhuom"],
+        make_user(), future_local(9), note="làm tóc", service_ids=[ids["toc-nhuom"]],
     )
 
     text = telegram.sent[0]["text"]
