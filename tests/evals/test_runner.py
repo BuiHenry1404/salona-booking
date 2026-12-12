@@ -5,8 +5,8 @@ from datetime import datetime, timedelta
 import pytest
 from bson import ObjectId
 
+from app.agents.salon.shared.ledger import LEDGER_COLLECTION
 from app.agents.salon.turn.events import AgentEvent
-from app.agents.salon.turn.ledger import LEDGER_COLLECTION
 from app.agents.salon.turn.run import ResumeAction
 from app.core.clock import TZ, now_utc, to_local
 from evals.runner import reset_db, run_scenario

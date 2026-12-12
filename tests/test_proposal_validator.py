@@ -3,7 +3,7 @@ from copy import deepcopy
 import pytest
 from bson import ObjectId
 
-from app.agents.salon.booking.controller import BookingIntentController
+from app.agents.salon.booking.queue import missing_fields
 from app.core.errors import OutsideShopHoursError
 from app.core.vi_format import format_vi_datetime
 from app.services.appointment import AppointmentService
@@ -78,11 +78,9 @@ async def test_invalid_fields_union(test_db):
     result = await validate(test_db, user, intent)
     assert set(result["invalid_fields"]) == {"held", "target_id", "service_ids"}
     assert result["invalid_service_ids"] == [ids["Sơn gel"], missing_id]
+    assert result["retained_service_ids"] == [ids["Nhuộm"]]
     assert result["nearest"] == [moment(future_local(13)), moment(future_local(15)),
                                  moment(future_local(12, 45))]
-    updated = BookingIntentController.apply_invalidations(intent, result)
-    assert updated == {**intent, "target_id": None, "previous_at": None, "held": None,
-                       "service_ids": [ids["Nhuộm"]], "asks": ["which_appointment", "time"]}
     assert intent["held"] and intent["target_id"] and len(intent["service_ids"]) == 3
 
 
@@ -121,10 +119,9 @@ async def test_invalid_kept_service_requires_replacement(test_db):
     intent = request("move", target=target)
     result = await validate(test_db, user, intent)
     assert result["invalid_service_ids"] == [ids["Nhuộm"]]
-    updated = BookingIntentController.apply_invalidations(intent, result)
-    assert updated["asks"] == BookingIntentController.missing(updated) == ["service"]
-    repaired = {**updated, "service_ids": [ids["Sơn gel"]], "asks": []}
-    assert BookingIntentController.missing(repaired) == []
+    assert result["retained_service_ids"] == []
+    repaired = {**intent, "service_ids": [ids["Sơn gel"]], "asks": []}
+    assert missing_fields(repaired) == []
     assert (await validate(test_db, user, repaired))["duration_minutes"] == 45
 
 
@@ -192,7 +189,7 @@ async def test_move_retains_active_inherited_services(test_db):
     intent = request("move", target=target)
     invalid = await validate(test_db, user, intent)
     assert invalid["invalid_service_ids"] == [ids["Nhuộm"]]
-    updated = BookingIntentController.apply_invalidations(intent, invalid)
-    assert updated == {**intent, "service_ids": [ids["Gội sấy"], ids["Sơn gel"]]}
+    assert invalid["retained_service_ids"] == [ids["Gội sấy"], ids["Sơn gel"]]
+    updated = {**intent, "service_ids": list(invalid["retained_service_ids"])}
     validated = await validate(test_db, user, updated)
     assert (validated["service_ids"], validated["duration_minutes"]) == (updated["service_ids"], 75)

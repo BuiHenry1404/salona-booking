@@ -8,6 +8,7 @@ from datetime import timedelta
 
 import pytest
 
+from app.agents.salon.shared.ledger import LEDGER_COLLECTION, TurnLedger
 from app.agents.salon.shared.schemas import (
     Moment,
     PendingOutcome,
@@ -15,7 +16,6 @@ from app.agents.salon.shared.schemas import (
     ServiceFact,
     TimeFact,
 )
-from app.agents.salon.turn.ledger import LEDGER_COLLECTION, TurnLedger
 from app.core.clock import now_utc, to_local
 
 

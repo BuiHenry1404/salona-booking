@@ -6,13 +6,12 @@ from langchain_core.messages import HumanMessage, ToolMessage
 from pydantic import TypeAdapter
 
 from app.agents.salon.booking.contracts import RetimeRevision
-from app.agents.salon.booking.controller import build_retime_revision
-from app.agents.salon.booking.lifecycle import (
+from app.agents.salon.booking.queue import (
+    build_retime_revision,
     evaluate_option_b_drop_notice,
     format_expired_drop_notice,
-    reconcile,
-    submit_proposal,
 )
+from app.agents.salon.booking.submit import submit_proposal
 from app.agents.salon.shared.context import SnapshotHolder
 from app.core.clock import TZ, now_utc, to_local
 from app.models.service import Service
@@ -92,7 +91,7 @@ async def test_submit_proposal_grounding_checks_and_zero_customer_clocks(test_db
     only_hold = _appt_msg([{"source_tool": "hold_slot", "result": {"held": {"iso": dt_1445.isoformat(), "spoken": "2h45"}}}])
     c1, a1 = await submit_proposal(
         db=test_db, user=user, thread_id="th-sp-1", turn_id="turn-1", asked_at=now,
-        holder=holder, messages=[HumanMessage(content="3h kem 15"), only_hold], retime_revision=None,
+        holder=holder, messages=[HumanMessage(content="3h kem 15"), only_hold],
         kind="book", start_at=dt_1445.isoformat(), service_ids=[],
     )
     assert c1["error"] == "unverified_time" and a1["status"] == "refused" and "error" not in a1
@@ -104,7 +103,7 @@ async def test_submit_proposal_grounding_checks_and_zero_customer_clocks(test_db
     svc_1hit = _svc_msg([{"source_tool": "search_services", "result": {"services": [{"id": ids["Sơn gel"], "name": "Sơn gel"}]}}], status="need_info")
     c2, a2 = await submit_proposal(
         db=test_db, user=user, thread_id="th-sp-1", turn_id="turn-1", asked_at=now,
-        holder=holder, messages=[HumanMessage(content="3h kem 15"), pt_ok, svc_1hit], retime_revision=None,
+        holder=holder, messages=[HumanMessage(content="3h kem 15"), pt_ok, svc_1hit],
         kind="book", start_at=dt_1445.isoformat(), service_ids=[ids["Sơn gel"]],
     )
     assert c2["status"] == "proposed" and a2["status"] == "proposed"
@@ -114,7 +113,7 @@ async def test_submit_proposal_grounding_checks_and_zero_customer_clocks(test_db
     pt_1515 = _appt_msg([{"source_tool": "parse_time", "result": {"status": "valid", "purpose": "booking_slot", "iso": dt_1515.isoformat(), "date": d1.isoformat(), "time": "15:15", "spoken": "3h15"}}])
     c3, a3 = await submit_proposal(
         db=test_db, user=user, thread_id="th-sp-1", turn_id="turn-1", asked_at=now,
-        holder=holder, messages=[HumanMessage(content="3h kem 15"), pt_ok, pt_1515, svc_1hit], retime_revision=None,
+        holder=holder, messages=[HumanMessage(content="3h kem 15"), pt_ok, pt_1515, svc_1hit],
         kind="book", start_at=dt_1515.isoformat(), service_ids=[ids["Sơn gel"]],
     )
     assert c3["error"] == "duplicate_slot" and a3["status"] == "refused"
@@ -133,7 +132,7 @@ async def test_submit_proposal_normalizes_uppercase_service_objectid(test_db):
     svc_hit = _svc_msg([{"source_tool": "search_services", "result": {"services": [{"id": gel_id, "name": "Sơn gel"}]}}])
     c_up, a_up = await submit_proposal(
         db=test_db, user=user, thread_id="th-upper", turn_id="turn-1", asked_at=now,
-        holder=holder, messages=[HumanMessage(content="10h sáng"), pt_ok, svc_hit], retime_revision=None,
+        holder=holder, messages=[HumanMessage(content="10h sáng"), pt_ok, svc_hit],
         kind="book", start_at=dt_10.isoformat(), service_ids=[gel_id.upper()],
     )
     assert c_up["status"] == "proposed" and a_up["status"] == "proposed"
@@ -166,7 +165,7 @@ async def test_dependent_move_queues_behind_cancel_and_blocked_hint(test_db):
     # Before cancelling a_gel, moving a_cut -> 15:00 returns blocked_by_own_appointment
     c_blk, _ = await submit_proposal(
         db=test_db, user=user, thread_id="th-sp-2", turn_id="turn-1", asked_at=now,
-        holder=holder, messages=msgs, retime_revision=None,
+        holder=holder, messages=msgs,
         kind="move", target_id=str(a_cut.id), start_at=dt_15.isoformat(), service_ids=[],
     )
     assert c_blk["error"] == "blocked_by_own_appointment" and c_blk["appointment_id"] == str(a_gel.id)
@@ -174,14 +173,14 @@ async def test_dependent_move_queues_behind_cancel_and_blocked_hint(test_db):
     # Cancel a_gel -> Card #1; then move a_cut -> 15:00 -> queued with depends_on!
     c_can, _ = await submit_proposal(
         db=test_db, user=user, thread_id="th-sp-2", turn_id="turn-1", asked_at=now,
-        holder=holder, messages=msgs, retime_revision=None,
+        holder=holder, messages=msgs,
         kind="cancel", target_id=str(a_gel.id),
     )
     assert c_can["status"] == "proposed"
 
     c_mv, a_mv = await submit_proposal(
         db=test_db, user=user, thread_id="th-sp-2", turn_id="turn-1", asked_at=now,
-        holder=holder, messages=msgs, retime_revision=None,
+        holder=holder, messages=msgs,
         kind="move", target_id=str(a_cut.id), start_at=dt_15.isoformat(), service_ids=[],
     )
     assert c_mv["status"] == "queued" and c_mv["depends_on"] == c_can["proposal_id"]
@@ -190,7 +189,7 @@ async def test_dependent_move_queues_behind_cancel_and_blocked_hint(test_db):
     # Replaying the exact same queued move returns "queued" idempotently (NOT duplicate_target!)
     c_mv_replay, _ = await submit_proposal(
         db=test_db, user=user, thread_id="th-sp-2", turn_id="turn-1", asked_at=now,
-        holder=holder, messages=msgs, retime_revision=None,
+        holder=holder, messages=msgs,
         kind="move", target_id=str(a_cut.id), start_at=dt_15.isoformat(), service_ids=[],
     )
     assert c_mv_replay["status"] == "queued"
@@ -222,7 +221,7 @@ async def test_swap_a_b_detects_same_turn_refused_move_and_returns_swap_not_supp
     # Call 1: propose_move(A, 17:00) -> blocked_by_own_appointment(B)
     c1, a1 = await submit_proposal(
         db=test_db, user=user, thread_id="th-swap", turn_id="turn-1", asked_at=now,
-        holder=holder, messages=msgs, retime_revision=None,
+        holder=holder, messages=msgs,
         kind="move", target_id=str(a_gel.id), start_at=dt_17.isoformat(), service_ids=[],
     )
     assert c1["error"] == "blocked_by_own_appointment"
@@ -234,7 +233,7 @@ async def test_swap_a_b_detects_same_turn_refused_move_and_returns_swap_not_supp
     msgs_after = [*msgs, _prop_msg(a1, name="propose_move", tool_call_id="c-mv-1")]
     c2, a2 = await submit_proposal(
         db=test_db, user=user, thread_id="th-swap", turn_id="turn-1", asked_at=now,
-        holder=holder, messages=msgs_after, retime_revision=None,
+        holder=holder, messages=msgs_after,
         kind="move", target_id=str(b_cut.id), start_at=dt_15.isoformat(), service_ids=[],
     )
     assert c2["error"] == "swap_not_supported"
@@ -267,12 +266,12 @@ async def test_parallel_submit_proposal_serializes_with_lock_and_replays_closed(
     (c1, _), (c2, _) = await asyncio.gather(
         submit_proposal(
             db=test_db, user=user, thread_id="th-par", turn_id="turn-1", asked_at=now,
-            holder=holder, messages=msgs, retime_revision=None,
+            holder=holder, messages=msgs,
             kind="book", start_at=dt_10.isoformat(), service_ids=[ids["Sơn gel"]], lock=lock,
         ),
         submit_proposal(
             db=test_db, user=user, thread_id="th-par", turn_id="turn-1", asked_at=now,
-            holder=holder, messages=msgs, retime_revision=None,
+            holder=holder, messages=msgs,
             kind="book", start_at=dt_14.isoformat(), service_ids=[ids["Cắt tóc nữ"]], lock=lock,
         ),
     )
@@ -284,7 +283,7 @@ async def test_parallel_submit_proposal_serializes_with_lock_and_replays_closed(
     # Replay Card #1 while pending -> proposed idempotently
     c1_replay, _ = await submit_proposal(
         db=test_db, user=user, thread_id="th-par", turn_id="turn-1", asked_at=now,
-        holder=holder, messages=msgs, retime_revision=None,
+        holder=holder, messages=msgs,
         kind="book", start_at=dt_10.isoformat(), service_ids=[ids["Sơn gel"]], lock=lock,
     )
     assert c1_replay["status"] == "proposed" and c1_replay["proposal_id"] == c1["proposal_id"]
@@ -293,7 +292,7 @@ async def test_parallel_submit_proposal_serializes_with_lock_and_replays_closed(
     await test_db.proposals.update_one({}, {"$set": {"expires_at": now - timedelta(minutes=1)}})
     c1_closed, a1_closed = await submit_proposal(
         db=test_db, user=user, thread_id="th-par", turn_id="turn-1", asked_at=now,
-        holder=holder, messages=msgs, retime_revision=None,
+        holder=holder, messages=msgs,
         kind="book", start_at=dt_10.isoformat(), service_ids=[ids["Sơn gel"]], lock=lock,
     )
     assert c1_closed["error"] == "proposal_closed" and c1_closed["status"] == "expired"
@@ -301,7 +300,7 @@ async def test_parallel_submit_proposal_serializes_with_lock_and_replays_closed(
 
     c2_closed, _ = await submit_proposal(
         db=test_db, user=user, thread_id="th-par", turn_id="turn-1", asked_at=now,
-        holder=holder, messages=msgs, retime_revision=None,
+        holder=holder, messages=msgs,
         kind="book", start_at=dt_14.isoformat(), service_ids=[ids["Cắt tóc nữ"]], lock=lock,
     )
     assert c2_closed["error"] == "proposal_closed" and c2_closed["status"] == "expired"
@@ -326,7 +325,7 @@ async def test_submit_proposal_refuses_bad_iso_needs_confirmation_target_overrid
     for bad_start in ("Thứ Hai, 10 giờ sáng", "2026-12-10T10:00:00", None):
         c_bad, a_bad = await submit_proposal(
             db=test_db, user=user, thread_id="th-edge", turn_id="t1", asked_at=now,
-            holder=holder, messages=[HumanMessage("10h")], retime_revision=None,
+            holder=holder, messages=[HumanMessage("10h")],
             kind="book", start_at=bad_start, service_ids=[],
         )
         assert c_bad["error"] == "unverified_time" and "ISO 8601" in c_bad["hint"]
@@ -342,7 +341,7 @@ async def test_submit_proposal_refuses_bad_iso_needs_confirmation_target_overrid
     ]
     c_approx, _ = await submit_proposal(
         db=test_db, user=user, thread_id="th-edge", turn_id="t1", asked_at=now,
-        holder=holder, messages=msgs_approx, retime_revision=None,
+        holder=holder, messages=msgs_approx,
         kind="book", start_at=dt_10.isoformat(), service_ids=[],
     )
     assert c_approx["error"] == "unverified_time"
@@ -356,7 +355,7 @@ async def test_submit_proposal_refuses_bad_iso_needs_confirmation_target_overrid
     ]
     c_t_ov, _ = await submit_proposal(
         db=test_db, user=user, thread_id="th-edge", turn_id="t1", asked_at=now,
-        holder=holder, messages=msgs_override, retime_revision=None,
+        holder=holder, messages=msgs_override,
         kind="cancel", target_id=str(my_appt.id),
     )
     assert c_t_ov["error"] == "unverified_target"
@@ -365,7 +364,7 @@ async def test_submit_proposal_refuses_bad_iso_needs_confirmation_target_overrid
     pt_10 = _appt_msg([{"source_tool": "parse_time", "result": {"status": "valid", "purpose": "booking_slot", "iso": dt_10.isoformat(), "date": d1.isoformat(), "time": "10:00", "spoken": "10 giờ"}}], turn_id="t1")
     c_unk, _ = await submit_proposal(
         db=test_db, user=user, thread_id="th-edge", turn_id="t1", asked_at=now,
-        holder=holder, messages=[HumanMessage("10h"), pt_10], retime_revision=None,
+        holder=holder, messages=[HumanMessage("10h"), pt_10],
         kind="book", start_at=dt_10.isoformat(), service_ids=[off_ids["Ngưng phục vụ"]],
     )
     assert c_unk["error"] == "unknown_service"
@@ -377,14 +376,14 @@ async def test_submit_proposal_refuses_bad_iso_needs_confirmation_target_overrid
     ], turn_id="t1", status="need_info")
     c_unv_svc, _ = await submit_proposal(
         db=test_db, user=user, thread_id="th-edge", turn_id="t1", asked_at=now,
-        holder=holder, messages=[HumanMessage("10h"), pt_10, svc_ambig], retime_revision=None,
+        holder=holder, messages=[HumanMessage("10h"), pt_10, svc_ambig],
         kind="book", start_at=dt_10.isoformat(), service_ids=[ids["Sơn gel"]],
     )
     assert c_unv_svc["error"] == "unverified_service"
 
     c_list_svc, _ = await submit_proposal(
         db=test_db, user=user, thread_id="th-edge", turn_id="t1", asked_at=now,
-        holder=holder, messages=[HumanMessage("10h"), pt_10, svc_ambig], retime_revision=None,
+        holder=holder, messages=[HumanMessage("10h"), pt_10, svc_ambig],
         kind="book", start_at=dt_10.isoformat(), service_ids=[ids["Cắt tóc nữ"]],
     )
     assert c_list_svc["error"] == "unverified_service"
@@ -396,7 +395,7 @@ async def test_submit_proposal_refuses_bad_iso_needs_confirmation_target_overrid
     ], turn_id="t1")
     c_same, _ = await submit_proposal(
         db=test_db, user=user, thread_id="th-edge", turn_id="t1", asked_at=now,
-        holder=holder, messages=[HumanMessage("11h"), pt_11], retime_revision=None,
+        holder=holder, messages=[HumanMessage("11h"), pt_11],
         kind="move", target_id=str(my_appt.id), start_at=dt_11.isoformat(), service_ids=[],
     )
     assert c_same["error"] == "same_time"
@@ -428,7 +427,7 @@ async def test_submit_proposal_validator_held_reasons_and_pending_invariant(test
 
     c_taken, a_taken = await submit_proposal(
         db=test_db, user=user, thread_id="th-hr", turn_id="t1", asked_at=now,
-        holder=holder, messages=[HumanMessage("test"), pt], retime_revision=None,
+        holder=holder, messages=[HumanMessage("test"), pt],
         kind="book", start_at=dt_mon_15.isoformat(), service_ids=[],
     )
     assert c_taken["error"] == "slot_taken" and c_taken["nearest"]
@@ -437,7 +436,7 @@ async def test_submit_proposal_validator_held_reasons_and_pending_invariant(test
     for dt_bad, expected_err in ((dt_sun_15, "closed_day"), (dt_mon_20, "outside_hours"), (dt_mon_1510, "off_grid")):
         c_err, _ = await submit_proposal(
             db=test_db, user=user, thread_id="th-hr", turn_id="t1", asked_at=now,
-            holder=holder, messages=[HumanMessage("test"), pt], retime_revision=None,
+            holder=holder, messages=[HumanMessage("test"), pt],
             kind="book", start_at=dt_bad.isoformat(), service_ids=[],
         )
         assert c_err["error"] == expected_err
@@ -457,7 +456,7 @@ async def test_submit_proposal_validator_held_reasons_and_pending_invariant(test
     pt_12 = _appt_msg([{"source_tool": "parse_time", "result": {"status": "valid", "purpose": "booking_slot", "iso": dt_mon_12.isoformat(), "date": mon.isoformat(), "time": "12:00", "spoken": "12h"}}], turn_id="t2")
     c_pend, _ = await submit_proposal(
         db=test_db, user=user, thread_id="th-hr", turn_id="t2", asked_at=now,
-        holder=holder, messages=[HumanMessage("12h"), pt_12], retime_revision=None,
+        holder=holder, messages=[HumanMessage("12h"), pt_12],
         kind="book", start_at=dt_mon_12.isoformat(), service_ids=[],
     )
     assert c_pend["error"] == "pending_proposal_exists"
@@ -491,20 +490,32 @@ async def test_retime_revision_grounding_seeding_collisions_and_option_b_drop_no
         "progress_turn_id": "t0",
         "expires_at": (now + timedelta(minutes=30)).isoformat(),
     }
-    rev = {
-        "kind": "move",
-        "day": d1.isoformat(),
-        "day_spoken": "ngày kia",
-        "service_ids": [ids["Sơn gel"]],
-        "target_id": str(appt_move.id),
-        "previous_at": {"iso": dt_10.isoformat(), "spoken": "10 giờ sáng"},
-        "next_requests": [queued_book],
-        "source_proposal_id": "prop-src",
-        "expires_at": (now + timedelta(minutes=30)).isoformat(),
-    }
+    # Seed a superseded move proposal carrying retime_revision + queued book request in MongoDB
+    src_prop = await ProposalRepository(test_db).insert(
+        {
+            "intent_id": "src-mv",
+            "assembly_key": "k-src-mv",
+            "kind": "move",
+            "start_at": dt_10,
+            "duration_minutes": 45,
+            "service_ids": [ids["Sơn gel"]],
+            "appointment_id": str(appt_move.id),
+            "target_snapshot": {"status": "booked", "start_at": dt_10},
+            "status": "pending",
+            "expires_at": now + timedelta(minutes=10),
+        },
+        user_id=str(user.id),
+        thread_id="th-rev",
+        now=now,
+    )
+    rev_doc = build_retime_revision(src_prop, [queued_book], expires_at=now + timedelta(minutes=30))
+    assert await ProposalService(test_db).supersede(
+        user, str(src_prop.id), thread_id="th-rev", retime_revision=rev_doc,
+    )
+    rev = rev_doc.to_context_dict()
     TypeAdapter(RetimeRevision).validate_python(rev)
 
-    holder = SnapshotHolder(test_db, user, asked_at=now, thread_id="th-rev")
+    holder = SnapshotHolder(test_db, user, asked_at=now, thread_id="th-rev", turn_id="turn-1")
     msgs = [
         HumanMessage("Thôi hủy lịch cắt tóc giúp chị"),
         _appt_msg([
@@ -517,19 +528,27 @@ async def test_retime_revision_grounding_seeding_collisions_and_option_b_drop_no
     # Duplicate slot against seeded revision queue (14:00) is rejected before Card #1 exists
     c_dup, _ = await submit_proposal(
         db=test_db, user=user, thread_id="th-rev", turn_id="turn-1", asked_at=now,
-        holder=holder, messages=msgs, retime_revision=rev,
+        holder=holder, messages=msgs,
         kind="book", start_at=dt_14.isoformat(), service_ids=[],
     )
     assert c_dup["error"] == "duplicate_slot"
 
-    # Cancel appt_cancel -> Card #1 inherits queued_book in inherited_queue!
+    # Cancel appt_cancel -> Card #1 inherits queued_book in inherited_queue and atomically consumes retime!
     c_can, a_can = await submit_proposal(
         db=test_db, user=user, thread_id="th-rev", turn_id="turn-1", asked_at=now,
-        holder=holder, messages=msgs, retime_revision=rev,
+        holder=holder, messages=msgs,
         kind="cancel", target_id=str(appt_cancel.id),
     )
     assert c_can["status"] == "proposed"
     assert c_can["inherited_queue"] == [{"kind": "book", "when": "2 giờ chiều", "services": ["Gội sấy"]}]
+    # Same turn still sees consumed retime_revision (for verify_reply / Option B), next turn sees None!
+    same_turn_rev = await ProposalService(test_db).active_retime_revision(
+        user, thread_id="th-rev", now=now, turn_id="turn-1",
+    )
+    assert same_turn_rev is not None and same_turn_rev.source_proposal_id == str(src_prop.id)
+    assert await ProposalService(test_db).active_retime_revision(
+        user, thread_id="th-rev", now=now, turn_id="turn-2",
+    ) is None
 
     # Option B drop notice fires because Card #1 was cancel(appt_cancel), not move(appt_move)
     catalog_names = {ids["Sơn gel"]: "Sơn gel", ids["Gội sấy"]: "Gội sấy"}
@@ -567,7 +586,8 @@ async def test_build_retime_revision_formats_book_and_move_proposals(test_db):
         },
         user_id=str(user.id), thread_id="th-br", now=now,
     )
-    rev = build_retime_revision(prop, [], expires_at=now + timedelta(minutes=30))
+    rev_doc = build_retime_revision(prop, [], expires_at=now + timedelta(minutes=30))
+    rev = rev_doc.to_context_dict()
     TypeAdapter(RetimeRevision).validate_python(rev)
     assert rev["kind"] == "move"
     assert rev["day"] == d1.isoformat()
@@ -577,7 +597,7 @@ async def test_build_retime_revision_formats_book_and_move_proposals(test_db):
 
 
 @pytest.mark.asyncio
-async def test_submit_proposal_defaults_previous_digest_for_crash_recovery(test_db):
+async def test_submit_proposal_replays_idempotently_from_mongo_without_checkpoint(test_db):
     user = await a_user(test_db)
     ids = await seed_mock_catalogue(test_db)
     now = to_local(now_utc())
@@ -594,18 +614,20 @@ async def test_submit_proposal_defaults_previous_digest_for_crash_recovery(test_
     ]
     c1, _ = await submit_proposal(
         db=test_db, user=user, thread_id="th-dig", turn_id="turn-dig", asked_at=now,
-        holder=holder, messages=msgs, retime_revision=None,
+        holder=holder, messages=msgs,
         kind="book", start_at=dt_10.isoformat(), service_ids=[ids["Sơn gel"]],
     )
     assert c1["status"] == "proposed"
 
-    # Simulate crash recovery when checkpoint state had booking_intent=None
-    patch = await reconcile(
-        {"booking_intent": None}, db=test_db, user=user, thread_id="th-dig",
-        holder=holder, asked_at=now, recovery_turn_id="turn-dig",
+    # Re-calling submit_proposal in the same turn recovers the exact Mongo proposal idempotently
+    c2, _ = await submit_proposal(
+        db=test_db, user=user, thread_id="th-dig", turn_id="turn-dig", asked_at=now,
+        holder=holder, messages=msgs,
+        kind="book", start_at=dt_10.isoformat(), service_ids=[ids["Sơn gel"]],
     )
-    assert patch["booking_commit_result"] == {"status": "committed", "proposal_id": c1["proposal_id"]}
-    assert patch["booking_committed_turn_id"] == "turn-dig"
+    assert c2["status"] == "proposed" and c2["proposal_id"] == c1["proposal_id"]
+    found = await ProposalService(test_db).find_by_commit_turn(user, thread_id="th-dig", turn_id="turn-dig")
+    assert found is not None and str(found.id) == c1["proposal_id"]
 
 
 @pytest.mark.asyncio
@@ -628,14 +650,14 @@ async def test_replay_after_approved_cancel_and_move_returns_proposal_closed_bef
     ]
     c_can, _ = await submit_proposal(
         db=test_db, user=user, thread_id="th-rep-can", turn_id="t-can", asked_at=now,
-        holder=holder_can, messages=msgs_can, retime_revision=None,
+        holder=holder_can, messages=msgs_can,
         kind="cancel", target_id=str(a_cancel.id),
     )
     assert c_can["status"] == "proposed"
 
     c_can_pend, _ = await submit_proposal(
         db=test_db, user=user, thread_id="th-rep-can", turn_id="t-can", asked_at=now,
-        holder=holder_can, messages=msgs_can, retime_revision=None,
+        holder=holder_can, messages=msgs_can,
         kind="cancel", target_id=str(a_cancel.id),
     )
     assert c_can_pend["status"] == "proposed" and c_can_pend["proposal_id"] == c_can["proposal_id"]
@@ -645,7 +667,7 @@ async def test_replay_after_approved_cancel_and_move_returns_proposal_closed_bef
 
     c_can_closed, a_can_closed = await submit_proposal(
         db=test_db, user=user, thread_id="th-rep-can", turn_id="t-can", asked_at=now,
-        holder=holder_can, messages=msgs_can, retime_revision=None,
+        holder=holder_can, messages=msgs_can,
         kind="cancel", target_id=str(a_cancel.id),
     )
     assert c_can_closed["error"] == "proposal_closed" and c_can_closed["status"] == "approved"
@@ -666,7 +688,7 @@ async def test_replay_after_approved_cancel_and_move_returns_proposal_closed_bef
     ]
     c_mv, _ = await submit_proposal(
         db=test_db, user=user, thread_id="th-rep-mv", turn_id="t-mv", asked_at=now,
-        holder=holder_mv, messages=msgs_mv, retime_revision=None,
+        holder=holder_mv, messages=msgs_mv,
         kind="move", target_id=str(a_move.id), start_at=dt_12.isoformat(), service_ids=[],
     )
     assert c_mv["status"] == "proposed"
@@ -678,7 +700,7 @@ async def test_replay_after_approved_cancel_and_move_returns_proposal_closed_bef
 
     c_mv_closed, a_mv_closed = await submit_proposal(
         db=test_db, user=user, thread_id="th-rep-mv", turn_id="t-mv", asked_at=now,
-        holder=holder_mv, messages=msgs_mv, retime_revision=None,
+        holder=holder_mv, messages=msgs_mv,
         kind="move", target_id=str(a_move.id), start_at=dt_12.isoformat(), service_ids=[],
     )
     assert c_mv_closed["error"] == "proposal_closed" and c_mv_closed["status"] == "approved"
@@ -699,12 +721,12 @@ async def test_replay_after_approved_cancel_and_move_returns_proposal_closed_bef
     ]
     c_s1, _ = await submit_proposal(
         db=test_db, user=user, thread_id="th-rep-svc", turn_id="t-svc", asked_at=now,
-        holder=holder_svc, messages=msgs_svc, retime_revision=None,
+        holder=holder_svc, messages=msgs_svc,
         kind="book", start_at=dt_14.isoformat(), service_ids=[ids["Sơn gel"]],
     )
     c_s2, _ = await submit_proposal(
         db=test_db, user=user, thread_id="th-rep-svc", turn_id="t-svc", asked_at=now,
-        holder=holder_svc, messages=msgs_svc, retime_revision=None,
+        holder=holder_svc, messages=msgs_svc,
         kind="book", start_at=dt_16.isoformat(), service_ids=[ids["Sơn gel"]],
     )
     assert c_s1["status"] == "proposed" and c_s2["status"] == "queued"
@@ -712,13 +734,13 @@ async def test_replay_after_approved_cancel_and_move_returns_proposal_closed_bef
     await test_db.services.update_one({"name": "Sơn gel"}, {"$set": {"active": False}})
     c_s1_pend, _ = await submit_proposal(
         db=test_db, user=user, thread_id="th-rep-svc", turn_id="t-svc", asked_at=now,
-        holder=holder_svc, messages=msgs_svc, retime_revision=None,
+        holder=holder_svc, messages=msgs_svc,
         kind="book", start_at=dt_14.isoformat(), service_ids=[ids["Sơn gel"]],
     )
     assert c_s1_pend["status"] == "proposed" and c_s1_pend["services"] == ["Sơn gel"]
     c_s2_pend, _ = await submit_proposal(
         db=test_db, user=user, thread_id="th-rep-svc", turn_id="t-svc", asked_at=now,
-        holder=holder_svc, messages=msgs_svc, retime_revision=None,
+        holder=holder_svc, messages=msgs_svc,
         kind="book", start_at=dt_16.isoformat(), service_ids=[ids["Sơn gel"]],
     )
     assert c_s2_pend["status"] == "queued" and c_s2_pend["services"] == ["Sơn gel"]
@@ -726,7 +748,7 @@ async def test_replay_after_approved_cancel_and_move_returns_proposal_closed_bef
     await test_db.proposals.update_one({"thread_id": "th-rep-svc"}, {"$set": {"expires_at": now - timedelta(minutes=1)}})
     c_s2_exp, _ = await submit_proposal(
         db=test_db, user=user, thread_id="th-rep-svc", turn_id="t-svc", asked_at=now,
-        holder=holder_svc, messages=msgs_svc, retime_revision=None,
+        holder=holder_svc, messages=msgs_svc,
         kind="book", start_at=dt_16.isoformat(), service_ids=[ids["Sơn gel"]],
     )
     assert c_s2_exp["error"] == "proposal_closed" and c_s2_exp["status"] == "expired"
@@ -768,14 +790,14 @@ async def test_move_overlapping_freed_own_and_other_customer_returns_slot_taken(
 
     c_can, _ = await submit_proposal(
         db=test_db, user=user, thread_id="th-mixed-overlap", turn_id="turn-1", asked_at=now,
-        holder=holder, messages=msgs, retime_revision=None,
+        holder=holder, messages=msgs,
         kind="cancel", target_id=str(a_own.id),
     )
     assert c_can["status"] == "proposed"
 
     c_mv, a_mv = await submit_proposal(
         db=test_db, user=user, thread_id="th-mixed-overlap", turn_id="turn-1", asked_at=now,
-        holder=holder, messages=msgs, retime_revision=None,
+        holder=holder, messages=msgs,
         kind="move", target_id=str(b_move.id), start_at=dt_1430.isoformat(), service_ids=[],
     )
     assert c_mv["error"] == "slot_taken"
@@ -808,7 +830,7 @@ async def test_check_4b_and_strict_grounding_rules(test_db):
     c_p, _ = await submit_proposal(
         db=test_db, user=user, thread_id="th-4b-1", turn_id="t1", asked_at=now,
         holder=SnapshotHolder(test_db, user, asked_at=now, thread_id="th-4b-1"),
-        messages=[HumanMessage("gel 10h"), pt_10, svc_partial], retime_revision=None,
+        messages=[HumanMessage("gel 10h"), pt_10, svc_partial],
         kind="book", start_at=dt_10.isoformat(), service_ids=[ids["Sơn gel"]],
     )
     assert c_p["error"] == "unverified_service"
@@ -820,7 +842,7 @@ async def test_check_4b_and_strict_grounding_rules(test_db):
     c_m, _ = await submit_proposal(
         db=test_db, user=user, thread_id="th-4b-2", turn_id="t1", asked_at=now,
         holder=SnapshotHolder(test_db, user, asked_at=now, thread_id="th-4b-2"),
-        messages=[HumanMessage("sơn 10h"), pt_10, svc_multi_ok], retime_revision=None,
+        messages=[HumanMessage("sơn 10h"), pt_10, svc_multi_ok],
         kind="book", start_at=dt_10.isoformat(), service_ids=[ids["Sơn gel"]],
     )
     assert c_m["error"] == "unverified_service"
@@ -830,7 +852,7 @@ async def test_check_4b_and_strict_grounding_rules(test_db):
     c_vague, a_vague = await submit_proposal(
         db=test_db, user=user, thread_id="th-4b-3", turn_id="t1", asked_at=now,
         holder=SnapshotHolder(test_db, user, asked_at=now, thread_id="th-4b-3"),
-        messages=[HumanMessage("làm móng 10h"), pt_10, svc_list_book], retime_revision=None,
+        messages=[HumanMessage("làm móng 10h"), pt_10, svc_list_book],
         kind="book", start_at=dt_10.isoformat(), service_ids=[],
     )
     assert c_vague["error"] == "service_needs_clarification"
@@ -845,14 +867,14 @@ async def test_check_4b_and_strict_grounding_rules(test_db):
     c_mix_empty, _ = await submit_proposal(
         db=test_db, user=user, thread_id="th-4b-4", turn_id="t1", asked_at=now,
         holder=SnapshotHolder(test_db, user, asked_at=now, thread_id="th-4b-4"),
-        messages=[HumanMessage("sơn gel và làm móng"), pt_10, svc_mixed], retime_revision=None,
+        messages=[HumanMessage("sơn gel và làm móng"), pt_10, svc_mixed],
         kind="book", start_at=dt_10.isoformat(), service_ids=[],
     )
     assert c_mix_empty["error"] == "service_needs_clarification"
     c_mix_ok, _ = await submit_proposal(
         db=test_db, user=user, thread_id="th-4b-4", turn_id="t1", asked_at=now,
         holder=SnapshotHolder(test_db, user, asked_at=now, thread_id="th-4b-4"),
-        messages=[HumanMessage("sơn gel và làm móng"), pt_10, svc_mixed], retime_revision=None,
+        messages=[HumanMessage("sơn gel và làm móng"), pt_10, svc_mixed],
         kind="book", start_at=dt_10.isoformat(), service_ids=[ids["Sơn gel"]],
     )
     assert c_mix_ok["status"] == "proposed"
@@ -862,7 +884,7 @@ async def test_check_4b_and_strict_grounding_rules(test_db):
     c_chg, a_chg = await submit_proposal(
         db=test_db, user=user, thread_id="th-4b-5", turn_id="t1", asked_at=now,
         holder=SnapshotHolder(test_db, user, asked_at=now, thread_id="th-4b-5"),
-        messages=[HumanMessage("đổi sang làm móng 14h"), pt_14, svc_chg], retime_revision=None,
+        messages=[HumanMessage("đổi sang làm móng 14h"), pt_14, svc_chg],
         kind="move", target_id=str(appt.id), start_at=dt_14.isoformat(), service_ids=[],
     )
     assert c_chg["error"] == "service_needs_clarification" and a_chg["question_fields"] == ["service"]
@@ -877,7 +899,7 @@ async def test_check_4b_and_strict_grounding_rules(test_db):
         db=test_db, user=user, thread_id="th-4b-6", turn_id="t1", asked_at=now,
         holder=SnapshotHolder(test_db, user, asked_at=now, thread_id="th-4b-6"),
         messages=[HumanMessage("dời lịch sang 14h và đặt làm móng"), pt_14, svc_book_ni, svc_book_err],
-        retime_revision=None, kind="move", target_id=str(appt.id), start_at=dt_14.isoformat(), service_ids=[],
+        kind="move", target_id=str(appt.id), start_at=dt_14.isoformat(), service_ids=[],
     )
     assert c_mv_ok["status"] == "proposed"
 
@@ -891,7 +913,7 @@ async def test_check_4b_and_strict_grounding_rules(test_db):
         db=test_db, user=user, thread_id="th-4b-7", turn_id="t1", asked_at=now,
         holder=SnapshotHolder(test_db, user, asked_at=now, thread_id="th-4b-7"),
         messages=[HumanMessage("10h đặt lịch + hỏi bảng giá"), pt_10, svc_inq_ni, svc_inq_err],
-        retime_revision=None, kind="book", start_at=dt_10.isoformat(), service_ids=[],
+        kind="book", start_at=dt_10.isoformat(), service_ids=[],
     )
     assert c_inq_ok["status"] == "proposed"
 
@@ -900,7 +922,7 @@ async def test_check_4b_and_strict_grounding_rules(test_db):
     c_leg_ni, _ = await submit_proposal(
         db=test_db, user=user, thread_id="th-4b-8", turn_id="t1", asked_at=now,
         holder=SnapshotHolder(test_db, user, asked_at=now, thread_id="th-4b-8"),
-        messages=[HumanMessage("làm móng"), pt_10, svc_leg_ni], retime_revision=None,
+        messages=[HumanMessage("làm móng"), pt_10, svc_leg_ni],
         kind="book", start_at=dt_10.isoformat(), service_ids=[],
     )
     assert c_leg_ni["error"] == "service_needs_clarification"
@@ -909,7 +931,7 @@ async def test_check_4b_and_strict_grounding_rules(test_db):
     c_leg_ok, _ = await submit_proposal(
         db=test_db, user=user, thread_id="th-4b-9", turn_id="t1", asked_at=now,
         holder=SnapshotHolder(test_db, user, asked_at=now, thread_id="th-4b-9"),
-        messages=[HumanMessage("10h"), pt_10, svc_leg_ok], retime_revision=None,
+        messages=[HumanMessage("10h"), pt_10, svc_leg_ok],
         kind="book", start_at=dt_10.isoformat(), service_ids=[],
     )
     assert c_leg_ok["status"] == "proposed"
@@ -919,7 +941,7 @@ async def test_check_4b_and_strict_grounding_rules(test_db):
     c_ba_ok, _ = await submit_proposal(
         db=test_db, user=user, thread_id="th-4b-10", turn_id="t1", asked_at=now,
         holder=SnapshotHolder(test_db, user, asked_at=now, thread_id="th-4b-10"),
-        messages=[HumanMessage("10h"), pt_10, bad_args_msg], retime_revision=None,
+        messages=[HumanMessage("10h"), pt_10, bad_args_msg],
         kind="book", start_at=dt_10.isoformat(), service_ids=[],
     )
     assert c_ba_ok["status"] == "proposed"
@@ -927,7 +949,7 @@ async def test_check_4b_and_strict_grounding_rules(test_db):
     c_err, _ = await submit_proposal(
         db=test_db, user=user, thread_id="th-4b-11", turn_id="t1", asked_at=now,
         holder=SnapshotHolder(test_db, user, asked_at=now, thread_id="th-4b-11"),
-        messages=[HumanMessage("làm móng 10h"), pt_10, svc_book_err], retime_revision=None,
+        messages=[HumanMessage("làm móng 10h"), pt_10, svc_book_err],
         kind="book", start_at=dt_10.isoformat(), service_ids=[],
     )
     assert c_err["error"] == "service_lookup_failed"

@@ -46,10 +46,12 @@ from app.agents.salon.shared.context import (
     UNTRUSTED_LABEL,
     SnapshotHolder,
 )
+from app.agents.salon.shared.ledger import TurnLedger
 from app.agents.salon.shared.schemas import Moment, PendingOutcome
-from app.agents.salon.turn.ledger import TurnLedger
 from app.core.clock import now_utc
 from app.core.config import settings
+from app.models.proposal import RetimeRevisionDoc
+from app.repositories.proposal import ProposalRepository
 from app.services.rate_limit import RateLimitService
 from tests.fakes import ScriptedChatModel, scripted, tool_call
 from tests.proposal_fixtures import prepare_proposal
@@ -179,7 +181,7 @@ async def _turn(
         asked_at=asked_at,
         kind="button" if button else "typed",
     )
-    holder = SnapshotHolder(db, user, asked_at=asked_at, thread_id=THREAD_ID)
+    holder = SnapshotHolder(db, user, asked_at=asked_at, thread_id=THREAD_ID, turn_id=turn_id)
     agent = _agent(db, user, holder, model, saver, store=store)
     message = HumanMessage(text, additional_kwargs={"salon_button": True} if button else {})
     context = SalonContext(
@@ -195,9 +197,7 @@ async def _turn(
             "messages": [message],
             "turn_id": turn_id,
             "verify_retries": 0,
-            "pending_decided": button,
             "turn_kind": "button" if button else "typed",
-            "pending_outcome": preset.model_dump(mode="json") if preset else None,
             **(extra_state or {}),
         },
         config=_config(),
@@ -607,21 +607,59 @@ async def test_context_renders_recently_verified_pending_queue_and_retime_revisi
     ]
     await _seed(test_db, user, saver, {"messages": prior_messages})
 
-    future_exp = (now_utc() + timedelta(minutes=20)).isoformat()
-    retime_rev = {
-        "kind": "move",
-        "day": at.date().isoformat(),
-        "day_spoken": "ngày mai",
-        "service_ids": [gel_id],
-        "target_id": "appt-42",
-        "previous_at": None,
-        "next_requests": [],
-        "source_proposal_id": "p-old",
-        "expires_at": future_exp,
-    }
-    booking_intent = {
-        "next_requests": [{"kind": "book", "held": {"spoken": "5 giờ chiều mai"}}],
-    }
+    now = now_utc()
+    rev = RetimeRevisionDoc(
+        kind="move",
+        day=at.date().isoformat(),
+        day_spoken="ngày mai",
+        service_ids=[gel_id],
+        target_id="appt-42",
+        previous_at=None,
+        next_requests=[],
+        source_proposal_id="p-old",
+        expires_at=now + timedelta(minutes=20),
+    )
+    await ProposalRepository(test_db).insert(
+        {
+            "intent_id": "p-retime-ctx",
+            "assembly_key": "k-retime-ctx",
+            "kind": "move",
+            "start_at": at,
+            "duration_minutes": 45,
+            "service_ids": [gel_id],
+            "appointment_id": "appt-42",
+            "status": "superseded",
+            "expires_at": now + timedelta(minutes=10),
+            "retime_revision": rev.model_dump(),
+        },
+        user_id=str(user.id),
+        thread_id=THREAD_ID,
+        now=now - timedelta(minutes=2),
+    )
+    await ProposalRepository(test_db).insert(
+        {
+            "intent_id": "p-live-ctx",
+            "assembly_key": "k-live-ctx",
+            "kind": "book",
+            "start_at": at,
+            "duration_minutes": 45,
+            "service_ids": [gel_id],
+            "status": "pending",
+            "expires_at": now + timedelta(minutes=10),
+            "recovery": {
+                "request": {
+                    "intent_id": "p-live-ctx",
+                    "kind": "book",
+                    "next_requests": [{"kind": "book", "held": {"spoken": "5 giờ chiều mai"}}],
+                },
+                "commit_turn_id": "old-turn",
+                "dropped_reported": False,
+            },
+        },
+        user_id=str(user.id),
+        thread_id=THREAD_ID,
+        now=now - timedelta(minutes=1),
+    )
     model = recorder([final_reply(GOOD_TEXT)])
     await _turn(
         test_db,
@@ -629,7 +667,6 @@ async def test_context_renders_recently_verified_pending_queue_and_retime_revisi
         model,
         "4 giờ nhé",
         saver=saver,
-        extra_state={"retime_revision": retime_rev, "booking_intent": booking_intent},
     )
 
     ctx = model.calls[0][1].content

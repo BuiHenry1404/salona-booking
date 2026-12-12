@@ -88,7 +88,7 @@ async def test_check_does_not_record_a_hit_of_its_own(test_db):
 async def test_concurrent_chat_admissions_survive_restart_and_respect_limit(test_db):
     import asyncio
 
-    from app.agents.salon.turn.ledger import TurnLedger
+    from app.agents.salon.shared.ledger import TurnLedger
     from app.core.clock import now_utc
 
     ledger = TurnLedger(test_db)

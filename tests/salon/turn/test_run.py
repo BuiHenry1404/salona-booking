@@ -40,10 +40,10 @@ from app.agents.salon.orchestrator import verify as verify_module
 from app.agents.salon.orchestrator.prompt import ORCHESTRATOR_PROMPT
 from app.agents.salon.orchestrator.verify import TruthVerdict
 from app.agents.salon.shared import context as context_module
+from app.agents.salon.shared.ledger import TurnLedger
 from app.agents.salon.shared.schemas import Moment, PendingOutcome
 from app.agents.salon.turn import run as run_module
 from app.agents.salon.turn.events import TOOL_LABELS
-from app.agents.salon.turn.ledger import TurnLedger
 from app.core.clock import TZ, now_utc, to_local
 from app.core.config import settings
 from app.core.vi_format import format_vi_hhmm
@@ -695,7 +695,7 @@ async def test_superseded_uncommitted_specialist_cannot_open_an_intent(test_db, 
     assert not await test_db.proposals.count_documents({})
     saved = await checkpoint.get_checkpointer().aget_tuple(
         {"configurable": {"thread_id": await latest_thread_id(test_db, user)}})
-    assert saved.checkpoint["channel_values"].get("booking_intent") is None
+    assert "booking_intent" not in saved.checkpoint["channel_values"]
 
 
 # ---------------------------------------------------------------------------
@@ -836,12 +836,6 @@ async def test_two_subagents_and_a_rewrite_fit_in_one_turn(test_db, monkeypatch)
         "service_task", "search_services", "shop_info_task", "get_shop_hours"}
     [row] = await ledger_rows(test_db, user)
     assert (row["ended_by"], row["answer_source"]) == ("answer", "llm")
-
-
-async def current_intent(db, user):
-    saved = await checkpoint.get_checkpointer().aget_tuple(
-        {"configurable": {"thread_id": await latest_thread_id(db, user)}})
-    return saved.checkpoint["channel_values"].get("booking_intent")
 
 
 @pytest.mark.parametrize("expired", [False, True])
@@ -1176,24 +1170,28 @@ async def test_two_rejected_replies_end_the_turn_on_the_template(test_db, monkey
 
 # ---------------------------------------------------------------------------
 async def test_button_slot_conflict_checkpoints_retry(test_db, monkeypatch):
+    from app.services.proposal import ProposalService
+
     await default_hours(test_db)
     user = await a_user(test_db)
     model = orchestrator(monkeypatch, [])
     proposal = await a_proposal(test_db, user)
     await block_15(test_db)
     events = await turn(test_db, user, ButtonReply(proposal_id=str(proposal.id), decision="yes"))
-    assert completed(events)["proposal"] is None
+    done = completed(events)
+    assert done["proposal"] is None
     assert model.calls == []
-    saved = await checkpoint.get_checkpointer().aget_tuple(
-        {"configurable": {"thread_id": await latest_thread_id(test_db, user)}})
+    thread_id = await latest_thread_id(test_db, user)
+    saved = await checkpoint.get_checkpointer().aget_tuple({"configurable": {"thread_id": thread_id}})
     state = saved.checkpoint["channel_values"]
-    # Spec §3.2.7-8: no collecting booking_intent survives a decision; a
-    # slot_taken failure carries Card #1 into the re-time revision instead.
-    assert state["booking_intent"] is None
-    revision = state["retime_revision"]
-    assert (revision["kind"], revision["day"]) == ("book", DAY)
-    assert revision["source_proposal_id"] == str(proposal.id)
-    assert state["booking_control_result"]["decision"]["reason"] == "slot_taken"
+    assert "booking_intent" not in state and "retime_revision" not in state
+    revision = await ProposalService(test_db).active_retime_revision(user, thread_id=thread_id, now=now_utc())
+    assert revision is not None and (revision.kind, revision.day) == ("book", DAY)
+    assert revision.source_proposal_id == str(proposal.id)
+    record = await TurnLedger(test_db).decision_for_turn(
+        user_id=str(user.id), thread_id=thread_id, turn_id=done["turn_id"],
+    )
+    assert record is not None and record.decision.reason == "slot_taken"
 
 
 async def keyed(db, user, question, message_id, **scope):
@@ -1362,10 +1360,13 @@ async def test_receipt_restores_decision_checkpoint_before_publication(test_db, 
     assert (await test_db.proposals.find_one({"_id": proposal.id}))["status"] == "superseded"
     saved = await checkpoint.get_checkpointer().aget_tuple({"configurable": {"thread_id": first["thread_id"]}})
     state = saved.checkpoint["channel_values"]
-    # Spec §3.2.7-8: "Chọn giờ khác" keeps the card's day in the re-time revision.
-    assert state["booking_intent"] is None
-    assert state["retime_revision"]["day"] == DAY
-    assert state["retime_revision"]["source_proposal_id"] == str(proposal.id)
+    from app.services.proposal import ProposalService
+
+    assert "booking_intent" not in state and "retime_revision" not in state
+    rev = await ProposalService(test_db).active_retime_revision(
+        user, thread_id=first["thread_id"], now=now_utc(),
+    )
+    assert rev is not None and rev.day == DAY and rev.source_proposal_id == str(proposal.id)
     assert state["messages"][-1].text == done["answer"]
     assert len([m for m in state["messages"] if m.id == f"turn-{done['turn_id']}"]) == 1
     assert await test_db.salon_turns.count_documents({"decision.outcome": "superseded"}) == 1
@@ -1517,7 +1518,7 @@ async def test_retry_after_transaction_promotes_queue_from_proposal_receipt(test
     assert await test_db.proposals.count_documents({"status": "pending"}) == 0
     ledger = TurnLedger(test_db)
     recovery = run_module._build_turn(test_db, user, ledger, row)
-    await recovery.agent.aupdate_state(recovery.config, {"booking_intent": None, "proposal_interrupt_payload": None,
+    await recovery.agent.aupdate_state(recovery.config, {"proposal_interrupt_payload": None,
                                       "decision_target": None}, as_node="orchestrator")
     done = completed(await keyed(test_db, user, action, "press", **scope))
     assert done["proposal"]["when_spoken"] == S16 and done["interrupt"]["id"] != scope["interrupt_id"]
@@ -2191,11 +2192,12 @@ async def test_open_gate_builds_interrupt_for_proposal_with_assembly_key(test_db
 
 
 async def test_checkpoint_answer_recovers_persisted_promotion_failures(test_db, monkeypatch):
-    from app.agents.salon.booking.lifecycle import prepare_proposal
     from app.agents.salon.orchestrator import decide as decide_module
     from app.agents.salon.orchestrator import verify as verify_module
     from app.agents.salon.orchestrator.verify import TruthVerdict
-    from tests.salon.booking.test_lifecycle import active, request
+    from app.services.conversation_thread import ConversationThreadService
+    from app.services.proposal import ProposalService
+    from app.services.proposal_validator import ProposalValidator
     from tests.salon.subagents import seed_services
 
     await default_hours(test_db)
@@ -2208,21 +2210,52 @@ async def test_checkpoint_answer_recovers_persisted_promotion_failures(test_db, 
     )
     a_block = await AppointmentService(test_db).create(user, tomorrow_at(10), None, service_ids=[ids["Sơn gel"]])
     a_move = await AppointmentService(test_db).create(user, tomorrow_at(14), None, service_ids=[ids["Sơn gel"]])
-    from app.services.conversation_thread import ConversationThreadService
 
-    thread, _ = await ConversationThreadService(test_db).current(str(user.id), now_utc())
+    now = now_utc()
+    thread, _ = await ConversationThreadService(test_db).current(str(user.id), now)
     thread_id = str(thread.id)
-    holder = context_module.SnapshotHolder(test_db, user, asked_at=now_utc(), thread_id=thread_id)
-    req1 = {**request("can-1", 10), "kind": "cancel", "service_ids": [], "service_wanted": False,
-            "held": None, "target_id": str(a_block.id), "previous_at": moment(a_block.start_at)}
-    req2 = {**request("mv-2", 10), "kind": "move", "service_ids": [], "service_wanted": False,
-            "target_id": str(a_move.id), "previous_at": moment(a_move.start_at)}
-    patch = await prepare_proposal(active(req1, req2), db=test_db, user=user, thread_id=thread_id,
-                                   holder=holder, asked_at=now_utc())
+    req1 = {
+        "intent_id": "can-1",
+        "kind": "cancel",
+        "service_ids": [],
+        "service_wanted": False,
+        "day": {"iso": to_local(tomorrow_at(10)).date().isoformat(), "spoken": "ngày mai"},
+        "held": None,
+        "target_id": str(a_block.id),
+        "previous_at": moment(a_block.start_at),
+        "asks": [],
+        "opened_turn_id": "seed",
+        "progress_turn_id": "seed",
+        "expires_at": (now + timedelta(minutes=30)).isoformat(),
+    }
+    req2 = {
+        "intent_id": "mv-2",
+        "kind": "move",
+        "service_ids": [],
+        "service_wanted": False,
+        "day": {"iso": to_local(tomorrow_at(10)).date().isoformat(), "spoken": "ngày mai"},
+        "held": moment(tomorrow_at(10)),
+        "target_id": str(a_move.id),
+        "previous_at": moment(a_move.start_at),
+        "asks": [],
+        "opened_turn_id": "seed",
+        "progress_turn_id": "seed",
+        "expires_at": (now + timedelta(minutes=30)).isoformat(),
+    }
+    validated = await ProposalValidator(test_db).validate(user, req1, asked_at=now)
+    assert validated["status"] == "valid", validated
+    await ProposalService(test_db).create_from_intent(
+        user,
+        thread_id=thread_id,
+        intent=req1,
+        validated=validated,
+        recovery={"request": {**req1, "next_requests": [req2]}, "commit_turn_id": "seed", "dropped_reported": False},
+        asked_at=now,
+    )
+    holder = context_module.SnapshotHolder(test_db, user, asked_at=now, thread_id=thread_id, turn_id="prep")
     graph = run_module.build_salon_graph(test_db, user, holder)
     cfg = {"configurable": {"thread_id": thread_id}}
-    await graph.aupdate_state(cfg, patch, as_node="orchestrator")
-    ctx = run_module.SalonContext(str(user.id), "prep", thread_id, now_utc(), "", None)
+    ctx = run_module.SalonContext(str(user.id), "prep", thread_id, now, "", None)
     await graph.ainvoke({"prepare_only": True}, cfg, context=ctx)
     gate = run_module.current_interrupt(await graph.aget_state(cfg))
     assert gate is not None
@@ -2254,6 +2287,7 @@ async def test_checkpoint_answer_recovers_persisted_promotion_failures(test_db, 
 async def test_post_publish_marks_dropped_proposals_reported(test_db, monkeypatch):
     from app.agents.salon.orchestrator import verify as verify_module
     from app.agents.salon.orchestrator.verify import TruthVerdict
+    from app.models.proposal import RetimeRevisionDoc
     from app.repositories.proposal import ProposalRepository
     from app.services.conversation_thread import ConversationThreadService
 
@@ -2292,13 +2326,35 @@ async def test_post_publish_marks_dropped_proposals_reported(test_db, monkeypatc
                     }],
                 },
                 "commit_turn_id": "old-turn",
-                "previous_digest": None,
                 "dropped_reported": False,
             },
         },
         user_id=str(user.id),
         thread_id=thread_id,
         now=now_utc() - timedelta(minutes=20),
+    )
+    exp_retime = await ProposalRepository(test_db).insert(
+        {
+            "intent_id": "p-exp-retime",
+            "assembly_key": "k-exp-retime",
+            "kind": "book",
+            "start_at": start,
+            "duration_minutes": 45,
+            "service_ids": [ids["Sơn gel"]],
+            "status": "superseded",
+            "expires_at": now_utc() - timedelta(minutes=5),
+            "retime_revision": RetimeRevisionDoc(
+                kind="book",
+                day=to_local(start).date().isoformat(),
+                day_spoken="ngày mai",
+                service_ids=[ids["Sơn gel"]],
+                source_proposal_id="p-old-src",
+                expires_at=now_utc() - timedelta(seconds=30),
+            ).model_dump(),
+        },
+        user_id=str(user.id),
+        thread_id=thread_id,
+        now=now_utc() - timedelta(minutes=25),
     )
 
     model = scripted([AIMessage("Dạ em chào chị ạ."), AIMessage("Dạ vâng ạ.")], tags=("orchestrate",))
@@ -2307,7 +2363,9 @@ async def test_post_publish_marks_dropped_proposals_reported(test_db, monkeypatc
     first = completed(await keyed(test_db, user, "Chào em", "msg-1", thread_id=thread_id))
     assert "chưa làm" in first["answer"]
     saved_exp = await test_db.proposals.find_one({"_id": exp.id})
+    saved_retime = await test_db.proposals.find_one({"_id": exp_retime.id})
     assert saved_exp["recovery"]["dropped_reported"] is True
+    assert saved_retime["retime_revision"]["dropped_reported"] is True
 
     second = completed(await keyed(test_db, user, "Tiệm mở cửa không?", "msg-2", thread_id=thread_id))
     assert "chưa làm" not in second["answer"]

@@ -397,3 +397,43 @@ async def test_holder_never_caches_a_load_started_before_mark_stale(monkeypatch)
     assert await holder.current() == "fresh"
     assert await holder.current() == "fresh"
     assert len(loads) == 2
+
+
+async def test_load_snapshot_includes_retime_revision_and_pending_next_requests(test_db):
+    from app.agents.salon.booking.queue import build_retime_revision
+
+    user = await _make_user(test_db)
+    asked_at = now_utc() + timedelta(seconds=5)
+    proposals = ProposalService(test_db)
+
+    p1 = await prepare_proposal(test_db, user, "book", _tomorrow_at(10), thread_id="snap-rt")
+    rev = build_retime_revision(p1, [{"kind": "book", "intent_id": "q2"}], expires_at=asked_at + timedelta(minutes=30))
+    assert await proposals.supersede(user, str(p1.id), thread_id="snap-rt", retime_revision=rev)
+
+    snap1 = await load_snapshot(test_db, user, asked_at=asked_at, thread_id="snap-rt", turn_id="t1")
+    assert snap1.pending is None
+    assert snap1.retime_revision is not None
+    assert snap1.retime_revision.source_proposal_id == str(p1.id)
+
+    # New proposal created in t1 consumes retime_revision for later turns, while t1 still sees it
+    p2 = await proposals.create_from_intent(
+        user,
+        thread_id="snap-rt",
+        intent={"intent_id": "p2"},
+        validated={
+            "status": "valid", "kind": "book", "start_at": _tomorrow_at(14).isoformat(),
+            "service_ids": [], "duration_minutes": 60, "target_id": None, "previous_at": None,
+        },
+        recovery={"request": {"intent_id": "p2", "next_requests": [{"kind": "book", "intent_id": "q2"}]},
+                  "commit_turn_id": "t1", "dropped_reported": False},
+        asked_at=asked_at,
+    )
+    snap_same_turn = await load_snapshot(test_db, user, asked_at=asked_at, thread_id="snap-rt", turn_id="t1")
+    assert snap_same_turn.retime_revision is not None
+    snap_next_turn = await load_snapshot(
+        test_db, user, asked_at=asked_at + timedelta(seconds=10), thread_id="snap-rt", turn_id="t2",
+    )
+    assert snap_next_turn.retime_revision is None
+    assert snap_next_turn.pending is not None
+    assert snap_next_turn.pending.id == str(p2.id)
+    assert snap_next_turn.pending.next_requests == [{"kind": "book", "intent_id": "q2"}]

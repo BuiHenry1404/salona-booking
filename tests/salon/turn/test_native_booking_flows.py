@@ -327,7 +327,7 @@ async def test_smoke_flow_runs_the_production_turn_boundary_end_to_end(
         async def without_commit(*args, **kwargs):
             async for item in history(*args, **kwargs):
                 state = item.checkpoint["channel_values"]
-                if (state.get("booking_commit_result") or {}).get("status") != "committed":
+                if not state.get("proposal_interrupt_payload"):
                     yield item
 
         monkeypatch.setattr(saver, "alist", without_commit)

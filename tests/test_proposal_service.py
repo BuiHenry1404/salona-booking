@@ -465,3 +465,105 @@ async def test_expiry_precedes_pending_transitions(test_db, close):
     new = await prepare_proposal(test_db, user, "book", tomorrow_at(16), thread_id="a")
     assert old.id != new.id
     assert (await service.get(user, str(old.id), thread_id="a")).status == "expired"
+
+
+async def test_retime_revision_stored_as_bson_date_and_consumed_atomically(test_db):
+    from datetime import datetime as dt_cls
+
+    from app.agents.salon.booking.queue import build_retime_revision
+    from app.services.proposal import PendingProposalConflict
+
+    user = await a_user(test_db)
+    service = ProposalService(test_db)
+    p1 = await prepare_proposal(test_db, user, "book", tomorrow_at(14), thread_id="rt")
+    asked_at = now_utc()
+    rev = build_retime_revision(p1, [], expires_at=asked_at + timedelta(minutes=30))
+    assert await service.supersede(user, str(p1.id), thread_id="rt", retime_revision=rev)
+
+    raw = await test_db.proposals.find_one({"_id": p1.id})
+    assert isinstance(raw["retime_revision"]["expires_at"], dt_cls)
+
+    active = await service.active_retime_revision(user, thread_id="rt", now=asked_at)
+    assert active is not None and active.source_proposal_id == str(p1.id)
+
+    # Creating p2 consumes p1's active retime_revision atomically with consumed_by_turn_id="t2"
+    p2 = await service.create_from_intent(
+        user,
+        thread_id="rt",
+        intent={"intent_id": "p2"},
+        validated=checked_book(tomorrow_at(16)),
+        recovery={"request": {"intent_id": "p2", "next_requests": []}, "commit_turn_id": "t2", "dropped_reported": False},
+        asked_at=asked_at,
+    )
+    assert p2.status == "pending"
+    assert await service.active_retime_revision(user, thread_id="rt", now=asked_at) is None
+    same_turn = await service.active_retime_revision(user, thread_id="rt", now=asked_at, turn_id="t2")
+    assert same_turn is not None and same_turn.source_proposal_id == str(p1.id)
+    assert await service.active_retime_revision(user, thread_id="rt", now=asked_at, turn_id="t3") is None
+
+    # PendingProposalConflict must NEVER consume a live retime_revision
+    await service.reject(user, str(p2.id), thread_id="rt")
+    p3 = await prepare_proposal(test_db, user, "book", tomorrow_at(11), thread_id="rt2")
+    rev3 = build_retime_revision(p3, [], expires_at=asked_at + timedelta(minutes=30))
+    await service.supersede(user, str(p3.id), thread_id="rt2", retime_revision=rev3)
+    p4 = await prepare_proposal(test_db, user, "book", tomorrow_at(12), thread_id="rt2")
+    # Re-open a fresh unconsumed retime on another doc while p4 is pending to verify conflict abort
+    await test_db.proposals.update_one(
+        {"_id": p3.id},
+        {"$set": {"retime_revision.consumed_at": None, "retime_revision.consumed_by_turn_id": None}},
+    )
+    with pytest.raises(PendingProposalConflict):
+        await service.create_from_intent(
+            user, thread_id="rt2", intent={"intent_id": "conflict"},
+            validated=checked_book(tomorrow_at(13)), asked_at=asked_at,
+        )
+    still_live = await service.active_retime_revision(user, thread_id="rt2", now=asked_at)
+    assert still_live is not None and still_live.source_proposal_id == str(p3.id)
+    assert p4.status == "pending"
+
+
+async def test_expired_retime_not_consumed_by_new_proposal_and_reports_once(test_db):
+    from app.agents.salon.booking.queue import build_retime_revision
+
+    user = await a_user(test_db)
+    service = ProposalService(test_db)
+    p1 = await prepare_proposal(test_db, user, "book", tomorrow_at(14), thread_id="exp-rt")
+    past_deadline = now_utc() - timedelta(minutes=1)
+    rev = build_retime_revision(p1, [], expires_at=past_deadline)
+    assert await service.supersede(user, str(p1.id), thread_id="exp-rt", retime_revision=rev)
+
+    now = now_utc()
+    drops = await service.expire_and_collect_unreported_drops(user, thread_id="exp-rt", now=now)
+    assert [str(p.id) for p in drops.expired_retimes] == [str(p1.id)]
+
+    # Creating a new proposal in the same turn must NOT consume the already-expired retime
+    await service.create_from_intent(
+        user,
+        thread_id="exp-rt",
+        intent={"intent_id": "new-after-exp"},
+        validated=checked_book(tomorrow_at(15)),
+        recovery={"request": {"intent_id": "new-after-exp", "next_requests": []}, "commit_turn_id": "t-exp", "dropped_reported": False},
+        asked_at=now,
+    )
+    assert await service.active_retime_revision(user, thread_id="exp-rt", now=now, turn_id="t-exp") is None
+    # Still unreported until mark_drops_reported runs (crash-safe!)
+    drops_again = await service.expire_and_collect_unreported_drops(user, thread_id="exp-rt", now=now)
+    assert [str(p.id) for p in drops_again.expired_retimes] == [str(p1.id)]
+
+    await service.mark_drops_reported(user, thread_id="exp-rt", retime_proposal_ids=[str(p1.id)])
+    drops_after = await service.expire_and_collect_unreported_drops(user, thread_id="exp-rt", now=now)
+    assert drops_after.expired_retimes == []
+
+
+async def test_get_outstanding_normalizes_expired_and_stale_approving(test_db):
+    user = await a_user(test_db)
+    service = ProposalService(test_db)
+    p = await prepare_proposal(test_db, user, "book", tomorrow_at(14), thread_id="norm")
+    assert (await service.get_outstanding(user, thread_id="norm")).id == p.id
+
+    await test_db.proposals.update_one({"_id": p.id}, {"$set": {
+        "status": "approving",
+        "approving_at": now_utc() - timedelta(seconds=APPROVING_STALE_SECONDS + 5),
+    }})
+    assert await service.get_outstanding(user, thread_id="norm") is None
+    assert (await service.get(user, str(p.id), thread_id="norm")).status == "failed"

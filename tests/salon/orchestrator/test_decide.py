@@ -8,19 +8,17 @@ from datetime import datetime, timedelta
 
 import pytest
 
-from app.agents.salon.booking.lifecycle import (
-    prepare_proposal as prepare_booking_proposal,
-)
 from app.agents.salon.guard.templates import button_reply
 from app.agents.salon.orchestrator.decide import apply_decision, decide_and_advance
 from app.agents.salon.shared.context import SnapshotHolder
-from app.agents.salon.shared.schemas import Moment, PendingOutcome, PendingView
-from app.agents.salon.turn.ledger import TurnLedger
+from app.agents.salon.shared.ledger import TurnLedger
+from app.agents.salon.shared.schemas import Moment, PendingView
 from app.core.clock import TZ, now_utc, to_local
 from app.core.vi_format import format_vi_datetime
 from app.services.appointment import AppointmentService
 from app.services.auth import AuthService
 from app.services.proposal import PROPOSAL_MAX_AGE_MINUTES, ProposalService
+from app.services.proposal_validator import ProposalValidator
 from tests.proposal_fixtures import prepare_proposal
 from tests.salon.subagents import default_hours, seed_services
 
@@ -127,7 +125,9 @@ async def test_approve_on_taken_slot_is_failed_with_nearest(test_db):
     assert outcome.outcome == "failed"
     assert outcome.error is not None
     assert 1 <= len(outcome.nearest) <= 3
-    assert (await test_db["proposals"].find_one({"_id": proposal.id}))["status"] == "failed"
+    raw = await test_db["proposals"].find_one({"_id": proposal.id})
+    assert raw["status"] == "failed"
+    assert isinstance(raw["retime_revision"]["expires_at"], datetime)
     record = await ledger.record(turn_id)
     assert record.decision.outcome == "failed"
 
@@ -182,9 +182,26 @@ async def test_change_supersedes_proposal_and_records_superseded(test_db):
     )
 
     assert outcome.outcome == "superseded"
-    assert (await test_db["proposals"].find_one({"_id": proposal.id}))["status"] == "superseded"
+    raw = await test_db["proposals"].find_one({"_id": proposal.id})
+    assert raw["status"] == "superseded"
+    assert isinstance(raw["retime_revision"]["expires_at"], datetime)
     record = await ledger.record(turn_id)
     assert record.decision.outcome == "superseded"
+
+
+async def test_require_pending_skips_ledger_write_on_not_approvable_race(test_db):
+    user = await a_user(test_db)
+    proposal = await prepare_proposal(test_db, user, "book", tomorrow_at(15), thread_id="main")
+    pending = _pending_view(proposal)
+    await ProposalService(test_db).reject(user, str(proposal.id), thread_id="main")
+    ledger, turn_id, asked_at = await _turn(test_db, user_id=str(user.id), kind="button")
+
+    outcome = await apply_decision(
+        test_db, user, thread_id="main", pending=pending, label="approve", turn_id=turn_id,
+        asked_at=later(asked_at), ledger=ledger, require_pending=True,
+    )
+    assert outcome.outcome == "not_approvable"
+    assert (await ledger.record(turn_id)).decision is None
 
 
 async def test_reject_after_already_approved_elsewhere_reports_the_true_state(test_db):
@@ -373,29 +390,32 @@ async def test_decide_and_advance_persists_promotion_failures_for_replay(test_db
             "expires_at": (asked_at + timedelta(minutes=30)).isoformat(),
         }
 
-    intent = {
-        **_req("can-1", "cancel", hour=None, target=a_block),
-        "next_requests": [_req("mv-dep", "move", hour=10, target=a_move)],
-        "status": "collecting",
-        "blocked_by_proposal_id": None,
-    }
-    parked = (
-        await prepare_booking_proposal(
-            intent, db=test_db, user=user, thread_id="main", holder=holder, asked_at=asked_at,
-        )
-    )["booking_intent"]
-    pid = parked["blocked_by_proposal_id"]
+    first = _req("can-1", "cancel", hour=None, target=a_block)
+    checked = await ProposalValidator(test_db).validate(user, first, asked_at=asked_at)
+    assert checked["status"] == "valid"
+    created = await ProposalService(test_db).create_from_intent(
+        user,
+        thread_id="main",
+        intent=first,
+        validated=checked,
+        recovery={
+            "request": {**first, "next_requests": [_req("mv-dep", "move", hour=10, target=a_move)]},
+            "commit_turn_id": "t-prop",
+            "dropped_reported": False,
+        },
+        asked_at=asked_at,
+    )
+    pid = str(created.id)
     ledger, turn_id, dec_at = await _turn(
         test_db, asked_at=asked_at + timedelta(seconds=5), thread_id="main", user_id=str(user.id), kind="button",
     )
 
-    patch = await decide_and_advance(
-        {"booking_intent": parked},
+    res = await decide_and_advance(
+        test_db,
+        user,
         proposal_id=pid,
         label="reject",
         change=None,
-        db=test_db,
-        user=user,
         thread_id="main",
         holder=holder,
         asked_at=dec_at,
@@ -403,12 +423,12 @@ async def test_decide_and_advance_persists_promotion_failures_for_replay(test_db
         turn_id=turn_id,
     )
 
-    assert patch["booking_intent"] is None
-    assert len(patch["promotion_failures"]) == 1
-    assert patch["promotion_failures"][0]["reason"] == "slot_taken"
-    assert patch["promotion_failures"][0]["nearest"]
-    assert patch["pending_outcome"]["promotion_failures"] == patch["promotion_failures"]
-    assert patch["booking_control_result"]["decision"]["promotion_failures"] == patch["promotion_failures"]
+    assert res.status == "decided"
+    assert res.next_proposal is None
+    assert res.outcome is not None
+    assert len(res.outcome.promotion_failures) == 1
+    assert res.outcome.promotion_failures[0].reason == "slot_taken"
+    assert res.outcome.promotion_failures[0].nearest
 
     saved = await ledger.decision_for_turn(user_id=str(user.id), thread_id="main", turn_id=turn_id)
     assert saved is not None
@@ -416,9 +436,7 @@ async def test_decide_and_advance_persists_promotion_failures_for_replay(test_db
     assert saved.decision.promotion_failures[0].reason == "slot_taken"
 
     today = to_local(dec_at).date()
-    direct_reply = button_reply(
-        PendingOutcome.model_validate(patch["pending_outcome"]), address="chị Lan", shop_phone=None, today=today,
-    )
+    direct_reply = button_reply(res.outcome, address="chị Lan", shop_phone=None, today=today)
     replayed_reply = button_reply(saved.decision, address="chị Lan", shop_phone=None, today=today)
     assert direct_reply == replayed_reply
     assert "chưa làm được" in replayed_reply and "còn trống" in replayed_reply
