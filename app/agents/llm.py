@@ -11,6 +11,27 @@ SUPPORTED_CHAT_PROVIDERS = ("azure", "openai", "openai_compatible")
 # #10) vẫn giữ trần của mình; con số này là lưới cuối cho mọi lần gọi.
 LLM_TIMEOUT_SECONDS = 20
 
+_AZURE_CONTENT_FILTER_MSG = (
+    "Azure has not provided the response due to a content filter being triggered"
+)
+
+
+class _SalonAzureChatOpenAI(AzureChatOpenAI):
+    """Preserve Azure `content_filter_results` before langchain_openai raises ValueError."""
+
+    def _create_chat_result(self, response, generation_info=None):
+        raw = response if isinstance(response, dict) else response.model_dump(warnings=False)
+        for choice in raw.get("choices") or ():
+            if choice.get("finish_reason") == "content_filter":
+                exc = ValueError(_AZURE_CONTENT_FILTER_MSG)
+                exc._salon_response_metadata = {  # type: ignore[attr-defined]
+                    "finish_reason": "content_filter",
+                    "content_filter_results": choice.get("content_filter_results"),
+                    "prompt_filter_results": raw.get("prompt_filter_results"),
+                }
+                raise exc
+        return super()._create_chat_result(response, generation_info)
+
 
 def _missing(names: List[str]) -> str:
     return ", ".join(names)
@@ -80,7 +101,7 @@ def build_chat_model(
         if missing:
             raise RuntimeError(f"Thiếu {_missing(missing)} cho provider azure")
 
-        return AzureChatOpenAI(
+        return _SalonAzureChatOpenAI(
             azure_endpoint=settings.azure_openai_endpoint,
             api_key=settings.azure_openai_api_key.get_secret_value(),
             azure_deployment=settings.azure_openai_deployment or settings.azure_openai_model,

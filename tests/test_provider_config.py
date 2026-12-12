@@ -133,3 +133,56 @@ def test_new_settings_default_to_none():
     assert Settings.model_fields["openai_compatible_base_url"].default is None
     assert Settings.model_fields["openai_compatible_api_key"].default is None
     assert Settings.model_fields["openai_compatible_model"].default is None
+
+
+def test_azure_completion_content_filter_preserves_filter_metadata(azure_ready):
+    from app.agents.llm import build_chat_model
+
+    model = build_chat_model(streaming=False, max_retries=0)
+    filtered_response = {
+        "id": "chatcmpl-1",
+        "model": "gpt-5.4-mini",
+        "prompt_filter_results": [
+            {"prompt_index": 0, "content_filter_results": {"hate": {"filtered": False, "severity": "safe"}}}
+        ],
+        "choices": [
+            {
+                "index": 0,
+                "finish_reason": "content_filter",
+                "message": {"role": "assistant", "content": ""},
+                "content_filter_results": {
+                    "hate": {"filtered": False, "severity": "safe"},
+                    "protected_material_text": {"filtered": True, "detected": True},
+                },
+            }
+        ],
+    }
+
+    with pytest.raises(ValueError, match="Azure has not provided the response due to a content filter") as exc_info:
+        model._create_chat_result(filtered_response)
+
+    meta = getattr(exc_info.value, "_salon_response_metadata", None)
+    assert isinstance(meta, dict)
+    assert meta["finish_reason"] == "content_filter"
+    assert meta["content_filter_results"]["protected_material_text"]["filtered"] is True
+    assert meta["content_filter_results"]["hate"]["filtered"] is False
+
+
+def test_azure_normal_response_passes_through_create_chat_result(azure_ready):
+    from app.agents.llm import build_chat_model
+
+    model = build_chat_model(streaming=False, max_retries=0)
+    ok_response = {
+        "id": "chatcmpl-2",
+        "model": "gpt-5.4-mini",
+        "choices": [
+            {
+                "index": 0,
+                "finish_reason": "stop",
+                "message": {"role": "assistant", "content": "OK"},
+                "content_filter_results": {"hate": {"filtered": False, "severity": "safe"}},
+            }
+        ],
+    }
+    chat_result = model._create_chat_result(ok_response)
+    assert chat_result.generations[0].message.content == "OK"
