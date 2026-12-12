@@ -351,8 +351,8 @@ async def test_decide_and_advance_persists_promotion_failures_for_replay(test_db
     ids = await seed_services(test_db)
     user = await a_user(test_db)
     appts = AppointmentService(test_db)
-    a_block = await appts.create(user, tomorrow_at(10), None, service_ids=[ids["blk-45"]])
-    a_move = await appts.create(user, tomorrow_at(14), None, service_ids=[ids["blk-45"]])
+    a_block = await appts.create(user, tomorrow_at(10), None, service_ids=[ids["Sơn gel"]])
+    a_move = await appts.create(user, tomorrow_at(14), None, service_ids=[ids["Sơn gel"]])
     asked_at = now_utc() + timedelta(seconds=1)
     holder = SnapshotHolder(test_db, user, asked_at=asked_at, thread_id="main")
 
@@ -361,7 +361,7 @@ async def test_decide_and_advance_persists_promotion_failures_for_replay(test_db
         return {
             "intent_id": name,
             "kind": kind,
-            "service_ids": [] if kind in {"move", "cancel"} else [ids["blk-45"]],
+            "service_ids": [] if kind in {"move", "cancel"} else [ids["Sơn gel"]],
             "service_wanted": kind == "book",
             "day": {"iso": tomorrow_at(10).date().isoformat(), "spoken": "ngày mai"},
             "held": {"iso": to_local(at).isoformat(), "spoken": format_vi_datetime(at)} if at else None,

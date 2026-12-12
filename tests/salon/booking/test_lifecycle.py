@@ -53,7 +53,7 @@ def request(name, hour, service_ids: list[str] | None = None):
 
 
 def _req(ids, name, hour):
-    return request(name, hour, service_ids=[ids["blk-45"]])
+    return request(name, hour, service_ids=[ids["Sơn gel"]])
 
 
 def active(*items):
@@ -179,7 +179,7 @@ async def test_failed_approve_preserves_queue(scope, ids):
         rev = item["retime_revision"]
         assert rev["kind"] == "book"
         assert rev["day"] == tomorrow_at(10).date().isoformat()
-        assert rev["service_ids"] == [ids["blk-45"]]
+        assert rev["service_ids"] == [ids["Sơn gel"]]
         assert rev["target_id"] is None
         assert rev["next_requests"] == intent["next_requests"]
         assert rev["source_proposal_id"] == pid
@@ -196,7 +196,7 @@ async def test_change_from_cleared_intent_replays(scope, ids, mode):
     rev = patch["retime_revision"]
     assert rev["kind"] == "book"
     assert rev["day"] == tomorrow_at(15).date().isoformat()
-    assert rev["service_ids"] == [ids["blk-45"]]
+    assert rev["service_ids"] == [ids["Sơn gel"]]
     assert rev["source_proposal_id"] == pid
     state = {"booking_intent": None, "proposal_interrupt_payload": {"proposal_id": pid}}
     recovered = await recover(state, scope)
@@ -225,9 +225,9 @@ async def test_expired_clears_only_its_blocked_queue(scope, ids):
 
 
 async def test_invalidation_stops_with_retained_services(scope, ids):
-    intent = active(dict(_req(ids, "one", 10), service_ids=[ids["blk-45"], "missing"]))
+    intent = active(dict(_req(ids, "one", 10), service_ids=[ids["Sơn gel"], "missing"]))
     patch = await prepare(intent, scope)
-    assert patch["booking_intent"]["service_ids"] == [ids["blk-45"]]
+    assert patch["booking_intent"]["service_ids"] == [ids["Sơn gel"]]
     assert patch["booking_intent"]["asks"] == []
     await recover(patch, scope)
     assert await scope["db"].proposals.count_documents({}) == 0
@@ -236,7 +236,7 @@ async def test_invalidation_stops_with_retained_services(scope, ids):
 @pytest.mark.parametrize("mode", ["time", "service", "both"])
 async def test_nullable_move_services_replay(scope, ids, mode):
     target = await AppointmentService(scope["db"]).create(scope["user"], tomorrow_at(9), None,
-                                                          service_ids=[ids["blk-45"]])
+                                                          service_ids=[ids["Sơn gel"]])
     item = dict(_req(ids, "move", 12), kind="move", service_ids=[], service_wanted=False,
                 target_id=str(target.id), previous_at=moment(target.start_at))
     intent = active(item, _req(ids, "next", 16))
@@ -543,7 +543,7 @@ async def test_decision_then_same_turn_replacement_replays_both_writes(scope, id
         db=scope["db"], user=scope["user"], thread_id=scope["thread_id"], turn_id="decision",
         asked_at=scope["asked_at"], holder=scope["holder"], messages=msgs,
         retime_revision=changed["retime_revision"], previous_digest=_digest(changed["booking_intent"]),
-        kind="book", start_at=new_at.isoformat(), service_ids=[ids["blk-45"]],
+        kind="book", start_at=new_at.isoformat(), service_ids=[ids["Sơn gel"]],
     )
     replacement = await latest(scope)
     patch = await reconcile({}, recovery_turn_id="decision", **scope)
@@ -555,7 +555,7 @@ async def test_decision_then_same_turn_replacement_replays_both_writes(scope, id
 
 async def test_failed_approve_non_slot_taken_promotes_queue(scope, ids):
     appts = AppointmentService(scope["db"])
-    target = await appts.create(scope["user"], tomorrow_at(9), None, service_ids=[ids["blk-45"]])
+    target = await appts.create(scope["user"], tomorrow_at(9), None, service_ids=[ids["Sơn gel"]])
     move_req = dict(_req(ids, "mv-1", 12), kind="move", service_ids=[], service_wanted=False,
                     target_id=str(target.id), previous_at=moment(target.start_at))
     intent = active(move_req, _req(ids, "next", 16))
@@ -572,8 +572,8 @@ async def test_failed_approve_non_slot_taken_promotes_queue(scope, ids):
 
 async def test_replay_turn_persists_promotion_failures_on_ledger(scope, ids):
     appts = AppointmentService(scope["db"])
-    a_block = await appts.create(scope["user"], tomorrow_at(10), None, service_ids=[ids["blk-45"]])
-    a_move = await appts.create(scope["user"], tomorrow_at(14), None, service_ids=[ids["blk-45"]])
+    a_block = await appts.create(scope["user"], tomorrow_at(10), None, service_ids=[ids["Sơn gel"]])
+    a_move = await appts.create(scope["user"], tomorrow_at(14), None, service_ids=[ids["Sơn gel"]])
     can_req = dict(_req(ids, "can-1", None), kind="cancel", service_ids=[], service_wanted=False,
                    target_id=str(a_block.id), previous_at=moment(a_block.start_at))
     dep_move = dict(_req(ids, "mv-dep", 10), kind="move", service_ids=[], service_wanted=False,

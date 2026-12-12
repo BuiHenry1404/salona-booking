@@ -208,7 +208,7 @@ async def test_move_creates_a_pending_card_then_button_approves_it(salon, monkey
     assert done["interrupt"] is None
     [moved] = await AppointmentService(db).upcoming_for(user)
     assert to_local(moved.start_at) == tomorrow_at(9)
-    svc = await ServiceCatalogService(db).get_by_slug("nail-son-gel")
+    svc = await ServiceCatalogService(db).get_by_name("Sơn gel")
     assert svc is not None
     assert moved.service_ids == [str(svc.id)]
 

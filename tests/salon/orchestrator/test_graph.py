@@ -353,7 +353,7 @@ async def test_blocked_queue_expires_or_advances_at_the_gate(test_db, harness, a
     ids = await seed_services(test_db)
     graph, ctx = await build("seed-queue")
     holder = SnapshotHolder(test_db, user, asked_at=ctx.asked_at, thread_id=THREAD_ID)
-    intent = active(request("first", 10, [ids["blk-45"]]), request("second", 14, [ids["blk-45"]]))
+    intent = active(request("first", 10, [ids["Sơn gel"]]), request("second", 14, [ids["Sơn gel"]]))
     patch = await prepare_proposal(intent, db=test_db, user=user, thread_id=THREAD_ID, holder=holder, asked_at=ctx.asked_at)
     await graph.aupdate_state(CONFIG, patch, as_node="orchestrator")
     gate = await prepare(build)
@@ -384,7 +384,7 @@ async def test_semantic_ttl_uses_trusted_customer_activity(test_db, harness, act
         "kind": "book",
         "day": day.isoformat(),
         "day_spoken": moment(tomorrow_at(15))["spoken"].split(", ", 1)[0],
-        "service_ids": [ids["blk-45"]],
+        "service_ids": [ids["Sơn gel"]],
         "target_id": None,
         "previous_at": None,
         "next_requests": [],
@@ -459,11 +459,11 @@ async def test_production_ledger_contains_successful_service_evidence(test_db, m
     monkeypatch.setattr(agent, "build_chat_model", lambda **kwargs: model)
     monkeypatch.setattr(middleware, "build_chat_model", lambda **kwargs: scripted([]))
     monkeypatch.setattr(verify, "build_chat_model", lambda **kwargs: scripted([], tags=("verifier",)))
-    use_model(monkeypatch, scripted([tool_call("get_service", {"service_id": ids["blk-45"]}), result(status="ok")]))
+    use_model(monkeypatch, scripted([tool_call("get_service", {"service_id": ids["Sơn gel"]}), result(status="ok")]))
     events = [e async for e in run_turn(test_db, user, "Sơn gel giá bao nhiêu?", client_message_id="price")]
     assert events[-1].type == "complete"
     row = await test_db.salon_turns.find_one({"user_id": str(user.id)})
-    assert [f["service_id"] for f in row["facts"] if f["kind"] == "service"] == [ids["blk-45"]]
+    assert [f["service_id"] for f in row["facts"] if f["kind"] == "service"] == [ids["Sơn gel"]]
 
 
 async def test_old_decision_receipt_cannot_decide_a_different_live_proposal(test_db, harness):
@@ -586,7 +586,7 @@ async def test_fresh_button_on_closed_proposal_ends_without_adopting_replacement
     ids = await seed_services(test_db)
     graph, ctx = await build("park-queue")
     holder = SnapshotHolder(test_db, user, asked_at=ctx.asked_at, thread_id=THREAD_ID)
-    first = await prepare_proposal(active(request("first", 10, [ids["blk-45"]]), request("queued", 14, [ids["blk-45"]])), db=test_db, user=user,
+    first = await prepare_proposal(active(request("first", 10, [ids["Sơn gel"]]), request("queued", 14, [ids["Sơn gel"]])), db=test_db, user=user,
                                    thread_id=THREAD_ID, holder=holder, asked_at=ctx.asked_at)
     await graph.aupdate_state(CONFIG, first, as_node="orchestrator")
     gate = await prepare(build)
@@ -622,11 +622,11 @@ async def test_approval_payload_includes_service_names_and_move_target_services(
             "kind": "book",
             "start_at": start,
             "duration_minutes": 45,
-            "service_ids": [ids["nail-son-gel"]],
+            "service_ids": [ids["Sơn gel"]],
             "status": "pending",
             "expires_at": now + timedelta(minutes=10),
             "recovery": {
-                "request": {"intent_id": "p-rev", "kind": "book", "service_ids": [ids["nail-son-gel"]], "next_requests": []},
+                "request": {"intent_id": "p-rev", "kind": "book", "service_ids": [ids["Sơn gel"]], "next_requests": []},
                 "commit_turn_id": "turn-42",
                 "previous_digest": None,
                 "dropped_reported": False,
@@ -643,7 +643,7 @@ async def test_approval_payload_includes_service_names_and_move_target_services(
 
     # Also verify prepare_approval resolves target appointment services when move has service_ids=[]
     await test_db.proposals.delete_one({"_id": prop.id})
-    target = await AppointmentService(test_db).create(user, tomorrow_at(9), None, service_ids=[ids["nail-son-gel"]])
+    target = await AppointmentService(test_db).create(user, tomorrow_at(9), None, service_ids=[ids["Sơn gel"]])
     await ProposalRepository(test_db).insert(
         {
             "intent_id": "p-mv",
@@ -673,7 +673,7 @@ async def test_prepare_approval_projects_live_proposal_and_clears_retime_revisio
     queued_req = {
         "intent_id": "q-next",
         "kind": "book",
-        "service_ids": [ids["nail-son-gel"]],
+        "service_ids": [ids["Sơn gel"]],
         "service_wanted": True,
         "day": {"iso": start.date().isoformat(), "spoken": "ngày kia"},
         "held": {"iso": start.isoformat(), "spoken": "3 giờ chiều"},
@@ -691,14 +691,14 @@ async def test_prepare_approval_projects_live_proposal_and_clears_retime_revisio
             "kind": "book",
             "start_at": start,
             "duration_minutes": 45,
-            "service_ids": [ids["nail-son-gel"]],
+            "service_ids": [ids["Sơn gel"]],
             "status": "pending",
             "expires_at": now + timedelta(minutes=10),
             "recovery": {
                 "request": {
                     "intent_id": "p-rev",
                     "kind": "book",
-                    "service_ids": [ids["nail-son-gel"]],
+                    "service_ids": [ids["Sơn gel"]],
                     "service_wanted": True,
                     "day": {"iso": start.date().isoformat(), "spoken": "ngày kia"},
                     "held": {"iso": start.isoformat(), "spoken": "3 giờ chiều"},
@@ -727,7 +727,7 @@ async def test_prepare_approval_projects_live_proposal_and_clears_retime_revisio
                 "kind": "book",
                 "day": start.date().isoformat(),
                 "day_spoken": "ngày kia",
-                "service_ids": [ids["nail-son-gel"]],
+                "service_ids": [ids["Sơn gel"]],
                 "target_id": None,
                 "previous_at": None,
                 "next_requests": [],
@@ -765,19 +765,19 @@ async def test_turn_entry_expires_retime_revision_and_queues_expired_drop_notice
             "kind": "book",
             "start_at": start,
             "duration_minutes": 45,
-            "service_ids": [ids["nail-son-gel"]],
+            "service_ids": [ids["Sơn gel"]],
             "status": "expired",
             "expires_at": now - timedelta(minutes=1),
             "recovery": {
                 "request": {
                     "intent_id": "p-exp",
                     "kind": "book",
-                    "service_ids": [ids["nail-son-gel"]],
+                    "service_ids": [ids["Sơn gel"]],
                     "held": {"iso": start.isoformat(), "spoken": "3 giờ chiều"},
                     "next_requests": [{
                         "intent_id": "q-exp",
                         "kind": "book",
-                        "service_ids": [ids["nail-son-gel"]],
+                        "service_ids": [ids["Sơn gel"]],
                         "held": {"iso": (start + timedelta(hours=1)).isoformat(), "spoken": "4 giờ chiều"},
                     }],
                 },
@@ -795,7 +795,7 @@ async def test_turn_entry_expires_retime_revision_and_queues_expired_drop_notice
         "kind": "move",
         "day": start.date().isoformat(),
         "day_spoken": "ngày kia",
-        "service_ids": [ids["nail-son-gel"]],
+        "service_ids": [ids["Sơn gel"]],
         "target_id": "appt-1",
         "previous_at": {"iso": start.isoformat(), "spoken": "2 giờ chiều"},
         "next_requests": [],
@@ -831,7 +831,7 @@ async def test_turn_entry_sweeps_past_ttl_pending_proposal_and_emits_drop_notice
         return {
             "intent_id": intent_id,
             "kind": "book",
-            "service_ids": [ids["nail-son-gel"]],
+            "service_ids": [ids["Sơn gel"]],
             "service_wanted": True,
             "day": {"iso": at.date().isoformat(), "spoken": "ngày kia"},
             "held": {"iso": at.isoformat(), "spoken": "3 giờ chiều"},
@@ -850,7 +850,7 @@ async def test_turn_entry_sweeps_past_ttl_pending_proposal_and_emits_drop_notice
             "kind": "book",
             "start_at": start,
             "duration_minutes": 45,
-            "service_ids": [ids["nail-son-gel"]],
+            "service_ids": [ids["Sơn gel"]],
             "status": "pending",
             "expires_at": expires_at,
             "recovery": {
@@ -968,8 +968,8 @@ async def test_decision_replay_with_persisted_promotion_failures(test_db, harnes
     user, model, build = harness
     ids = await seed_services(test_db)
     appts = AppointmentService(test_db)
-    a_block = await appts.create(user, tomorrow_at(10), None, service_ids=[ids["blk-45"]])
-    a_move = await appts.create(user, tomorrow_at(14), None, service_ids=[ids["blk-45"]])
+    a_block = await appts.create(user, tomorrow_at(10), None, service_ids=[ids["Sơn gel"]])
+    a_move = await appts.create(user, tomorrow_at(14), None, service_ids=[ids["Sơn gel"]])
 
     graph, seed_ctx = await build("seed-dep")
     holder = SnapshotHolder(test_db, user, asked_at=seed_ctx.asked_at, thread_id=THREAD_ID)
@@ -979,7 +979,7 @@ async def test_decision_replay_with_persisted_promotion_failures(test_db, harnes
         return {
             "intent_id": name,
             "kind": kind,
-            "service_ids": [] if kind in {"move", "cancel"} else [ids["blk-45"]],
+            "service_ids": [] if kind in {"move", "cancel"} else [ids["Sơn gel"]],
             "service_wanted": kind == "book",
             "day": {"iso": tomorrow_at(10).date().isoformat(), "spoken": "ngày mai"},
             "held": moment(at) if at else None,

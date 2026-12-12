@@ -34,10 +34,10 @@ from app.services.service_catalog import ServiceCatalogService
 from app.services.shop import ShopService
 from tests.proposal_fixtures import prepare_proposal
 
-HAIR = Service(slug="toc-cat", category="toc", name="Cắt tóc", price_min=50000,
+HAIR = Service(category="toc", name="Cắt tóc", price_min=50000,
                price_max=50000, duration_minutes=30)
-NAIL = Service(slug="nail-son", category="nail", name="Sơn móng", price_min=80000,
-                price_max=80000, duration_minutes=45)
+NAIL = Service(category="nail", name="Sơn móng", price_min=80000,
+               price_max=80000, duration_minutes=45)
 
 
 _HEX_CHARS = set("0123456789abcdef")

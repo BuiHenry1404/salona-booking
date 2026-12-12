@@ -90,11 +90,11 @@ async def test_appointment_tools_hold_slot_and_resolve_target_use_run_context(te
     assert resolved["applied_filters"] == []
 
     # Round 4 P1 #2: combined selected_iso + selected_service_id applies BOTH filters (AND)
-    await AppointmentService(test_db).create(user, tomorrow_at(17), None, service_ids=[ids["toc-goi-say"]])
-    gel = await AppointmentService(test_db).create(user, tomorrow_at(18), None, service_ids=[ids["nail-son-gel"]])
+    await AppointmentService(test_db).create(user, tomorrow_at(17), None, service_ids=[ids["Gội sấy"]])
+    gel = await AppointmentService(test_db).create(user, tomorrow_at(18), None, service_ids=[ids["Sơn gel"]])
     mismatch = json.loads(await tools_cancel["resolve_target"].ainvoke({
         "selected_iso": moment(tomorrow_at(17))["iso"],
-        "selected_service_id": ids["nail-son-gel"],
+        "selected_service_id": ids["Sơn gel"],
     }))
     assert mismatch["candidates"] == [] and mismatch["target"] is None
     assert mismatch["applied_filters"] == ["iso", "service"]
@@ -102,7 +102,7 @@ async def test_appointment_tools_hold_slot_and_resolve_target_use_run_context(te
 
     exact = json.loads(await tools_cancel["resolve_target"].ainvoke({
         "selected_iso": moment(tomorrow_at(18))["iso"],
-        "selected_service_id": ids["nail-son-gel"],
+        "selected_service_id": ids["Sơn gel"],
     }))
     assert exact["target"]["appointment_id"] == str(gel.id)
     assert exact["applied_filters"] == ["iso", "service"]
@@ -116,8 +116,8 @@ async def test_resolve_target_service_query_and_selected_day(test_db):
     appts = AppointmentService(test_db)
     ref = to_local(now_utc())
     d1, d2 = _future_day(2), _future_day(5)
-    a_gel = await appts.create(user, datetime(d1.year, d1.month, d1.day, 17, 0, tzinfo=TZ), None, service_ids=[ids["nail-son-gel"]])
-    a_d2 = await appts.create(user, datetime(d2.year, d2.month, d2.day, 10, 0, tzinfo=TZ), None, service_ids=[ids["toc-goi-say"]])
+    a_gel = await appts.create(user, datetime(d1.year, d1.month, d1.day, 17, 0, tzinfo=TZ), None, service_ids=[ids["Sơn gel"]])
+    a_d2 = await appts.create(user, datetime(d2.year, d2.month, d2.day, 10, 0, tzinfo=TZ), None, service_ids=[ids["Gội sấy"]])
 
     ctx = RunContext(db=test_db, user=user, request="test", reference_datetime=ref, today=ref.date())
     tools = {t.name: t for t in make_appointment_tools(ctx)}
@@ -126,7 +126,7 @@ async def test_resolve_target_service_query_and_selected_day(test_db):
     res_multi = json.loads(await tools["resolve_target"].ainvoke({"service_query": "sơn"}))
     assert res_multi["target"]["appointment_id"] == str(a_gel.id)
     assert "service_query" in res_multi["applied_filters"]
-    assert {m["id"] for m in res_multi["service_matches"]} == {ids["nail-son-thuong"], ids["nail-son-gel"]}
+    assert {m["id"] for m in res_multi["service_matches"]} == {ids["Sơn thường"], ids["Sơn gel"]}
 
     # Exact service_query intersects catalog matches with upcoming bookings
     res = json.loads(await tools["resolve_target"].ainvoke({"service_query": "sơn gel"}))
@@ -150,7 +150,7 @@ async def test_resolve_target_service_query_and_selected_day(test_db):
 
     # Even with a single upcoming booking, zero catalog matches must NOT fall back to unique
     solo_user = await a_user(test_db, phone="0909000111", name="Chị Tư")
-    await appts.create(solo_user, datetime(d1.year, d1.month, d1.day, 11, 0, tzinfo=TZ), None, service_ids=[ids["nail-son-gel"]])
+    await appts.create(solo_user, datetime(d1.year, d1.month, d1.day, 11, 0, tzinfo=TZ), None, service_ids=[ids["Sơn gel"]])
     solo_tools = {t.name: t for t in make_appointment_tools(RunContext(db=test_db, user=solo_user, request="test", reference_datetime=ref, today=ref.date()))}
     solo_none = json.loads(await solo_tools["resolve_target"].ainvoke({"service_query": "massage chân"}))
     assert solo_none["target"] is None
@@ -179,8 +179,8 @@ async def test_hold_slot_no_action_gate_and_yours_note(test_db):
     appts = AppointmentService(test_db)
     ref = to_local(now_utc())
     d1 = _future_day(2)
-    a1 = await appts.create(user, datetime(d1.year, d1.month, d1.day, 15, 0, tzinfo=TZ), None, service_ids=[ids["nail-son-gel"]])
-    a2 = await appts.create(user, datetime(d1.year, d1.month, d1.day, 17, 0, tzinfo=TZ), None, service_ids=[ids["toc-cat-nu"]])
+    a1 = await appts.create(user, datetime(d1.year, d1.month, d1.day, 15, 0, tzinfo=TZ), None, service_ids=[ids["Sơn gel"]])
+    a2 = await appts.create(user, datetime(d1.year, d1.month, d1.day, 17, 0, tzinfo=TZ), None, service_ids=[ids["Cắt tóc nữ"]])
 
     ctx = RunContext(db=test_db, user=user, request="test", reference_datetime=ref, today=ref.date())
     tools = {t.name: t for t in make_appointment_tools(ctx)}

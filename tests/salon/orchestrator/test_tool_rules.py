@@ -79,8 +79,8 @@ async def test_orchestrator_tool_schemas_do_not_change_between_turns(test_db):
     await default_hours(test_db)
     ids = await seed_services(test_db)
     busy = await a_user(test_db)
-    await AppointmentService(test_db).create(busy, tomorrow_at(10), None, service_ids=[ids["blk-60"]])
-    await _pending(test_db, busy, service_ids=[ids["toc-nhuom"]])
+    await AppointmentService(test_db).create(busy, tomorrow_at(10), None, service_ids=[ids["Gội hấp"]])
+    await _pending(test_db, busy, service_ids=[ids["Nhuộm"]])
     holder_a = SnapshotHolder(test_db, busy, asked_at=now_utc(), thread_id=THREAD_ID)
     quiet = await a_user(test_db, phone="0987654321", name="Chú Ba")
     holder_b = SnapshotHolder(test_db, quiet, asked_at=now_utc(), thread_id=THREAD_ID)
@@ -107,7 +107,7 @@ async def test_orchestrator_tool_schemas_do_not_change_between_turns(test_db):
         params = schema["function"]["parameters"]
         assert set(params["required"]) == set(params["properties"])
         assert "default" not in json.dumps(params)
-        assert ids["toc-nhuom"] not in json.dumps(params)
+        assert ids["Nhuộm"] not in json.dumps(params)
 
 
 # ---------------------------------------------------------------------------
