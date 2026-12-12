@@ -531,7 +531,7 @@ async def test_context_renders_recently_verified_pending_queue_and_retime_revisi
         AIMessage(
             content="",
             tool_calls=[
-                {"name": "service_task", "args": {"request": "Look up gel polish"}, "id": "s1", "type": "tool_call"},
+                {"name": "service_task", "args": {"request": "Look up gel polish", "purpose": "book"}, "id": "s1", "type": "tool_call"},
                 {"name": "appointment_task", "args": {"request": "Check 3pm tomorrow"}, "id": "a1", "type": "tool_call"},
             ],
         ),

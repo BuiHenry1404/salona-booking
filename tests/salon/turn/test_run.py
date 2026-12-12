@@ -786,9 +786,9 @@ ISO9 = moment(tomorrow_at(9))["iso"]
 S10 = moment(tomorrow_at(10))["spoken"]
 OFFER_9_TEXT = f"Dạ vâng, em đã tạo đề xuất giữ chỗ {S9} để chị Lan xác nhận ạ."
 OFFER_9_DYE_TEXT = f"Dạ vâng, em đã tạo đề xuất nhuộm tóc {S9} để chị Lan xác nhận ạ."
-DYE_PRICE = {"request": "Price of hair dyeing."}
-DYE = {"request": "Hair dyeing."}
-HAIR_LIST = {"request": "Hair price list."}
+DYE_PRICE = {"request": "Price of hair dyeing.", "purpose": "inquiry"}
+DYE = {"request": "Hair dyeing.", "purpose": "book"}
+HAIR_LIST = {"request": "Hair price list.", "purpose": "inquiry"}
 CANCEL_10_TEXT = f"Dạ em đã tạo đề xuất huỷ lịch {S10} để chị Lan xác nhận ạ."
 ASK_NAIL_TEXT = "Dạ chị Lan muốn sơn thường hay sơn gel ạ?"
 LISTED_TEXT = "Dạ tiệm có gội sấy, cắt tóc, nhuộm, uốn và hấp dầu ạ."
@@ -821,7 +821,7 @@ async def test_two_subagents_and_a_rewrite_fit_in_one_turn(test_db, monkeypatch)
     user = await a_user(test_db)
     monkeypatch.setattr(settings, "salon_model_calls_per_turn", 4)
     model = orchestrator(monkeypatch, [
-        tool_call("service_task", {"request": "Look up dye prices."}),
+        tool_call("service_task", {"request": "Look up dye prices.", "purpose": "inquiry"}),
         tool_call("shop_info_task", SHOP),
         AIMessage("Dạ nhuộm tóc giá 999 nghìn ạ."),
         AIMessage(HOURS_TEXT),
@@ -898,7 +898,7 @@ async def test_price_question_is_answered_from_the_catalogue(test_db, monkeypatc
     said = f"Dạ cắt tóc nữ {amount} ạ."
     good = "Dạ cắt tóc nữ từ 100 nghìn tới 150 nghìn ạ."
     model = orchestrator(monkeypatch, [
-        tool_call("service_task", {"request": "Price of a women's haircut."}),
+        tool_call("service_task", {"request": "Price of a women's haircut.", "purpose": "inquiry"}),
         haircut_price(amount),
         haircut_price("từ 100 nghìn tới 150 nghìn"),
     ])
@@ -949,7 +949,7 @@ async def test_named_but_unclear_service_is_asked_not_proposed(test_db, monkeypa
     await seed_mock_catalogue(test_db)
     user = await a_user(test_db)
     orchestrator(monkeypatch, [
-        tool_call("service_task", {"request": "Find the nail service."}),
+        tool_call("service_task", {"request": "Find the nail service.", "purpose": "book"}),
         tool_call("appointment_task", {"request": "HOLD exact requested slot tomorrow at 9am."}),
         AIMessage(ASK_NAIL_TEXT),
     ])
@@ -963,6 +963,44 @@ async def test_named_but_unclear_service_is_asked_not_proposed(test_db, monkeypa
     done = completed(await turn(test_db, user, "làm móng cho chị 9 giờ sáng mai"))
     assert done["answer"] == ASK_NAIL_TEXT and done["proposal"] is None
     assert not await test_db.proposals.count_documents({})
+
+
+async def test_vague_nail_booking_blocked_by_check_4b_even_if_service_task_returns_ok(test_db, monkeypatch):
+    await default_hours(test_db)
+    await seed_mock_catalogue(test_db)
+    user = await a_user(test_db)
+    orchestrator(monkeypatch, [
+        tool_call("service_task", {"request": "Identify nail service for làm móng", "purpose": "book"}),
+        tool_call("appointment_task", {"request": "Check tomorrow 9am for booking."}),
+        tool_call("propose_book", {"start_at": ISO9, "service_ids": []}),
+        AIMessage(ASK_NAIL_TEXT),
+    ])
+    subagents(monkeypatch, [
+        tool_call("search_services", {"query": "làm móng"}),
+        tool_call("list_services", {"category": "nail"}),
+        result(status="ok"),
+        tool_call("parse_time", {
+            "date_kind": "relative_day", "relative_day": "tomorrow",
+            "hour": 9, "part_of_day": "sang", "purpose": "booking_slot",
+        }),
+        tool_call("hold_slot", {"iso": ISO9}),
+        result(status="ok"),
+    ])
+
+    done = completed(await turn(test_db, user, "mai 9 giờ chị qua làm móng nhé"))
+
+    assert done["answer"] == ASK_NAIL_TEXT
+    assert done["proposal"] is None
+    assert await test_db.proposals.count_documents({}) == 0
+    saved = await checkpoint.get_checkpointer().aget_tuple({"configurable": {"thread_id": done["thread_id"]}})
+    values = saved.checkpoint["channel_values"]
+    qfs = [
+        qf
+        for m in values.get("messages") or []
+        if isinstance(getattr(m, "artifact", None), dict) and m.artifact.get("turn_id") == done["turn_id"]
+        for qf in (m.artifact.get("question_fields") or [])
+    ]
+    assert "service" in qfs
 
 
 async def test_move_after_a_price_question_keeps_its_length(test_db, monkeypatch):
@@ -1060,7 +1098,7 @@ async def test_cancel_replaces_incomplete_service_request(test_db, monkeypatch):
     user = await a_user(test_db)
     appt = await gel_at_10(test_db, user)
     orchestrator(monkeypatch, [
-        tool_call("service_task", {"request": "Nail service."}),
+        tool_call("service_task", {"request": "Nail service.", "purpose": "book"}),
         AIMessage(ASK_NAIL_TEXT),
         tool_call("appointment_task", {"request": "Cancel the 10am appointment tomorrow."}),
         tool_call("propose_cancel", {"target_id": str(appt.id)}),

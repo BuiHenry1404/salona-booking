@@ -76,6 +76,7 @@ def test_appointment_prompt_requires_explicit_hold_and_grounded_target():
     assert "you MUST call hold_slot" in flat
     assert 'purpose="target_booking"' in flat
     assert "Ask which appointment when several bookings match" in flat
+    assert "service_query_unmatched" in flat
 
 
 def test_orchestrator_prompt_has_no_segment_rules():
@@ -195,10 +196,11 @@ def test_service_prompt_identifies_a_single_search_match():
     from app.agents.salon.subagents.service.prompt import SERVICE_PROMPT
 
     flat = _flat(SERVICE_PROMPT)
-    assert "A search that returns exactly one service (matched by its name or by an alias) identifies it: finish ok." in flat
-    assert (
-        'Several services fit and the customer\'s words do not pick one: finish need_info with question_fields ["service"], naming the candidate services'
-    ) in flat
+    assert 'match_type="full"' in flat
+    assert "Purpose" in flat
+    assert 'finish need_info with question_fields ["service"]' in flat
+    assert "get_service" in flat
+    assert "inquiry" in flat
     assert "only part of a service name" not in flat
     assert "whole catalogue name" not in flat
 
@@ -289,13 +291,15 @@ def test_orchestrator_prompt_continues_a_booking_after_a_service_answer():
 def test_task_instructions_match_1arg_subagent_and_propose_contracts():
     tools = _section(ORCHESTRATOR_PROMPT, "Tools:")
     for sig in (
-        "service_task(request)",
+        "service_task(request, purpose)",
         "shop_info_task(request)",
         "appointment_task(request)",
         "remember_address(form)",
         "propose_book(start_at, service_ids)",
         "propose_move(target_id, start_at, service_ids)",
         "propose_cancel(target_id)",
+        "service_needs_clarification",
+        "service_lookup_failed",
     ):
         assert sig in tools, sig
     assert all(

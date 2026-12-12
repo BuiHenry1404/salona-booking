@@ -227,7 +227,7 @@ async def test_turn_start_keeps_outer_results():
 
     from app.agents.salon.orchestrator.middleware.turn_start import TurnStartMiddleware
 
-    dangling = tool_call("service_task", {"request": "search"})
+    dangling = tool_call("service_task", {"request": "search", "purpose": "inquiry"})
     dangling.id = "dangling"
     ctx = SalonContext("u", "recovered", THREAD_ID, now_utc(), "Chào", None)
     state = {"messages": [AIMessage("Chào"), dangling], "turn_id": ctx.turn_id,
@@ -453,7 +453,7 @@ async def test_production_ledger_contains_successful_service_evidence(test_db, m
     await default_hours(test_db)
     ids = await seed_services(test_db)
     model = recorder([
-        tool_call("service_task", {"request": "Find gel price"}),
+        tool_call("service_task", {"request": "Find gel price", "purpose": "inquiry"}),
         AIMessage("Dạ sơn gel giá từ 120 đến 180 nghìn ạ."),
     ])
     monkeypatch.setattr(agent, "build_chat_model", lambda **kwargs: model)

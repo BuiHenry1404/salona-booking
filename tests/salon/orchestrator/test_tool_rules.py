@@ -116,7 +116,7 @@ async def test_orchestrator_tool_schemas_do_not_change_between_turns(test_db):
 
 _APPT = {"request": "Book tomorrow at 4pm"}
 _SHOP = {"request": "Is the shop open tomorrow at 9?"}
-_SVC = {"request": "Gel polish prices"}
+_SVC = {"request": "Gel polish prices", "purpose": "book"}
 _BOOK = {"start_at": "2026-11-30T15:00:00+07:00", "service_ids": ["65f1a0000000000000000001"]}
 _MOVE = {"target_id": "appt-1", "start_at": "2026-11-30T15:00:00+07:00", "service_ids": []}
 _CANCEL = {"target_id": "appt-1"}
@@ -141,20 +141,24 @@ _RULES = [
     # 1 — schema validation & request content rules
     ("bad_args_extra_key_appt", "appointment_task", {**_APPT, "action": "validate_book"}, {}, "bad_args"),
     ("bad_args_missing_key_shop", "shop_info_task", {}, {}, "bad_args"),
-    ("bad_args_extra_key_svc", "service_task", {**_SVC, "purpose": "catalog"}, {}, "bad_args"),
+    ("bad_args_invalid_purpose_svc", "service_task", {**_SVC, "purpose": "catalog"}, {}, "bad_args"),
+    ("bad_args_missing_purpose_svc", "service_task", {"request": "Gel polish prices"}, {}, "bad_args"),
+    ("bad_args_extra_key_svc", "service_task", {**_SVC, "extra": 1}, {}, "bad_args"),
     ("bad_args_extra_key_book", "propose_book", {**_BOOK, "extra": 1}, {}, "bad_args"),
     ("bad_args_missing_service_ids", "propose_book", {"start_at": "2026-11-30T15:00:00+07:00"}, {}, "bad_args"),
     ("bad_args_wrong_type_sids", "propose_book", {"start_at": "2026-11-30T15:00:00+07:00", "service_ids": "gel"}, {}, "bad_args"),
     ("bad_args_missing_target_move", "propose_move", {"start_at": "2026-11-30T15:00:00+07:00", "service_ids": []}, {}, "bad_args"),
     ("bad_args_missing_target_cancel", "propose_cancel", {}, {}, "bad_args"),
     ("blank_request_appt", "appointment_task", {"request": "   "}, {}, "bad_args"),
-    ("blank_request_svc", "service_task", {"request": ""}, {}, "bad_args"),
+    ("blank_request_svc", "service_task", {"request": "", "purpose": "inquiry"}, {}, "bad_args"),
     ("iso_datetime_in_appt_request", "appointment_task", {"request": "Check 2026-11-30T15:00:00+07:00"}, {}, "bad_args"),
     ("iso_date_in_shop_request", "shop_info_task", {"request": "Open on 2026-11-30?"}, {}, "bad_args"),
-    ("hhmmss_in_svc_request", "service_task", {"request": "Price at 15:00:00"}, {}, "bad_args"),
+    ("hhmmss_in_svc_request", "service_task", {"request": "Price at 15:00:00", "purpose": "inquiry"}, {}, "bad_args"),
     # 2 — valid calls
     ("valid_appt", "appointment_task", _APPT, {}, None),
     ("valid_service", "service_task", _SVC, {}, None),
+    ("valid_service_change", "service_task", {"request": "Switch to gel", "purpose": "change_service"}, {}, None),
+    ("valid_service_inquiry", "service_task", {"request": "Hair price list", "purpose": "inquiry"}, {}, None),
     ("valid_shop", "shop_info_task", _SHOP, {}, None),
     ("valid_propose_book", "propose_book", _BOOK, {}, None),
     ("valid_propose_move", "propose_move", _MOVE, {}, None),

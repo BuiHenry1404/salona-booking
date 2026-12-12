@@ -251,7 +251,7 @@ async def test_smoke_rejects_customer_visible_booking_confirmation_before_approv
     await default_hours(test_db)
     answer = "Dạ em đã đặt sơn gel cho chị lúc 3 giờ chiều mai ạ."
     turns.orchestrator(monkeypatch, [
-        tool_call("service_task", {"request": "Identify gel polish."}),
+        tool_call("service_task", {"request": "Identify gel polish.", "purpose": "book"}),
         tool_call("appointment_task", turns.BOOK_15),
         lambda msgs: tool_call("propose_book", {"start_at": turns.ISO15, "service_ids": [_last_service_id(msgs)]}),
         AIMessage(f"Em đề xuất sơn gel {turns.S15}, chị đồng ý không ạ?"),
@@ -304,7 +304,7 @@ async def test_smoke_flow_runs_the_production_turn_boundary_end_to_end(
     store.set_store(MongoDBStore(test_db[store.MEMORY_COLLECTION].delegate))
     proposed = f"Em đề xuất sơn gel {turns.S15}, chị đồng ý không ạ?"
     model = turns.orchestrator(monkeypatch, [
-        tool_call("service_task", {"request": "Identify gel polish."}),
+        tool_call("service_task", {"request": "Identify gel polish.", "purpose": "book"}),
         tool_call("appointment_task", turns.BOOK_15),
         lambda msgs: tool_call("propose_book", {"start_at": turns.ISO15, "service_ids": [_last_service_id(msgs)]}),
         AIMessage(proposed),
