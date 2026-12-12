@@ -525,6 +525,7 @@ async def test_context_renders_recently_verified_pending_queue_and_retime_revisi
     user = await a_user(test_db)
     saver = InMemorySaver()
     at = tomorrow_at(15)
+    gel_id = "65f1a0000000000000000001"
     prior_messages = [
         HumanMessage("Đặt sơn gel 3 giờ chiều mai"),
         AIMessage(
@@ -544,7 +545,7 @@ async def test_context_renders_recently_verified_pending_queue_and_retime_revisi
                 "domain": "service",
                 "subagent_status": "need_info",
                 "results": [
-                    {"source_tool": "search_services", "result": {"services": [{"id": "nail-son-gel", "name": "Sơn gel"}]}},
+                    {"source_tool": "search_services", "result": {"services": [{"id": gel_id, "name": "Sơn gel"}]}},
                     {
                         "source_tool": "search_services",
                         "result": {
@@ -588,7 +589,7 @@ async def test_context_renders_recently_verified_pending_queue_and_retime_revisi
         "kind": "move",
         "day": at.date().isoformat(),
         "day_spoken": "ngày mai",
-        "service_ids": ["nail-son-gel"],
+        "service_ids": [gel_id],
         "target_id": "appt-42",
         "previous_at": None,
         "next_requests": [],
@@ -610,13 +611,13 @@ async def test_context_renders_recently_verified_pending_queue_and_retime_revisi
 
     ctx = model.calls[0][1].content
     assert "Recently verified:" in ctx
-    assert "Sơn gel (nail-son-gel)" in ctx
+    assert f"Sơn gel ({gel_id})" in ctx
     assert "ambig-1" not in ctx
     assert "listed-1" not in ctx
     assert f"3 giờ chiều mai ({at.isoformat()})" in ctx
     assert "appt-42 (10 giờ sáng mai)" in ctx
     assert "Pending card queue: book(5 giờ chiều mai)" in ctx
-    assert "Re-time available: kind=move, day=ngày mai, target_id=appt-42, service_ids=['nail-son-gel']" in ctx
+    assert f"Re-time available: kind=move, day=ngày mai, target_id=appt-42, service_ids=['{gel_id}']" in ctx
     assert "Booking state:" not in ctx
 
 

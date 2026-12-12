@@ -51,7 +51,7 @@ def test_retime_revision_roundtrips_through_checkpoint():
         "kind": "move",
         "day": "2026-11-27",
         "day_spoken": "Thứ Sáu 27/11",
-        "service_ids": ["nail-son-gel"],
+        "service_ids": ["65f1a0000000000000000001"],
         "target_id": "appointment-3",
         "previous_at": {"iso": "2026-11-27T15:00:00+07:00", "spoken": "3 giờ chiều mai"},
         "next_requests": [],
@@ -98,7 +98,7 @@ def test_resume_schema():
         {**valid, "message": "   "},
         {**valid, "proposal_id": "proposal-2"},
         {**valid, "target_id": "appointment-2"},
-        {**valid, "service_id": "nail-gel"},
+        {**valid, "service_id": "65f1a0000000000000000001"},
         {**valid, "iso": "2026-11-27T15:00:00+07:00"},
         {**valid, "price": 180000},
     ]

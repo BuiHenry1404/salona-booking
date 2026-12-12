@@ -103,6 +103,7 @@ async def test_snapshot_injects_scoped_context_and_retime_revision(test_db, monk
         lambda **kwargs: (seen_model_kwargs.append(kwargs) or appt_model),
     )
     known_day = tomorrow_at(15).date()
+    gel_id = "65f1a0000000000000000001"
     await run_subagent(
         APPOINTMENT,
         request="Check and hold slot",
@@ -116,7 +117,7 @@ async def test_snapshot_injects_scoped_context_and_retime_revision(test_db, monk
             "day": known_day.isoformat(),
             "day_spoken": "ngày mai",
             "target_id": None,
-            "service_ids": ["nail-son-gel"],
+            "service_ids": [gel_id],
         },
     )
     assert seen_model_kwargs and seen_model_kwargs[0]["reasoning_effort"] == "low"
@@ -132,7 +133,7 @@ async def test_snapshot_injects_scoped_context_and_retime_revision(test_db, monk
     assert "Customer memory" not in appt_prompt
     assert (
         f"Re-time revision (active): kind=book, day=ngày mai ({known_day.isoformat()}), "
-        "target_id=None, service_ids=['nail-son-gel']"
+        f"target_id=None, service_ids=['{gel_id}']"
     ) in appt_prompt
     assert "Active booking context:" not in appt_prompt
     assert "Action:" not in appt_prompt

@@ -34,9 +34,9 @@ from app.services.service_catalog import ServiceCatalogService
 from app.services.shop import ShopService
 from tests.proposal_fixtures import prepare_proposal
 
-HAIR = Service(id="toc-cat", category="toc", name="Cắt tóc", price_min=50000,
+HAIR = Service(slug="toc-cat", category="toc", name="Cắt tóc", price_min=50000,
                price_max=50000, duration_minutes=30)
-NAIL = Service(id="nail-son", category="nail", name="Sơn móng", price_min=80000,
+NAIL = Service(slug="nail-son", category="nail", name="Sơn móng", price_min=80000,
                 price_max=80000, duration_minutes=45)
 
 
@@ -188,8 +188,8 @@ async def test_ids_and_isos_come_from_objects(test_db):
     catalog = ServiceCatalogService(test_db)
     await catalog.upsert_many([HAIR])
     appts = AppointmentService(test_db)
-    appt = await appts.create(user, _tomorrow_at(10), None, service_ids=[HAIR.id])
-    proposal = await prepare_proposal(test_db, user, "book", _tomorrow_at(15), thread_id="context", service_ids=[HAIR.id])
+    appt = await appts.create(user, _tomorrow_at(10), None, service_ids=[str(HAIR.id)])
+    proposal = await prepare_proposal(test_db, user, "book", _tomorrow_at(15), thread_id="context", service_ids=[str(HAIR.id)])
 
     snapshot = await _snapshot(test_db, user)
     text = render_context(
@@ -197,11 +197,12 @@ async def test_ids_and_isos_come_from_objects(test_db):
         now=now_utc(),
     )
 
-    known_ids = {str(appt.id), str(proposal.id)}
+    known_ids = {str(appt.id), str(proposal.id), str(HAIR.id)}
     assert _hex24_tokens(text) <= known_ids
-    # Không chỉ là tập con rỗng — cả hai id phải thật sự có mặt:
+    # Không chỉ là tập con rỗng — cả ba id phải thật sự có mặt:
     assert str(appt.id) in text
     assert str(proposal.id) in text
+    assert str(HAIR.id) in text
 
     assert snapshot.upcoming[0].id == str(appt.id)
     assert _dt.fromisoformat(snapshot.upcoming[0].at.iso) == appt.start_at
@@ -291,8 +292,8 @@ async def test_times_in_context_block_use_vn_local_offset(test_db):
     catalog = ServiceCatalogService(test_db)
     await catalog.upsert_many([HAIR])
     appts = AppointmentService(test_db)
-    await appts.create(user, _tomorrow_at(10), None, service_ids=[HAIR.id])
-    await prepare_proposal(test_db, user, "book", _tomorrow_at(15), thread_id="context", service_ids=[HAIR.id])
+    await appts.create(user, _tomorrow_at(10), None, service_ids=[str(HAIR.id)])
+    await prepare_proposal(test_db, user, "book", _tomorrow_at(15), thread_id="context", service_ids=[str(HAIR.id)])
     snapshot = await _snapshot(test_db, user)
     text = render_context(
         snapshot, audience="orchestrator", turn_facts=[], memory_text=None,
@@ -350,7 +351,7 @@ async def test_context_keeps_turn_facts_and_omits_historical_decisions_and_servi
     moment = Moment(iso=asked_at.isoformat(), spoken="9 giờ sáng")
     await test_db.salon_turns.insert_one({
         "user_id": str(user.id), "thread_id": "context",
-        "facts": [ServiceFact(service_id=NAIL.id, name=NAIL.name, price_min=NAIL.price_min,
+        "facts": [ServiceFact(service_id=str(NAIL.id), name=NAIL.name, price_min=NAIL.price_min,
                               price_max=NAIL.price_max, duration_minutes=NAIL.duration_minutes,
                               identified=True).model_dump()]})
     snapshot = await _snapshot(test_db, user, asked_at=asked_at)
@@ -361,14 +362,14 @@ async def test_context_keeps_turn_facts_and_omits_historical_decisions_and_servi
         memory_text=None, now=asked_at,
     )
 
-    assert NAIL.id not in text and NAIL.name not in text
+    assert str(NAIL.id) not in text and NAIL.name not in text
     assert "approved" not in text
     assert "Facts this turn:" in text
     assert moment.iso in text
 
 
 def test_render_fact_service_includes_spoken_price():
-    fact = ServiceFact(service_id="toc-nhuom", name="Nhuộm", price_min=100000, price_max=150000,
+    fact = ServiceFact(service_id="65f1a0000000000000000001", name="Nhuộm", price_min=100000, price_max=150000,
                        duration_minutes=120, identified=True)
 
     line = _render_fact(fact)

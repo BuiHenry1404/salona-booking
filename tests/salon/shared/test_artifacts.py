@@ -13,6 +13,8 @@ from app.agents.salon.shared.artifacts import (
 )
 from app.agents.salon.shared.schemas import ProposalFact, ServiceFact, TimeFact
 
+GEL_ID = "65f1a0000000000000000001"
+
 
 def test_current_and_recent_artifacts_handle_proposals_and_3_turn_window():
     msgs = [
@@ -27,7 +29,7 @@ def test_current_and_recent_artifacts_handle_proposals_and_3_turn_window():
                 "domain": "service",
                 "subagent_status": "ok",
                 "results": [{"source_tool": "search_services", "result": {"services": [
-                    {"id": "nail-son-gel", "name": "Sơn gel", "price_min": 150000, "price_max": 250000, "duration_minutes": 45}
+                    {"id": GEL_ID, "name": "Sơn gel", "price_min": 150000, "price_max": 250000, "duration_minutes": 45}
                 ]}}],
             },
         ),
@@ -63,7 +65,7 @@ def test_current_and_recent_artifacts_handle_proposals_and_3_turn_window():
                 "proposal_id": "p-1",
                 "kind": "book",
                 "at": {"iso": "2026-12-10T15:30:00+07:00", "spoken": "3 giờ 30 chiều"},
-                "service_ids": ["nail-son-gel"],
+                "service_ids": [GEL_ID],
             },
         ),
     ]
@@ -74,7 +76,7 @@ def test_current_and_recent_artifacts_handle_proposals_and_3_turn_window():
     cur = list(current_artifacts(msgs, "t3"))
     assert len(cur) == 2
     facts = artifact_facts(rec)
-    assert any(isinstance(f, ServiceFact) and f.service_id == "nail-son-gel" and f.asked_price for f in facts)
+    assert any(isinstance(f, ServiceFact) and f.service_id == GEL_ID and f.asked_price for f in facts)
     assert any(isinstance(f, ProposalFact) and f.proposal_id == "p-1" for f in facts)
     assert any(isinstance(f, TimeFact) and f.role == "free" and f.moment.spoken == "3 giờ 30 chiều" for f in facts)
 
@@ -93,7 +95,7 @@ def test_recent_artifacts_single_turn_conversation_and_message_markers():
             "domain": "service",
             "subagent_status": "ok",
             "results": [{"source_tool": "list_services", "result": {"services": [
-                {"id": "nail-son-gel", "name": "Sơn gel", "price_min": 150000, "price_max": 250000, "duration_minutes": 45}
+                {"id": GEL_ID, "name": "Sơn gel", "price_min": 150000, "price_max": 250000, "duration_minutes": 45}
             ]}}],
         },
     )
@@ -109,4 +111,4 @@ def test_recent_artifacts_single_turn_conversation_and_message_markers():
     rec = recent_artifacts(msgs, "t1", turns=3)
     assert [a["turn_id"] for a in rec] == ["t1"]
     facts = artifact_facts(rec)
-    assert any(isinstance(f, ServiceFact) and f.service_id == "nail-son-gel" and not f.asked_price for f in facts)
+    assert any(isinstance(f, ServiceFact) and f.service_id == GEL_ID and not f.asked_price for f in facts)

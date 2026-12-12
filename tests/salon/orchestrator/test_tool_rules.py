@@ -77,10 +77,10 @@ def _schemas(tools) -> list[dict]:
 
 async def test_orchestrator_tool_schemas_do_not_change_between_turns(test_db):
     await default_hours(test_db)
-    await seed_services(test_db)
+    ids = await seed_services(test_db)
     busy = await a_user(test_db)
-    await AppointmentService(test_db).create(busy, tomorrow_at(10), None, service_ids=["blk-60"])
-    await _pending(test_db, busy, service_ids=["toc-nhuom"])
+    await AppointmentService(test_db).create(busy, tomorrow_at(10), None, service_ids=[ids["blk-60"]])
+    await _pending(test_db, busy, service_ids=[ids["toc-nhuom"]])
     holder_a = SnapshotHolder(test_db, busy, asked_at=now_utc(), thread_id=THREAD_ID)
     quiet = await a_user(test_db, phone="0987654321", name="Chú Ba")
     holder_b = SnapshotHolder(test_db, quiet, asked_at=now_utc(), thread_id=THREAD_ID)
@@ -107,7 +107,7 @@ async def test_orchestrator_tool_schemas_do_not_change_between_turns(test_db):
         params = schema["function"]["parameters"]
         assert set(params["required"]) == set(params["properties"])
         assert "default" not in json.dumps(params)
-        assert "toc-nhuom" not in json.dumps(params)
+        assert ids["toc-nhuom"] not in json.dumps(params)
 
 
 # ---------------------------------------------------------------------------
@@ -117,7 +117,7 @@ async def test_orchestrator_tool_schemas_do_not_change_between_turns(test_db):
 _APPT = {"request": "Book tomorrow at 4pm"}
 _SHOP = {"request": "Is the shop open tomorrow at 9?"}
 _SVC = {"request": "Gel polish prices"}
-_BOOK = {"start_at": "2026-11-30T15:00:00+07:00", "service_ids": ["nail-son-gel"]}
+_BOOK = {"start_at": "2026-11-30T15:00:00+07:00", "service_ids": ["65f1a0000000000000000001"]}
 _MOVE = {"target_id": "appt-1", "start_at": "2026-11-30T15:00:00+07:00", "service_ids": []}
 _CANCEL = {"target_id": "appt-1"}
 

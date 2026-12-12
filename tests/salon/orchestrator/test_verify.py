@@ -122,7 +122,7 @@ def test_build_verifier_state_excludes_queued_dependent_slot_from_unavailable():
 @pytest.mark.asyncio
 async def test_verify_reply_node_retry_strips_draft_and_fallback_on_second_failure(test_db):
     user = await a_user(test_db)
-    await seed_mock_catalogue(test_db)
+    ids = await seed_mock_catalogue(test_db)
     now = to_local(now_utc())
     holder = SnapshotHolder(test_db, user, asked_at=now, thread_id="th-v1")
     ctx = SalonContext(user_id=str(user.id), turn_id="t-v1", thread_id="th-v1", asked_at=now, question="đặt mai 3h", preset=None)
@@ -154,10 +154,10 @@ async def test_verify_reply_node_retry_strips_draft_and_fallback_on_second_failu
             "kind": "book",
             "start_at": now + timedelta(days=1),
             "duration_minutes": 45,
-            "service_ids": ["nail-son-gel"],
+            "service_ids": [ids["nail-son-gel"]],
             "status": "pending",
             "expires_at": now + timedelta(minutes=10),
-            "recovery": {"request": {"intent_id": "iv-1", "kind": "book", "service_ids": ["nail-son-gel"], "next_requests": []},
+            "recovery": {"request": {"intent_id": "iv-1", "kind": "book", "service_ids": [ids["nail-son-gel"]], "next_requests": []},
                          "commit_turn_id": "t-v1", "previous_digest": None, "dropped_reported": False},
         },
         user_id=str(user.id), thread_id="th-v1", now=now,
@@ -268,7 +268,7 @@ async def test_content_filter_middleware_handles_tool_model_and_after_model(test
 @pytest.mark.asyncio
 async def test_verify_reply_retry_hint_includes_no_apology_instruction(test_db):
     user = await a_user(test_db)
-    await seed_mock_catalogue(test_db)
+    ids = await seed_mock_catalogue(test_db)
     now = to_local(now_utc())
     holder = SnapshotHolder(test_db, user, asked_at=now, thread_id="th-no-apology")
     ctx = SalonContext(
@@ -302,11 +302,11 @@ async def test_verify_reply_retry_hint_includes_no_apology_instruction(test_db):
             "kind": "book",
             "start_at": now + timedelta(days=1),
             "duration_minutes": 45,
-            "service_ids": ["nail-son-gel"],
+            "service_ids": [ids["nail-son-gel"]],
             "status": "pending",
             "expires_at": now + timedelta(minutes=10),
             "recovery": {
-                "request": {"intent_id": "iv-na", "kind": "book", "service_ids": ["nail-son-gel"], "next_requests": []},
+                "request": {"intent_id": "iv-na", "kind": "book", "service_ids": [ids["nail-son-gel"]], "next_requests": []},
                 "commit_turn_id": "t-na-1",
                 "previous_digest": None,
                 "dropped_reported": False,
@@ -335,7 +335,7 @@ async def test_verify_reply_retry_hint_includes_no_apology_instruction(test_db):
 @pytest.mark.asyncio
 async def test_truth_verifier_logs_privacy_safe_model_filtered_on_content_filter(test_db):
     user = await a_user(test_db)
-    await seed_mock_catalogue(test_db)
+    ids = await seed_mock_catalogue(test_db)
     now = to_local(now_utc())
     holder = SnapshotHolder(test_db, user, asked_at=now, thread_id="th-ver-cf")
     ctx = SalonContext(
@@ -354,11 +354,11 @@ async def test_truth_verifier_logs_privacy_safe_model_filtered_on_content_filter
             "kind": "book",
             "start_at": now + timedelta(days=1),
             "duration_minutes": 45,
-            "service_ids": ["nail-son-gel"],
+            "service_ids": [ids["nail-son-gel"]],
             "status": "pending",
             "expires_at": now + timedelta(minutes=10),
             "recovery": {
-                "request": {"intent_id": "iv-vcf", "kind": "book", "service_ids": ["nail-son-gel"], "next_requests": []},
+                "request": {"intent_id": "iv-vcf", "kind": "book", "service_ids": [ids["nail-son-gel"]], "next_requests": []},
                 "commit_turn_id": "t-ver-cf",
                 "previous_digest": None,
                 "dropped_reported": False,
@@ -400,7 +400,7 @@ async def test_truth_verifier_logs_privacy_safe_model_filtered_on_content_filter
 @pytest.mark.asyncio
 async def test_truth_verifier_extracts_completion_content_filter_from_httpx_response(test_db):
     user = await a_user(test_db)
-    await seed_mock_catalogue(test_db)
+    ids = await seed_mock_catalogue(test_db)
     now = to_local(now_utc())
     holder = SnapshotHolder(test_db, user, asked_at=now, thread_id="th-ver-cf-comp")
     ctx = SalonContext(
@@ -419,14 +419,14 @@ async def test_truth_verifier_extracts_completion_content_filter_from_httpx_resp
             "kind": "book",
             "start_at": now + timedelta(days=1),
             "duration_minutes": 45,
-            "service_ids": ["nail-son-gel"],
+            "service_ids": [ids["nail-son-gel"]],
             "status": "pending",
             "expires_at": now + timedelta(minutes=10),
             "recovery": {
                 "request": {
                     "intent_id": "iv-vcf-comp",
                     "kind": "book",
-                    "service_ids": ["nail-son-gel"],
+                    "service_ids": [ids["nail-son-gel"]],
                     "next_requests": [],
                 },
                 "commit_turn_id": "t-ver-cf-comp",

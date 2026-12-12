@@ -164,7 +164,7 @@ def test_card_fallback_reply_covers_live_queued_nearest_questions_generic_and_dr
         kind="book",
         start_at=start,
         duration_minutes=45,
-        service_ids=["nail-gel"],
+        service_ids=["65f1a0000000000000000001"],
         expires_at=now_utc() + timedelta(minutes=10),
     )
     txt_live = card_fallback_reply(

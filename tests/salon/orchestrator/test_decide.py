@@ -95,7 +95,8 @@ async def test_outcome_carries_the_service_ids_of_the_decided_proposal(test_db):
     đặt" của kế hoạch đọc dịch vụ từ `PendingOutcome.service_ids`."""
     user = await a_user(test_db)
     proposal = await prepare_proposal(test_db, user, "book", tomorrow_at(15), thread_id="main")
-    pending = _pending_view(proposal).model_copy(update={"service_ids": ["nail-gel"]})
+    gel_id = "65f1a0000000000000000001"
+    pending = _pending_view(proposal).model_copy(update={"service_ids": [gel_id]})
     ledger, turn_id, asked_at = await _turn(test_db)
 
     outcome = await apply_decision(
@@ -104,8 +105,8 @@ async def test_outcome_carries_the_service_ids_of_the_decided_proposal(test_db):
     )
 
     assert outcome.outcome == "rejected"
-    assert outcome.service_ids == ["nail-gel"]
-    assert (await ledger.record(turn_id)).decision.service_ids == ["nail-gel"]
+    assert outcome.service_ids == [gel_id]
+    assert (await ledger.record(turn_id)).decision.service_ids == [gel_id]
 
 
 async def test_approve_on_taken_slot_is_failed_with_nearest(test_db):
@@ -347,11 +348,11 @@ async def test_decision_does_not_resolve_another_threads_proposal(test_db, label
 
 async def test_decide_and_advance_persists_promotion_failures_for_replay(test_db):
     await default_hours(test_db)
-    await seed_services(test_db)
+    ids = await seed_services(test_db)
     user = await a_user(test_db)
     appts = AppointmentService(test_db)
-    a_block = await appts.create(user, tomorrow_at(10), None, service_ids=["blk-45"])
-    a_move = await appts.create(user, tomorrow_at(14), None, service_ids=["blk-45"])
+    a_block = await appts.create(user, tomorrow_at(10), None, service_ids=[ids["blk-45"]])
+    a_move = await appts.create(user, tomorrow_at(14), None, service_ids=[ids["blk-45"]])
     asked_at = now_utc() + timedelta(seconds=1)
     holder = SnapshotHolder(test_db, user, asked_at=asked_at, thread_id="main")
 
@@ -360,7 +361,7 @@ async def test_decide_and_advance_persists_promotion_failures_for_replay(test_db
         return {
             "intent_id": name,
             "kind": kind,
-            "service_ids": [] if kind in {"move", "cancel"} else ["blk-45"],
+            "service_ids": [] if kind in {"move", "cancel"} else [ids["blk-45"]],
             "service_wanted": kind == "book",
             "day": {"iso": tomorrow_at(10).date().isoformat(), "spoken": "ngày mai"},
             "held": {"iso": to_local(at).isoformat(), "spoken": format_vi_datetime(at)} if at else None,

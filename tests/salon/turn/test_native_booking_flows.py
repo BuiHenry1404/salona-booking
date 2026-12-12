@@ -8,12 +8,13 @@ a button (`ButtonReply` / `ResumeAction`) may decide it.
 """
 import pytest
 from bson import ObjectId
-from langchain_core.messages import AIMessage
+from langchain_core.messages import AIMessage, ToolMessage
 
 from app.agents.salon import ResumeAction
 from app.agents.salon.memory import store
 from app.core.clock import to_local
 from app.services.appointment import AppointmentService
+from app.services.service_catalog import ServiceCatalogService
 from scripts.smoke_native_booking import flow as smoke_flow
 from scripts.smoke_native_booking import validate_database_name
 from tests.fakes import tool_call
@@ -207,7 +208,9 @@ async def test_move_creates_a_pending_card_then_button_approves_it(salon, monkey
     assert done["interrupt"] is None
     [moved] = await AppointmentService(db).upcoming_for(user)
     assert to_local(moved.start_at) == tomorrow_at(9)
-    assert moved.service_ids == ["nail-son-gel"]
+    svc = await ServiceCatalogService(db).get_by_slug("nail-son-gel")
+    assert svc is not None
+    assert moved.service_ids == [str(svc.id)]
 
 
 async def test_cancel_creates_a_pending_card_then_button_approves_it(salon, monkeypatch):
@@ -230,6 +233,16 @@ async def test_cancel_creates_a_pending_card_then_button_approves_it(salon, monk
     assert await turns.booked_starts(db, user) == []
 
 
+def _last_service_id(messages) -> str:
+    for msg in reversed(messages):
+        if isinstance(msg, ToolMessage) and msg.name == "service_task" and msg.artifact:
+            for entry in msg.artifact.get("results", []):
+                services = entry.get("result", {}).get("services") or []
+                if services:
+                    return services[0]["id"]
+    raise AssertionError("service_task ToolMessage with service id not found")
+
+
 async def test_smoke_rejects_customer_visible_booking_confirmation_before_approval_card(test_db, monkeypatch):
     """`has_proposed_booking`/text heuristics still catch a premature "already booked"
     reply even when the production checkpoint shows a correctly pending card."""
@@ -240,7 +253,7 @@ async def test_smoke_rejects_customer_visible_booking_confirmation_before_approv
     turns.orchestrator(monkeypatch, [
         tool_call("service_task", {"request": "Identify gel polish."}),
         tool_call("appointment_task", turns.BOOK_15),
-        tool_call("propose_book", {"start_at": turns.ISO15, "service_ids": ["nail-son-gel"]}),
+        lambda msgs: tool_call("propose_book", {"start_at": turns.ISO15, "service_ids": [_last_service_id(msgs)]}),
         AIMessage(f"Em đề xuất sơn gel {turns.S15}, chị đồng ý không ạ?"),
     ])
     turns.subagents(monkeypatch, [
@@ -293,7 +306,7 @@ async def test_smoke_flow_runs_the_production_turn_boundary_end_to_end(
     model = turns.orchestrator(monkeypatch, [
         tool_call("service_task", {"request": "Identify gel polish."}),
         tool_call("appointment_task", turns.BOOK_15),
-        tool_call("propose_book", {"start_at": turns.ISO15, "service_ids": ["nail-son-gel"]}),
+        lambda msgs: tool_call("propose_book", {"start_at": turns.ISO15, "service_ids": [_last_service_id(msgs)]}),
         AIMessage(proposed),
     ])
     turns.subagents(monkeypatch, [
@@ -340,7 +353,7 @@ async def test_long_service_golden_preserves_adjacent_hour(test_db, monkeypatch)
     at = tomorrow_at(13)
     turns.orchestrator(monkeypatch, [
         tool_call("service_task", turns.DYE), tool_call("appointment_task", {"request": "HOLD exact requested slot"}),
-        tool_call("propose_book", {"start_at": at.isoformat(), "service_ids": ["toc-nhuom"]}),
+        lambda msgs: tool_call("propose_book", {"start_at": at.isoformat(), "service_ids": [_last_service_id(msgs)]}),
         AIMessage(f"Em đề xuất nhuộm tóc {turns.moment(at)['spoken']}, chị đồng ý không ạ?"),
     ])
     turns.subagents(monkeypatch, [

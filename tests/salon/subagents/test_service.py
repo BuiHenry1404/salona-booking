@@ -23,21 +23,21 @@ async def _tools(db, user):
 
 
 async def test_get_service_enum_is_the_active_catalogue(test_db):
-    await seed_mock_catalogue(test_db)
-    await ServiceCatalogService(test_db).upsert_many([
-        Service(id="toc-cu", category="toc", name="Duỗi kiểu cũ", price_min=100000,
+    ids = await seed_mock_catalogue(test_db)
+    inactive_ids = await ServiceCatalogService(test_db).upsert_many([
+        Service(slug="toc-cu", category="toc", name="Duỗi kiểu cũ", price_min=100000,
                 price_max=100000, duration_minutes=60, active=False),
     ])
     user = await a_user(test_db)
     tools = await _tools(test_db, user)
-    active = {service.id for service in await ServiceCatalogService(test_db).list()}
+    active = {str(service.id) for service in await ServiceCatalogService(test_db).list()}
 
     schema = convert_to_openai_tool(tools["get_service"])["function"]["parameters"]
     assert set(schema["properties"]["service_id"]["enum"]) == active
-    assert "toc-cu" not in active
+    assert inactive_ids["toc-cu"] not in active
 
-    payload = json.loads(await tools["get_service"].ainvoke({"service_id": "toc-nhuom"}))
-    assert payload["service"]["id"] == "toc-nhuom"
+    payload = json.loads(await tools["get_service"].ainvoke({"service_id": ids["toc-nhuom"]}))
+    assert payload["service"]["id"] == ids["toc-nhuom"]
     listed = json.loads(await tools["list_services"].ainvoke({"category": "toc"}))
     assert listed["services"] and {s["category"] for s in listed["services"]} == {"toc"}
     found = json.loads(await tools["search_services"].ainvoke({"query": "không có dịch vụ này"}))

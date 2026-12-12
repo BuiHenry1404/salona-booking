@@ -50,6 +50,7 @@ from app.core.vi_format import format_vi_hhmm
 from app.repositories.user import UserRepository
 from app.services.appointment import AppointmentService
 from app.services.proposal import ProposalService
+from app.services.service_catalog import ServiceCatalogService
 from tests.fakes import Hang, ScriptedChatModel, scripted, tool_call, tool_calls
 from tests.proposal_fixtures import prepare_proposal
 from tests.salon.subagents import (
@@ -808,8 +809,10 @@ def hair_list() -> list[AIMessage]:
 
 async def gel_at_10(db, user):
     """Lịch sơn gel (45') của khách lúc 10:00 mai."""
+    svc = await ServiceCatalogService(db).get_by_slug("nail-son-gel")
+    assert svc is not None
     return await AppointmentService(db).create(user, tomorrow_at(10), None,
-                                               service_ids=["nail-son-gel"])
+                                               service_ids=[str(svc.id)])
 
 
 async def test_two_subagents_and_a_rewrite_fit_in_one_turn(test_db, monkeypatch):
@@ -890,7 +893,7 @@ def haircut_price(amount: str) -> AIMessage:
 @pytest.mark.parametrize("amount, rewritten", [("khoảng 150 nghìn", False), ("200k", True)])
 async def test_price_question_is_answered_from_the_catalogue(test_db, monkeypatch, amount, rewritten):
     await default_hours(test_db)
-    await seed_mock_catalogue(test_db)
+    ids = await seed_mock_catalogue(test_db)
     user = await a_user(test_db)
     said = f"Dạ cắt tóc nữ {amount} ạ."
     good = "Dạ cắt tóc nữ từ 100 nghìn tới 150 nghìn ạ."
@@ -908,19 +911,19 @@ async def test_price_question_is_answered_from_the_catalogue(test_db, monkeypatc
     assert len(model.calls) == (3 if rewritten else 2)
     [row] = await ledger_rows(test_db, user)
     assert row["answer_source"] == "llm"
-    assert [f["service_id"] for f in row["facts"] if f["kind"] == "service"] == ["toc-cat-nu"]
+    assert [f["service_id"] for f in row["facts"] if f["kind"] == "service"] == [ids["toc-cat-nu"]]
 
 
 @pytest.mark.parametrize("price_first", [False, True])
 async def test_dye_booking_uses_current_service_evidence(test_db, monkeypatch, price_first):
     await default_hours(test_db)
-    await seed_mock_catalogue(test_db)
+    ids = await seed_mock_catalogue(test_db)
     user = await a_user(test_db)
     replies = [tool_call("service_task", DYE_PRICE), DYE_PRICE_REPLY] if price_first else []
     orchestrator(monkeypatch, replies + [
         tool_call("service_task", DYE),
         tool_call("appointment_task", {"request": "HOLD exact requested slot tomorrow at 9am."}),
-        tool_call("propose_book", {"start_at": ISO9, "service_ids": ["toc-nhuom"]}),
+        tool_call("propose_book", {"start_at": ISO9, "service_ids": [ids["toc-nhuom"]]}),
         AIMessage(OFFER_9_DYE_TEXT),
     ])
     subagents(monkeypatch, dye_found() * (2 if price_first else 1) + [
@@ -936,7 +939,7 @@ async def test_dye_booking_uses_current_service_evidence(test_db, monkeypatch, p
     done = completed(events)
     assert done["proposal"]["when_spoken"] == S9 and done["answer"] == OFFER_9_DYE_TEXT
     proposal = await ProposalService(test_db).latest(user, thread_id=done["thread_id"])
-    assert (proposal.service_ids, proposal.duration_minutes) == (["toc-nhuom"], 120)
+    assert (proposal.service_ids, proposal.duration_minutes) == ([ids["toc-nhuom"]], 120)
     assert {event.data["name"] for event in events if event.type == "tool_started"} >= {
         "service_task", "search_services", "hold_slot", "propose_book"}
 
@@ -965,7 +968,7 @@ async def test_named_but_unclear_service_is_asked_not_proposed(test_db, monkeypa
 async def test_move_after_a_price_question_keeps_its_length(test_db, monkeypatch):
     """Ruling R16: hỏi giá nhuộm rồi dời lịch sơn gel → vẫn 45', dịch vụ giữ nguyên."""
     await default_hours(test_db)
-    await seed_mock_catalogue(test_db)
+    ids = await seed_mock_catalogue(test_db)
     user = await a_user(test_db)
     appt = await gel_at_10(test_db, user)
     move_text = f"Dạ vâng, em đã tạo đề xuất dời lịch 10 giờ sáng mai sang {S9} để chị Lan xác nhận ạ."
@@ -995,7 +998,7 @@ async def test_move_after_a_price_question_keeps_its_length(test_db, monkeypatch
     completed(await turn(test_db, user, ButtonReply(str(proposal.id), "yes")))
     [moved] = await AppointmentService(test_db).upcoming_for(user)
     assert to_local(moved.start_at) == tomorrow_at(9)
-    assert (moved.duration_minutes, moved.service_ids) == (45, ["nail-son-gel"])
+    assert (moved.duration_minutes, moved.service_ids) == (45, [ids["nail-son-gel"]])
 
 
 async def test_list_and_cancel_after_a_price_list_are_allowed(test_db, monkeypatch):
@@ -2158,15 +2161,15 @@ async def test_checkpoint_answer_recovers_persisted_promotion_failures(test_db, 
     from tests.salon.subagents import seed_services
 
     await default_hours(test_db)
-    await seed_services(test_db)
+    ids = await seed_services(test_db)
     user = await a_user(test_db)
     monkeypatch.setattr(
         verify_module,
         "build_chat_model",
         lambda **kwargs: scripted([TruthVerdict(ok=True)] * 5, tags=("verifier",)),
     )
-    a_block = await AppointmentService(test_db).create(user, tomorrow_at(10), None, service_ids=["blk-45"])
-    a_move = await AppointmentService(test_db).create(user, tomorrow_at(14), None, service_ids=["blk-45"])
+    a_block = await AppointmentService(test_db).create(user, tomorrow_at(10), None, service_ids=[ids["blk-45"]])
+    a_move = await AppointmentService(test_db).create(user, tomorrow_at(14), None, service_ids=[ids["blk-45"]])
     from app.services.conversation_thread import ConversationThreadService
 
     thread, _ = await ConversationThreadService(test_db).current(str(user.id), now_utc())
@@ -2217,7 +2220,7 @@ async def test_post_publish_marks_dropped_proposals_reported(test_db, monkeypatc
     from app.services.conversation_thread import ConversationThreadService
 
     await default_hours(test_db)
-    await seed_mock_catalogue(test_db)
+    ids = await seed_mock_catalogue(test_db)
     user = await a_user(test_db)
     monkeypatch.setattr(
         verify_module,
@@ -2234,19 +2237,19 @@ async def test_post_publish_marks_dropped_proposals_reported(test_db, monkeypatc
             "kind": "book",
             "start_at": start,
             "duration_minutes": 45,
-            "service_ids": ["nail-son-gel"],
+            "service_ids": [ids["nail-son-gel"]],
             "status": "expired",
             "expires_at": now_utc() - timedelta(minutes=1),
             "recovery": {
                 "request": {
                     "intent_id": "p-exp-drop",
                     "kind": "book",
-                    "service_ids": ["nail-son-gel"],
+                    "service_ids": [ids["nail-son-gel"]],
                     "held": {"iso": start.isoformat(), "spoken": "3 giờ chiều mai"},
                     "next_requests": [{
                         "intent_id": "q-exp-drop",
                         "kind": "book",
-                        "service_ids": ["nail-son-gel"],
+                        "service_ids": [ids["nail-son-gel"]],
                         "held": {"iso": tomorrow_at(16).isoformat(), "spoken": "4 giờ chiều mai"},
                     }],
                 },
@@ -2281,7 +2284,7 @@ async def test_unpublished_typed_recovery_marks_dropped_proposals_reported(
     from app.services.conversation_thread import ConversationThreadService
 
     await default_hours(test_db)
-    await seed_mock_catalogue(test_db)
+    ids = await seed_mock_catalogue(test_db)
     user = await a_user(test_db)
     monkeypatch.setattr(
         verify_module,
@@ -2298,19 +2301,19 @@ async def test_unpublished_typed_recovery_marks_dropped_proposals_reported(
             "kind": "book",
             "start_at": start,
             "duration_minutes": 45,
-            "service_ids": ["nail-son-gel"],
+            "service_ids": [ids["nail-son-gel"]],
             "status": "expired",
             "expires_at": now_utc() - timedelta(minutes=1),
             "recovery": {
                 "request": {
                     "intent_id": "p-exp-unpub",
                     "kind": "book",
-                    "service_ids": ["nail-son-gel"],
+                    "service_ids": [ids["nail-son-gel"]],
                     "held": {"iso": start.isoformat(), "spoken": "3 giờ chiều mai"},
                     "next_requests": [{
                         "intent_id": "q-exp-unpub",
                         "kind": "book",
-                        "service_ids": ["nail-son-gel"],
+                        "service_ids": [ids["nail-son-gel"]],
                         "held": {"iso": tomorrow_at(16).isoformat(), "spoken": "4 giờ chiều mai"},
                     }],
                 },
