@@ -14,7 +14,7 @@ from langgraph.types import Command
 from motor.motor_asyncio import AsyncIOMotorDatabase
 from pydantic import Field
 
-from app.agents.salon.booking.lifecycle import _digest, submit_proposal
+from app.agents.salon.booking.submit import submit_proposal
 from app.agents.salon.orchestrator.middleware.budget import BudgetMiddleware
 from app.agents.salon.orchestrator.state import SalonContext, SalonState
 from app.agents.salon.shared.artifacts import recent_artifacts
@@ -91,10 +91,10 @@ def make_orchestrator_tools(
         runtime: ToolRuntime[SalonContext, SalonState],
     ) -> ToolMessage:
         """Check availability, validate booking or move slots, resolve existing appointments, or list upcoming appointments."""
-        rev = runtime.state.get("retime_revision")
+        snapshot = await holder.current()
         active_rev = (
-            rev
-            if rev and ensure_aware(runtime.context.asked_at) < ensure_aware(datetime.fromisoformat(rev["expires_at"]))
+            snapshot.retime_revision.to_context_dict()
+            if snapshot.retime_revision is not None
             else None
         )
         kd = resolve_known_day(
@@ -111,7 +111,7 @@ def make_orchestrator_tools(
             user=user,
             middleware=_budget(),
             known_day=kd,
-            snapshot=await holder.current(),
+            snapshot=snapshot,
             retime_revision=active_rev,
         )
 
@@ -174,8 +174,6 @@ def make_orchestrator_tools(
             asked_at=runtime.context.asked_at,
             holder=holder,
             messages=runtime.state["messages"],
-            retime_revision=runtime.state.get("retime_revision"),
-            previous_digest=_digest(runtime.state.get("booking_intent")),
             kind="book",
             start_at=start_at,
             service_ids=service_ids,
@@ -212,8 +210,6 @@ def make_orchestrator_tools(
             asked_at=runtime.context.asked_at,
             holder=holder,
             messages=runtime.state["messages"],
-            retime_revision=runtime.state.get("retime_revision"),
-            previous_digest=_digest(runtime.state.get("booking_intent")),
             kind="move",
             target_id=target_id,
             start_at=start_at,
@@ -245,8 +241,6 @@ def make_orchestrator_tools(
             asked_at=runtime.context.asked_at,
             holder=holder,
             messages=runtime.state["messages"],
-            retime_revision=runtime.state.get("retime_revision"),
-            previous_digest=_digest(runtime.state.get("booking_intent")),
             kind="cancel",
             target_id=target_id,
             lock=turn_lock,

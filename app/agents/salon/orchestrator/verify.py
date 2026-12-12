@@ -19,7 +19,7 @@ from motor.motor_asyncio import AsyncIOMotorDatabase
 from pydantic import BaseModel, Field
 
 from app.agents.llm import build_chat_model
-from app.agents.salon.booking.lifecycle import evaluate_option_b_drop_notice
+from app.agents.salon.booking.queue import evaluate_option_b_drop_notice
 from app.agents.salon.guard.templates import card_fallback_reply
 from app.agents.salon.orchestrator.state import SalonContext, SalonGraphState
 from app.agents.salon.shared.artifacts import (
@@ -30,20 +30,20 @@ from app.agents.salon.shared.artifacts import (
     turn_openers,
 )
 from app.agents.salon.shared.context import SnapshotHolder
+from app.agents.salon.shared.ledger import TurnLedger
 from app.agents.salon.shared.text_scan import scan_money
 from app.agents.salon.subagents.dispatch import (
     extract_content_filter_info,
     is_content_filter,
 )
-from app.agents.salon.turn.ledger import TurnLedger
-from app.core.clock import ensure_aware, now_utc, to_local
+from app.core.clock import ensure_aware, to_local
 from app.core.logging import get_logger
 from app.core.vi_format import format_vi_datetime
 from app.models.proposal import Proposal
 from app.models.service import canonical_service_id
 from app.models.user import User
-from app.repositories.proposal import ProposalRepository
 from app.services.appointment import AppointmentService
+from app.services.proposal import ProposalService
 from app.services.service_catalog import ServiceCatalogService
 
 logger = get_logger(__name__)
@@ -163,10 +163,14 @@ def _clean_turn_messages(
 
 
 async def _live_pending(db: AsyncIOMotorDatabase, context: SalonContext) -> Proposal | None:
-    live = await ProposalRepository(db).outstanding(context.user_id, thread_id=context.thread_id)
-    if live is None or live.status != "pending" or ensure_aware(live.expires_at) <= now_utc():
-        return None
-    return live
+    return await ProposalService(db).get_live_pending(context.user_id, thread_id=context.thread_id)
+
+
+async def _active_retime_dict(db: AsyncIOMotorDatabase, context: SalonContext) -> dict | None:
+    rev_doc = await ProposalService(db).active_retime_revision(
+        context.user_id, thread_id=context.thread_id, now=context.asked_at, turn_id=context.turn_id,
+    )
+    return rev_doc.to_context_dict() if rev_doc is not None else None
 
 
 async def _resolve_service_info(
@@ -182,7 +186,7 @@ async def _resolve_service_info(
         if live.service_ids:
             pending_sids = [canonical_service_id(s) for s in live.service_ids]
         elif live.appointment_id:
-            target = await AppointmentService(db).repo.get_by_id(live.appointment_id)
+            target = await AppointmentService(db).get_by_id(live.appointment_id)
             if target:
                 pending_sids = [canonical_service_id(s) for s in target.service_ids]
         needed.update(pending_sids)
@@ -192,7 +196,7 @@ async def _resolve_service_info(
         needed.update(canonical_service_id(s) for s in (retime_revision.get("service_ids") or []))
         for q in retime_revision.get("next_requests") or []:
             needed.update(canonical_service_id(s) for s in (q.get("service_ids") or []))
-    found = await ServiceCatalogService(db).repo.find_by_ids(list(needed)) if needed else {}
+    found = await ServiceCatalogService(db).find_by_ids(list(needed)) if needed else {}
     names = {sid: svc.name for sid, svc in found.items()}
     ranges = [(svc.price_min, svc.price_max) for svc in found.values()]
     return names, [names[s] for s in pending_sids if s in names], ranges
@@ -447,8 +451,9 @@ async def code_fallback_reply(
     snapshot = await holder.current()
     address = snapshot.customer.address_phrase
     live = await _live_pending(db, context)
+    retime_rev = await _active_retime_dict(db, context)
     catalog_names, pending_snames, _ = await _resolve_service_info(
-        db, live=live, retime_revision=state.get("retime_revision"),
+        db, live=live, retime_revision=retime_rev,
     )
     queued_summaries: list[str] = []
     if live is not None and live.recovery:
@@ -460,7 +465,7 @@ async def code_fallback_reply(
     nearest, qfields = _fallback_hints_from_turn(state.get("messages", []), context.turn_id)
     notices = list(state.get("dropped_notices") or [])
     opt_b = evaluate_option_b_drop_notice(
-        state.get("retime_revision"),
+        retime_rev,
         state.get("messages", []),
         turn_id=context.turn_id,
         address=address,
@@ -500,8 +505,9 @@ def build_verify_reply_node(
             return {"messages": cleaned, "verify_route": "done"}
 
         live = await _live_pending(db, ctx)
+        retime_rev = await _active_retime_dict(db, ctx)
         catalog_names, pending_snames, db_ranges = await _resolve_service_info(
-            db, live=live, retime_revision=state.get("retime_revision"),
+            db, live=live, retime_revision=retime_rev,
         )
         allowed_ranges = _recent_price_ranges(messages, ctx.turn_id) + db_ranges
 
@@ -529,7 +535,7 @@ def build_verify_reply_node(
                 turn_id=ctx.turn_id,
                 catalog_names=catalog_names,
                 pending_service_names=pending_snames,
-                pending_outcome=state.get("pending_outcome"),
+                pending_outcome=rec.decision.model_dump(mode="json") if (rec and rec.decision) else None,
                 model=verifier_model,
             )
 
@@ -580,7 +586,7 @@ def build_verify_reply_node(
         snapshot = await holder.current()
         notices = list(state.get("dropped_notices") or [])
         opt_b = evaluate_option_b_drop_notice(
-            state.get("retime_revision"),
+            retime_rev,
             messages,
             turn_id=ctx.turn_id,
             address=snapshot.customer.address_phrase,

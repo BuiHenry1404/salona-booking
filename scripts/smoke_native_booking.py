@@ -65,13 +65,12 @@ async def has_proposed_booking(book):
     async for item in checkpoint.get_checkpointer().alist(config, filter={"salon_turn_id": turn_id}):
         namespace = item.config["configurable"].get("checkpoint_ns", "")
         if namespace != "":
-            # `prepare_approval` (and `booking_commit_result`) live on the outer
+            # `prepare_approval` (and `proposal_interrupt_payload`) live on the outer
             # `SalonGraph`, never inside the nested `orchestrator:<id>` subgraph.
             continue
         state = item.checkpoint["channel_values"]
-        commit = state.get("booking_commit_result") or {}
-        if (state.get("turn_id") != turn_id or state.get("booking_committed_turn_id") != turn_id
-                or commit.get("status") != "committed" or commit.get("proposal_id") != book["proposal"]["id"]):
+        payload = state.get("proposal_interrupt_payload") or {}
+        if state.get("turn_id") != turn_id or payload.get("proposal_id") != book["proposal"]["id"]:
             continue
         messages = state.get("messages", [])
         segment = messages[current_turn_start(messages):]
@@ -103,6 +102,7 @@ async def flow(db):
     proposal_id = first["proposal"]["id"]
     proposal = await db.proposals.find_one({"_id": ObjectId(proposal_id), **owner})
     require(proposal and proposal["status"] == "pending" and proposal["service_ids"] == [ids["Sơn gel"]]
+            and (proposal.get("recovery") or {}).get("commit_turn_id") == first["turn_id"]
             and to_local(proposal["start_at"]).date() == date
             and to_local(proposal["start_at"]).strftime("%H:%M") == "15:00",
             "Pending proposal differs from the requested service or slot")

@@ -16,7 +16,7 @@ from langgraph.graph.state import CompiledStateGraph
 from langgraph.types import Command
 from motor.motor_asyncio import AsyncIOMotorDatabase
 
-from app.agents.salon.booking.lifecycle import reconcile
+from app.agents.salon.booking.queue import promote_next_requests
 from app.agents.salon.guard.templates import BUTTON_STALE_REPLY, button_reply
 from app.agents.salon.memory.long_term import consolidate_memory
 from app.agents.salon.memory.store import get_store
@@ -33,10 +33,10 @@ from app.agents.salon.shared.artifacts import (
     is_verify_hint,
 )
 from app.agents.salon.shared.context import SnapshotHolder, address_phrase
+from app.agents.salon.shared.ledger import EndedBy, TurnLedger
 from app.agents.salon.shared.schemas import PendingOutcome, TurnFact
 from app.agents.salon.turn.events import AgentEvent, current_interrupt, tool_event
-from app.agents.salon.turn.ledger import EndedBy, TurnLedger
-from app.core.clock import ensure_aware, now_ms, now_utc, to_local
+from app.core.clock import now_ms, now_utc, to_local
 from app.core.config import settings
 from app.core.errors import RateLimitedError
 from app.core.langfuse import get_callbacks, get_trace_metadata
@@ -44,8 +44,6 @@ from app.core.logging import get_logger
 from app.core.text import single_line
 from app.core.vi_format import format_vi_datetime
 from app.models.user import User
-from app.repositories.conversation_thread import ConversationThreadRepository
-from app.repositories.proposal import ProposalRepository
 from app.services.conversation_thread import ConversationThreadService
 from app.services.proposal import ProposalService
 from app.services.rate_limit import RateLimitService, too_fast_message
@@ -188,8 +186,7 @@ def _final_answer(turn: _Turn, state: dict, opener: HumanMessage) -> _Answer | N
     facts = artifact_facts(current_artifacts(segment, turn.turn_id)) if same else []
     ended_by: EndedBy = "fallback" if code else "answer"
     if turn.kind == "button":
-        status = (state.get("booking_control_result") or {}).get("status")
-        ended_by = "stale_button" if status == "stale" else "button"
+        ended_by = "stale_button" if state.get("decision_status") == "stale" else "button"
     return _Answer(reply.text, "code" if code else "llm", ended_by, facts)
 
 
@@ -219,9 +216,9 @@ async def _fallback(turn: _Turn, opener: HumanMessage, context: SalonContext, *,
         messages.append(opener)
     state["messages"] = messages
     facts = artifact_facts(current_artifacts(segment, turn.turn_id))
-    live_prop = await ProposalRepository(turn.db).outstanding(str(turn.user.id), thread_id=turn.thread_id)
-    has_live = live_prop is not None and live_prop.status == "pending" and ensure_aware(live_prop.expires_at) > now_utc()
-    if not (limit or facts or state.get("pending_outcome") or has_live or state.get("dropped_notices")):
+    live_prop = await ProposalService(turn.db).get_live_pending(turn.user, thread_id=turn.thread_id)
+    has_live = live_prop is not None
+    if not (limit or facts or has_live or state.get("dropped_notices")):
         return None
     text = await code_fallback_reply(turn.db, turn.holder, state, context)
     drop = set(broken_message_ids(segment))
@@ -274,11 +271,10 @@ async def _current_input(turn: _Turn, record: dict, context: SalonContext):
         recover = text and lost_gate and (expected is None or expected == lost_gate or own_execution)
         bootstrap = False
         if not current and not expected and not lost_gate and (text or legacy):
-            candidate = await ProposalService(turn.db).repo.outstanding(
-                str(turn.user.id), thread_id=turn.thread_id)
+            candidate = await ProposalService(turn.db).get_live_pending(turn.user, thread_id=turn.thread_id)
             # Old checkpoints may contain visible history. Only the scoped DB row
             # can establish an unbound legacy gate for a fresh typed request.
-            if candidate and candidate.status == "pending":
+            if candidate is not None:
                 bootstrap = not legacy or str(candidate.id) == legacy
                 if bootstrap:
                     target = str(candidate.id)
@@ -327,19 +323,30 @@ async def _checkpoint_answer(turn: _Turn, record: dict, context: SalonContext, o
     receipt = PendingOutcome.model_validate(record["decision"])
     if receipt.proposal_id != record.get("execution_proposal_id") and turn.kind == "button":
         raise _Rejected("conflict")
+    if receipt.outcome == "not_approvable":
+        data = await turn.holder.current()
+        address = data.customer.address_phrase
+        return _Answer(BUTTON_STALE_REPLY.format(address=address), "code", "stale_button")
     current = current_interrupt(snapshot)
     original_gate = current and current["id"] == record.get("execution_interrupt_id")
     unfinished = not current and snapshot.values.get("turn_id") in (None, turn.turn_id)
-    patch: dict = {}
     if original_gate or unfinished:
-        patch = await reconcile(snapshot.values, db=turn.db, user=turn.user, thread_id=turn.thread_id,
-                                holder=turn.holder, asked_at=turn.asked_at, recovery_turn_id=turn.turn_id)
-        if patch.get("pending_outcome"):
-            receipt = PendingOutcome.model_validate(patch["pending_outcome"])
-        else:
-            fresh_rec = await turn.ledger.record(turn.turn_id)
-            if fresh_rec and fresh_rec.decision:
-                receipt = fresh_rec.decision
+        proposal = await ProposalService(turn.db).get(
+            turn.user, receipt.proposal_id, thread_id=turn.thread_id,
+        )
+        if proposal is not None:
+            promo = await promote_next_requests(
+                turn.db,
+                turn.user,
+                thread_id=turn.thread_id,
+                proposal=proposal,
+                outcome=receipt,
+                asked_at=turn.asked_at,
+                holder=turn.holder,
+                ledger=turn.ledger,
+                turn_id=turn.turn_id,
+            )
+            receipt = promo.outcome or receipt
     data = await turn.holder.current()
     address = data.customer.address_phrase
     if receipt.outcome == "superseded":
@@ -355,8 +362,11 @@ async def _checkpoint_answer(turn: _Turn, record: dict, context: SalonContext, o
                                       additional_kwargs={BUTTON_MARK: True})
             messages.append(opener)
         messages.append(AIMessage(reply, id=f"reply-{turn.turn_id}", additional_kwargs=dict(CODE_SOURCE)))
-        await turn.agent.aupdate_state(turn.config, {**patch, "turn_id": turn.turn_id, "messages": messages},
-                                       as_node="orchestrator")
+        await turn.agent.aupdate_state(
+            turn.config,
+            {"turn_id": turn.turn_id, "decision_status": "decided", "messages": messages},
+            as_node="orchestrator",
+        )
         await turn.agent.ainvoke({"prepare_only": True}, turn.config, context=context)
     return _Answer(reply, "code", "button" if turn.kind == "button" else "fallback")
 
@@ -454,7 +464,7 @@ async def open_booking_thread(db: AsyncIOMotorDatabase, user: User, *, thread_id
                 return {"thread_id": None, "thread_day": None, "proposal": None, "interrupt": None}
     if not isinstance(thread_id, str):
         return {"error": "invalid_thread"}
-    thread = await threads.repository.owned(user_id, thread_id)
+    thread = await threads.owned(user_id, thread_id)
     if thread is None:
         return {"error": "invalid_thread"}
     thread_id = str(thread.id)
@@ -473,8 +483,8 @@ async def _open_gate(db, user, thread_id, day):
     result = {"thread_id": thread_id, "thread_day": day, "proposal": None, "interrupt": None}
     user_id = str(user.id)
     now = now_utc()
-    candidate = await ProposalService(db).repo.outstanding(user_id, thread_id=thread_id)
-    if candidate is None or candidate.status != "pending" or candidate.expires_at <= now:
+    candidate = await ProposalService(db).get_live_pending(user, thread_id=thread_id)
+    if candidate is None or candidate.expires_at <= now:
         return result
     holder = SnapshotHolder(db, user, asked_at=now, thread_id=thread_id)
     graph = build_salon_graph(db, user, holder)
@@ -520,7 +530,7 @@ async def _resolve(db, user, question, client_message_id, thread_id, interrupt_i
     ledger = TurnLedger(db)
     threads = ConversationThreadService(db)
     if thread_id is not None:
-        owned = await threads.repository.owned(user_id, thread_id)
+        owned = await threads.owned(user_id, thread_id)
         if not owned:
             raise _Rejected("invalid_thread")
         thread_id = str(owned.id)
@@ -585,7 +595,7 @@ async def _supersede(turn: _Turn, running: _Running, record: dict):
 
 def _build_turn(db, user, ledger, record, *, mark_protected: Callable[[], None] | None = None):
     turn_id, thread_id, asked_at = record["turn_id"], record["thread_id"], record["asked_at"]
-    holder = SnapshotHolder(db, user, asked_at=asked_at, thread_id=thread_id)
+    holder = SnapshotHolder(db, user, asked_at=asked_at, thread_id=thread_id, turn_id=turn_id)
     agent = build_salon_graph(db, user, holder)
     metadata = get_trace_metadata(user_id=str(user.id), conversation_id=thread_id)
     return _Turn(db, user, turn_id, thread_id, asked_at, record["kind"], ledger, holder, agent, {
@@ -597,7 +607,7 @@ def _build_turn(db, user, ledger, record, *, mark_protected: Callable[[], None] 
 async def _publish(turn: _Turn, record: dict, answer: _Answer, current, proposal, answered_at: datetime) -> AgentEvent:
     payload = {"answer": answer.text, "proposal": proposal, "interrupt": current, "thread_id": turn.thread_id,
                "turn_id": turn.turn_id, "client_message_id": record["client_message_id"]}
-    thread = await ConversationThreadRepository(turn.db).owned(str(turn.user.id), turn.thread_id)
+    thread = await ConversationThreadService(turn.db).owned(str(turn.user.id), turn.thread_id)
     if thread is not None:
         payload["thread_day"] = thread.day.isoformat()
     request = record["request"]
@@ -611,9 +621,13 @@ async def _publish(turn: _Turn, record: dict, answer: _Answer, current, proposal
 async def _mark_dropped_reported(
     db: AsyncIOMotorDatabase, user: User, thread_id: str, state_values: dict | None,
 ) -> None:
-    repo = ProposalRepository(db)
-    for exp_id in (state_values or {}).get("dropped_proposal_ids") or []:
-        await repo.mark_dropped_reported(str(user.id), exp_id, thread_id=thread_id)
+    values = state_values or {}
+    await ProposalService(db).mark_drops_reported(
+        user,
+        thread_id=thread_id,
+        proposal_ids=values.get("dropped_proposal_ids") or (),
+        retime_proposal_ids=values.get("dropped_retime_proposal_ids") or (),
+    )
 
 
 async def _unpublished(turn: _Turn, record: dict) -> AgentEvent | None:
@@ -631,8 +645,8 @@ async def _unpublished(turn: _Turn, record: dict) -> AgentEvent | None:
         proposal = None
         if current:
             value = current["value"]
-            original = await ProposalService(turn.db).repo.get_owned(
-                str(turn.user.id), value["proposal_id"], thread_id=turn.thread_id)
+            original = await ProposalService(turn.db).get_owned_raw(
+                turn.user, value["proposal_id"], thread_id=turn.thread_id)
             if original is None or original.kind != value["kind"]:
                 raise _Rejected("stale")
             proposal = {"id": value["proposal_id"], "kind": value["kind"], "expires_at": value["expires_at"],
@@ -670,7 +684,7 @@ async def _execute(db, user, ledger, record, running, events) -> AgentEvent:
     previous = None
     threads = ConversationThreadService(db)
     if record.get("open_thread"):
-        thread, opened = await threads.repository.open_automatic(
+        thread, opened = await threads.open_automatic(
             user_id=str(user.id), day=to_local(record["asked_at"]).date(), started_at=record["asked_at"],
             previous_id=record["previous_thread_id"], thread_id=thread_id)
         if str(thread.id) != thread_id:
@@ -678,7 +692,7 @@ async def _execute(db, user, ledger, record, running, events) -> AgentEvent:
         if opened:
             previous = thread.previous_id
     if not record.get("dispatch_mode"):
-        await threads.repository.touch(thread_id, last_turn_at=record["asked_at"])
+        await threads.touch(thread_id, last_turn_at=record["asked_at"])
     running.admitted.set()
     turn = turn or _build_turn(db, user, ledger, record, mark_protected=_mark_protected)
     await _supersede(turn, running, record)

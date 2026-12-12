@@ -1,4 +1,4 @@
-"""Checkpointed native booking intent and per-invocation salon context."""
+"""Checkpointed per-turn controls and per-invocation salon context."""
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Callable, Literal, Optional
@@ -6,28 +6,28 @@ from typing import Callable, Literal, Optional
 from langchain.agents import AgentState
 from typing_extensions import NotRequired
 
+from app.agents.salon.booking.contracts import (
+    ApprovalPayload,
+    DecisionRoute,
+    DecisionStatus,
+    EntryRoute,
+    VerifyRoute,
+)
 from app.agents.salon.shared.schemas import PendingOutcome
 
 
 class SalonState(AgentState[dict]):
-    """Current turn controls and durable booking state."""
+    """Per-turn controls; conversation messages are the only cross-turn memory."""
 
     turn_id: NotRequired[str]
     turn_kind: NotRequired[Literal["typed", "button"]]
-    pending_decided: NotRequired[bool]
-    pending_outcome: NotRequired[Optional[dict]]
     verify_retries: NotRequired[int]
-    retime_revision: NotRequired[Optional[dict]]
     dropped_notices: NotRequired[list[str]]
     dropped_proposal_ids: NotRequired[list[str]]
-
-    booking_intent: NotRequired[Optional[dict]]
+    dropped_retime_proposal_ids: NotRequired[list[str]]
     last_customer_at: NotRequired[Optional[str]]
-    booking_committed_turn_id: NotRequired[Optional[str]]
-    booking_control_result: NotRequired[Optional[dict]]
-    booking_commit_result: NotRequired[Optional[dict]]
-    # UI projection of the proposal persisted in Mongo.
-    proposal_interrupt_payload: NotRequired[Optional[dict]]
+    # Ephemeral UI projection built fresh from Mongo in prepare_approval before interrupt().
+    proposal_interrupt_payload: NotRequired[Optional[ApprovalPayload]]
 
 
 @dataclass
@@ -55,7 +55,9 @@ class SalonGraphState(SalonState):
     prepared_turn_id: NotRequired[Optional[str]]
     resume_turn_id: NotRequired[Optional[str]]
     resume_request: NotRequired[Optional[dict]]
-    decision_action: NotRequired[Optional[str]]
+    decision_action: NotRequired[Optional[Literal["approve", "reject", "change_time"]]]
     decision_target: NotRequired[Optional[str]]
-    entry_route: NotRequired[str]
-    verify_route: NotRequired[str]
+    decision_status: NotRequired[Optional[DecisionStatus]]
+    entry_route: NotRequired[EntryRoute]
+    verify_route: NotRequired[VerifyRoute]
+    decision_route: NotRequired[DecisionRoute]

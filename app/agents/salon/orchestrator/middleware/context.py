@@ -84,7 +84,7 @@ def _render_recently_verified(
     *,
     turn_id: str,
     retime_revision: dict | None,
-    booking_intent: dict | None,
+    pending_next_requests: Sequence[dict] = (),
     asked_at: datetime,
 ) -> str:
     lines: list[str] = []
@@ -121,10 +121,10 @@ def _render_recently_verified(
         if seen_targets:
             parts.append("targets=" + ", ".join(f"{tid} ({sp})" for tid, sp in seen_targets.items()))
         lines.append("Recently verified: " + "; ".join(parts))
-    if booking_intent and booking_intent.get("next_requests"):
+    if pending_next_requests:
         q_desc = [
             f"{q.get('kind')}({(q.get('held') or q.get('previous_at') or {}).get('spoken') or ''})"
-            for q in booking_intent["next_requests"]
+            for q in pending_next_requests
         ]
         lines.append("Pending card queue: " + ", ".join(q_desc))
     if retime_revision and ensure_aware(asked_at) < ensure_aware(datetime.fromisoformat(retime_revision["expires_at"])):
@@ -186,11 +186,17 @@ class ContextMiddleware(AgentMiddleware[SalonState, SalonContext]):
             memory_text=memory_text,
             now=now_utc(),
         )
+        retime_rev = (
+            snapshot.retime_revision.to_context_dict()
+            if snapshot.retime_revision is not None
+            else None
+        )
+        pending_next = snapshot.pending.next_requests if snapshot.pending is not None else ()
         extra = _render_recently_verified(
             messages,
             turn_id=turn_id,
-            retime_revision=state.get("retime_revision"),
-            booking_intent=state.get("booking_intent"),
+            retime_revision=retime_rev,
+            pending_next_requests=pending_next,
             asked_at=asked_at,
         )
         if extra:
