@@ -27,11 +27,6 @@ from langchain_core.messages import (
 
 from app.agents import checkpoint
 from app.agents.salon import TURN_ERROR_MESSAGE, AgentEvent, ButtonReply, run_turn
-from app.agents.salon.guard.templates import (
-    BUTTON_STALE_REPLY,
-    FIELD_QUESTION,
-    GENERIC_FALLBACK,
-)
 from app.agents.salon.memory import long_term
 from app.agents.salon.memory.long_term import MEMORY_NAMESPACE
 from app.agents.salon.orchestrator import agent as agent_module
@@ -42,6 +37,11 @@ from app.agents.salon.orchestrator.verify import TruthVerdict
 from app.agents.salon.shared import context as context_module
 from app.agents.salon.shared.ledger import TurnLedger
 from app.agents.salon.shared.schemas import Moment, PendingOutcome
+from app.agents.salon.shared.templates import (
+    BUTTON_STALE_REPLY,
+    FIELD_QUESTION,
+    GENERIC_FALLBACK,
+)
 from app.agents.salon.turn import run as run_module
 from app.agents.salon.turn.events import TOOL_LABELS
 from app.core.clock import TZ, now_utc, to_local
@@ -1923,7 +1923,7 @@ async def test_collecting_intent_survives_a_mongo_saver_restart(test_db, monkeyp
 async def test_authenticated_open_races_first_input_on_same_gate(test_db, monkeypatch, first_input):
     from langgraph.graph.state import CompiledStateGraph
 
-    from app.services.socketio_service import SocketIOService
+    from app.realtime.socketio_service import SocketIOService
 
     await default_hours(test_db)
     owner = await a_user(test_db)
@@ -1982,7 +1982,7 @@ async def test_authenticated_open_races_first_input_on_same_gate(test_db, monkey
 
 
 async def test_authenticated_open_only_prepares_migrated_interrupt(test_db, monkeypatch):
-    from app.services.socketio_service import SocketIOService
+    from app.realtime.socketio_service import SocketIOService
 
     await default_hours(test_db)
     user = await a_user(test_db)

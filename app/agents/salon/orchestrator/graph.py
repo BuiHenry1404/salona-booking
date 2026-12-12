@@ -18,7 +18,6 @@ from app.agents.salon.booking.queue import (
     format_expired_drop_notice,
     promote_next_requests,
 )
-from app.agents.salon.guard.templates import BUTTON_STALE_REPLY, button_reply
 from app.agents.salon.orchestrator.agent import build_orchestrator
 from app.agents.salon.orchestrator.decide import decide_and_advance
 from app.agents.salon.orchestrator.middleware.turns import BUTTON_MARK
@@ -26,6 +25,7 @@ from app.agents.salon.orchestrator.state import SalonContext, SalonGraphState
 from app.agents.salon.orchestrator.verify import build_verify_reply_node
 from app.agents.salon.shared.context import SnapshotHolder, address_phrase
 from app.agents.salon.shared.ledger import TurnLedger
+from app.agents.salon.shared.templates import BUTTON_STALE_REPLY, button_reply
 from app.core.clock import to_local
 from app.core.config import settings
 from app.core.vi_format import format_vi_datetime

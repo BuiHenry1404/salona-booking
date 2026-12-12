@@ -5,9 +5,9 @@ import pytest
 from app.agents import salon
 from app.agents.salon import TURN_ERROR_MESSAGE, AgentEvent, ButtonReply
 from app.agents.salon.turn.events import TOOL_LABELS
-from app.services import socketio_service
+from app.realtime import socketio_service
+from app.realtime.socketio_service import SocketIOService
 from app.services.auth import AuthService
-from app.services.socketio_service import SocketIOService
 
 pytestmark = pytest.mark.asyncio
 
@@ -57,7 +57,7 @@ async def test_send_message_runs_the_salon_turn(service, test_db, monkeypatch):
         for event in script:
             yield event
 
-    monkeypatch.setattr("app.services.socketio_service.run_turn", fake_turn)
+    monkeypatch.setattr("app.realtime.socketio_service.run_turn", fake_turn)
 
     await service.handle_message(sid="s1", user=user, message="  mai 3h được không  ")
 
@@ -73,7 +73,7 @@ async def test_every_event_goes_only_to_that_users_socket(service, test_db, monk
         yield AgentEvent("turn_started")
         yield AgentEvent("complete", {"answer": "riêng tư", "proposal": None})
 
-    monkeypatch.setattr("app.services.socketio_service.run_turn", fake_turn)
+    monkeypatch.setattr("app.realtime.socketio_service.run_turn", fake_turn)
     await service.handle_message(sid="s1", user=user, message="hỏi gì đó")
 
     assert {room for _, _, room in service.sio.sent} == {"s1"}
@@ -86,7 +86,7 @@ async def test_agent_failure_emits_error_not_a_crash(service, test_db, monkeypat
         raise RuntimeError("hỏng")
         yield  # pragma: no cover
 
-    monkeypatch.setattr("app.services.socketio_service.run_turn", broken)
+    monkeypatch.setattr("app.realtime.socketio_service.run_turn", broken)
     await service.handle_message(sid="s1", user=user, message="gì đó")
 
     assert "error" in service.sio.events()
@@ -269,7 +269,7 @@ class TestConfirmProposalEvent:
             received["reply"] = reply
             yield AgentEvent("complete", {"answer": "Dạ xong rồi ạ", "proposal": None})
 
-        monkeypatch.setattr("app.services.socketio_service.run_turn", fake_turn)
+        monkeypatch.setattr("app.realtime.socketio_service.run_turn", fake_turn)
 
         rate_limit_calls = []
         monkeypatch.setattr(
@@ -294,7 +294,7 @@ class TestConfirmProposalEvent:
             called.append(reply)
             yield AgentEvent("complete", {"answer": "x", "proposal": None})
 
-        monkeypatch.setattr("app.services.socketio_service.run_turn", fake_turn)
+        monkeypatch.setattr("app.realtime.socketio_service.run_turn", fake_turn)
 
         await service.handle_button(sid="s1", user=user,
                                     data={"proposal_id": "p1", "decision": "maybe"})
@@ -314,7 +314,7 @@ class TestConfirmProposalEvent:
             called.append(reply)
             yield AgentEvent("complete", {"answer": "x", "proposal": None})
 
-        monkeypatch.setattr("app.services.socketio_service.run_turn", fake_turn)
+        monkeypatch.setattr("app.realtime.socketio_service.run_turn", fake_turn)
 
         await service.handle_button(sid="s1", user=user,
                                     data={"proposal_id": "p1", "decision": ["yes"]})
@@ -342,7 +342,7 @@ class TestConfirmProposalEvent:
             called.append(reply)
             yield AgentEvent("complete", {"answer": "x", "proposal": None})
 
-        monkeypatch.setattr("app.services.socketio_service.run_turn", fake_turn)
+        monkeypatch.setattr("app.realtime.socketio_service.run_turn", fake_turn)
 
         await handler("s1", ["x"])
 

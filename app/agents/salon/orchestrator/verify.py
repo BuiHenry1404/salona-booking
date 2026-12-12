@@ -20,7 +20,6 @@ from pydantic import BaseModel, Field
 
 from app.agents.llm import build_chat_model
 from app.agents.salon.booking.queue import evaluate_option_b_drop_notice
-from app.agents.salon.guard.templates import card_fallback_reply
 from app.agents.salon.orchestrator.state import SalonContext, SalonGraphState
 from app.agents.salon.shared.artifacts import (
     VERIFY_HINT_MARK,
@@ -31,6 +30,7 @@ from app.agents.salon.shared.artifacts import (
 )
 from app.agents.salon.shared.context import SnapshotHolder
 from app.agents.salon.shared.ledger import TurnLedger
+from app.agents.salon.shared.templates import card_fallback_reply
 from app.agents.salon.shared.text_scan import scan_money
 from app.agents.salon.subagents.dispatch import (
     extract_content_filter_info,

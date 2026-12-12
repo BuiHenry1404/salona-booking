@@ -8,11 +8,11 @@ from datetime import datetime, timedelta
 
 import pytest
 
-from app.agents.salon.guard.templates import button_reply
 from app.agents.salon.orchestrator.decide import apply_decision, decide_and_advance
 from app.agents.salon.shared.context import SnapshotHolder
 from app.agents.salon.shared.ledger import TurnLedger
 from app.agents.salon.shared.schemas import Moment, PendingView
+from app.agents.salon.shared.templates import button_reply
 from app.core.clock import TZ, now_utc, to_local
 from app.core.vi_format import format_vi_datetime
 from app.services.appointment import AppointmentService

@@ -11,7 +11,7 @@ from app.core.config import settings
 from app.core.errors import AppError
 from app.core.logging import configure_logging
 from app.api.v1.routers import api_router
-from app.services.socketio_service import SocketIOService
+from app.realtime.socketio_service import SocketIOService
 from app.infrastructure.database import create_mongodb_connection
 
 # Configure structured logging

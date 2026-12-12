@@ -14,7 +14,7 @@ FORBIDDEN_REPOS = frozenset({
     "ServiceRepository",
 })
 
-LOWER_LAYERS = frozenset({"booking", "subagents", "guard", "memory", "shared"})
+LOWER_LAYERS = frozenset({"booking", "subagents", "memory", "shared"})
 UPPER_LAYERS = frozenset({"orchestrator", "turn"})
 
 
@@ -91,3 +91,20 @@ def test_salon_agents_do_not_bypass_services_via_repositories():
                 if imported:
                     violations.append(f"{rel}:{node.lineno} import {imported}")
     assert violations == [], f"Repository bypasses found: {violations}"
+
+
+def test_services_layer_does_not_import_agents():
+    """Business services (`app/services/`) must never import upward into `app/agents/`."""
+    services_root = ROOT / "app" / "services"
+    violations: list[str] = []
+    for path in sorted(services_root.rglob("*.py")):
+        rel = str(path.relative_to(ROOT))
+        tree = ast.parse(path.read_text(encoding="utf-8"), filename=rel)
+        for node in ast.walk(tree):
+            if isinstance(node, ast.ImportFrom) and (node.module or "").startswith("app.agents"):
+                violations.append(f"{rel}:{node.lineno} from {node.module}")
+            elif isinstance(node, ast.Import):
+                for alias in node.names:
+                    if alias.name.startswith("app.agents"):
+                        violations.append(f"{rel}:{node.lineno} import {alias.name}")
+    assert violations == [], f"Services layer imports app.agents: {violations}"

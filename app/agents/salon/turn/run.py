@@ -17,7 +17,6 @@ from langgraph.types import Command
 from motor.motor_asyncio import AsyncIOMotorDatabase
 
 from app.agents.salon.booking.queue import promote_next_requests
-from app.agents.salon.guard.templates import BUTTON_STALE_REPLY, button_reply
 from app.agents.salon.memory.long_term import consolidate_memory
 from app.agents.salon.memory.store import get_store
 from app.agents.salon.orchestrator.agent import recursion_limit
@@ -35,6 +34,7 @@ from app.agents.salon.shared.artifacts import (
 from app.agents.salon.shared.context import SnapshotHolder, address_phrase
 from app.agents.salon.shared.ledger import EndedBy, TurnLedger
 from app.agents.salon.shared.schemas import PendingOutcome, TurnFact
+from app.agents.salon.shared.templates import BUTTON_STALE_REPLY, button_reply
 from app.agents.salon.turn.events import AgentEvent, current_interrupt, tool_event
 from app.core.clock import now_ms, now_utc, to_local
 from app.core.config import settings
