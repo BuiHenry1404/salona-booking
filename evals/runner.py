@@ -18,7 +18,7 @@ from motor.motor_asyncio import AsyncIOMotorDatabase
 
 from app.agents.checkpoint import get_checkpointer
 from app.agents.salon import ResumeAction, run_turn
-from app.agents.salon.turn.ledger import LEDGER_COLLECTION
+from app.agents.salon.shared.ledger import LEDGER_COLLECTION
 from app.core.clock import TZ, now_utc, to_local
 from app.core.config import settings
 from app.infrastructure.database import drop_legacy_service_id_index, ensure_indexes

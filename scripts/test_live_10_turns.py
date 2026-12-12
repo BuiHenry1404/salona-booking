@@ -45,7 +45,7 @@ from uuid import uuid4
 from motor.motor_asyncio import AsyncIOMotorClient
 
 from app.agents.salon import ResumeAction, run_turn
-from app.agents.salon.turn.ledger import LEDGER_COLLECTION
+from app.agents.salon.shared.ledger import LEDGER_COLLECTION
 from app.core.clock import TZ, local_day_bounds, now_utc, to_local
 from app.core.config import settings
 from app.core.vi_format import format_vi_hhmm

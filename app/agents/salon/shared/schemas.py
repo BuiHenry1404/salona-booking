@@ -90,6 +90,7 @@ class PendingView(BaseModel):
     target_id: Optional[str] = None
     service_ids: list[str]
     unclear_count: int
+    next_requests: list[dict] = Field(default_factory=list)
 
 
 class PromotionFailure(BaseModel):

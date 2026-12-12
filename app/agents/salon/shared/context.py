@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+from copy import deepcopy
 from datetime import date, datetime, timedelta
 from typing import Literal
 
@@ -18,7 +19,7 @@ from app.core.clock import to_local
 from app.core.text import single_line
 from app.core.vi_format import derive_address, format_vi_datetime, format_vi_hhmm
 from app.models.appointment import NOTE_MAX, Appointment
-from app.models.proposal import Proposal
+from app.models.proposal import Proposal, RetimeRevisionDoc
 from app.models.service import canonical_service_id
 from app.models.shop import ShopHours, ShopStatusView
 from app.models.user import FULL_NAME_MAX, STAFF_NOTE_MAX, User
@@ -103,6 +104,7 @@ class TurnSnapshot(BaseModel):
     shop_status: ShopStatusView
     upcoming: list[AppointmentView]
     pending: PendingView | None = None
+    retime_revision: RetimeRevisionDoc | None = None
 
 
 Audience = Literal["orchestrator", "appointment", "shop_info", "service"]
@@ -146,7 +148,7 @@ async def _service_names(catalog: ServiceCatalogService, ids: list[str]) -> dict
     còn trong danh mục bị bỏ qua thay vì làm hỏng cả lượt)."""
     if not ids:
         return {}
-    found = await catalog.repo.find_by_ids(ids)
+    found = await catalog.find_by_ids(ids)
     return {sid: svc.name for sid, svc in found.items()}
 
 
@@ -187,6 +189,11 @@ def _pending_view(proposal, *, now: datetime) -> PendingView | None:
 
 
 def pending_view(proposal: Proposal) -> PendingView:
+    queued = (
+        deepcopy(proposal.recovery.request.get("next_requests") or [])
+        if proposal.recovery is not None
+        else []
+    )
     return PendingView(
         id=str(proposal.id),
         kind=proposal.kind,
@@ -195,11 +202,17 @@ def pending_view(proposal: Proposal) -> PendingView:
         target_id=proposal.appointment_id,
         service_ids=list(proposal.service_ids or []),
         unclear_count=proposal.unclear_count,
+        next_requests=queued,
     )
 
 
 async def load_snapshot(
-    db: AsyncIOMotorDatabase, user: User, *, asked_at: datetime, thread_id: str,
+    db: AsyncIOMotorDatabase,
+    user: User,
+    *,
+    asked_at: datetime,
+    thread_id: str,
+    turn_id: str | None = None,
 ) -> TurnSnapshot:
     """Load current business data for the authorized thread."""
     now_local = to_local(asked_at)
@@ -212,12 +225,13 @@ async def load_snapshot(
 
     user_id = str(user.id)
     (
-        shop_hours, shop_status, upcoming_appts, proposal,
+        shop_hours, shop_status, upcoming_appts, proposal, retime_rev,
     ) = await asyncio.gather(
         shop.get_hours(),
         shop.get_status(),
         appointments.upcoming_for(user),
         proposals.latest(user, thread_id=thread_id),
+        proposals.active_retime_revision(user, thread_id=thread_id, now=asked_at, turn_id=turn_id),
     )
 
     upcoming_appts = upcoming_appts[:_MAX_UPCOMING]
@@ -241,6 +255,7 @@ async def load_snapshot(
         shop_status=shop_status,
         upcoming=upcoming,
         pending=_pending_view(proposal, now=asked_at),
+        retime_revision=retime_rev,
     )
 
 
@@ -388,12 +403,19 @@ class SnapshotHolder:
     `mark_stale()` rồi `current()` lần sau đọc lại."""
 
     def __init__(
-        self, db: AsyncIOMotorDatabase, user: User, *, asked_at: datetime, thread_id: str,
+        self,
+        db: AsyncIOMotorDatabase,
+        user: User,
+        *,
+        asked_at: datetime,
+        thread_id: str,
+        turn_id: str | None = None,
     ) -> None:
         self._db = db
         self._user = user
         self._asked_at = asked_at
         self._thread_id = thread_id
+        self._turn_id = turn_id
         self._snapshot: TurnSnapshot | None = None
         # Tăng mỗi lần `mark_stale()` (Task 13): một lần đọc bắt đầu TRƯỚC khi
         # DB đổi (vd hai tool cùng vòng, một cái vừa duyệt đề xuất) không được
@@ -404,7 +426,11 @@ class SnapshotHolder:
         while self._snapshot is None:
             generation = self._generation
             snapshot = await load_snapshot(
-                self._db, self._user, asked_at=self._asked_at, thread_id=self._thread_id,
+                self._db,
+                self._user,
+                asked_at=self._asked_at,
+                thread_id=self._thread_id,
+                turn_id=self._turn_id,
             )
             if generation == self._generation:
                 self._snapshot = snapshot
