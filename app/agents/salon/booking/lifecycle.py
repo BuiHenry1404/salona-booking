@@ -12,6 +12,7 @@ from pydantic import TypeAdapter
 from app.agents.salon.booking.contracts import QueuedBookingRequest
 from app.agents.salon.booking.controller import BookingIntentController, _day_moment
 from app.agents.salon.orchestrator.state import SalonState
+from app.agents.salon.shared.artifacts import grounded_service_rows
 from app.agents.salon.shared.context import pending_view
 from app.agents.salon.shared.schemas import Moment, PendingOutcome, PromotionFailure
 from app.agents.salon.turn.ledger import TurnLedger
@@ -99,6 +100,7 @@ def _refusal(
     at: dict | None = None,
     nearest: list[dict] | None = None,
     target_id: str | None = None,
+    question_fields: Sequence[str] | None = None,
     extra: dict | None = None,
 ) -> tuple[dict, dict]:
     content: dict[str, Any] = {"error": error}
@@ -119,6 +121,8 @@ def _refusal(
         "target_id": target_id,
         "nearest": nearest or [],
     }
+    if question_fields:
+        artifact["question_fields"] = list(question_fields)
     return content, artifact
 
 
@@ -220,19 +224,8 @@ def _services_grounded(
     if active_rev is not None:
         grounded_sids.update(canonical_service_id(s) for s in (active_rev.get("service_ids") or []))
     for art in recent:
-        if art.get("domain") != "service":
-            continue
-        sub_status = art.get("subagent_status")
-        for entry in _valid_entries(art):
-            st, res = entry.get("source_tool"), entry["result"]
-            if st == "get_service" and isinstance(res.get("service"), dict) and res["service"].get("id"):
-                grounded_sids.add(canonical_service_id(res["service"]["id"]))
-            elif st == "search_services":
-                rows = res.get("services") or []
-                if len(rows) == 1 or (len(rows) > 1 and sub_status == "ok"):
-                    grounded_sids.update(
-                        canonical_service_id(r["id"]) for r in rows if isinstance(r, dict) and r.get("id")
-                    )
+        for row in grounded_service_rows(art):
+            grounded_sids.add(canonical_service_id(row["id"]))
     return all(canonical_service_id(sid) in grounded_sids for sid in sids)
 
 
@@ -847,6 +840,57 @@ class _Lifecycle:
                     return _refusal(
                         turn_id, kind, "unverified_service", at=moment, target_id=target_id,
                         hint="Look up services with service_task before proposing.",
+                    )
+            elif kind in {"book", "move"}:
+                # Check 4b: block empty service_ids when a matching-purpose lookup remained unclear or failed
+                want_purpose = "book" if kind == "book" else "change_service"
+                for art in current_only:
+                    if art.get("domain") != "service":
+                        continue
+                    art_purpose = art.get("purpose")
+                    is_need_info_service = (
+                        art.get("subagent_status") == "need_info"
+                        and "service" in (art.get("question_fields") or [])
+                    )
+                    if (
+                        art_purpose == want_purpose
+                        and (is_need_info_service or not grounded_service_rows(art))
+                    ) or (art_purpose is None and is_need_info_service):
+                        return _refusal(
+                            turn_id,
+                            kind,
+                            "service_needs_clarification",
+                            at=moment,
+                            target_id=target_id,
+                            question_fields=["service"],
+                            hint=(
+                                "The customer named a service that has not been uniquely identified yet. "
+                                "Ask the customer which specific service they want before calling "
+                                "propose_book or propose_move."
+                            ),
+                        )
+                if any(
+                    isinstance(msg, ToolMessage)
+                    and msg.name == "service_task"
+                    and isinstance(msg.artifact, dict)
+                    and msg.artifact.get("turn_id") == turn_id
+                    and msg.artifact.get("domain") == "service"
+                    and msg.artifact.get("purpose") == want_purpose
+                    and not msg.artifact.get("stale")
+                    and (msg.status == "error" or bool(msg.artifact.get("error")))
+                    for msg in messages
+                ):
+                    return _refusal(
+                        turn_id,
+                        kind,
+                        "service_lookup_failed",
+                        at=moment,
+                        target_id=target_id,
+                        hint=(
+                            "The service lookup failed this turn; do not create a booking or move "
+                            "without the customer's service. Retry service_task or ask the customer "
+                            "to clarify."
+                        ),
                     )
 
             candidate: dict[str, Any] = {

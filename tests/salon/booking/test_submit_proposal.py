@@ -43,10 +43,26 @@ def _appt_msg(results: list[dict], *, turn_id: str = "turn-1", status: str = "ok
     )
 
 
-def _svc_msg(results: list[dict], *, turn_id: str = "turn-1", status: str = "ok") -> ToolMessage:
+def _svc_msg(
+    results: list[dict],
+    *,
+    turn_id: str = "turn-1",
+    status: str = "ok",
+    purpose: str | None = None,
+    question_fields: list[str] | None = None,
+) -> ToolMessage:
+    artifact: dict = {
+        "turn_id": turn_id,
+        "domain": "service",
+        "subagent_status": status,
+        "question_fields": list(question_fields or []),
+        "results": results,
+    }
+    if purpose is not None:
+        artifact["purpose"] = purpose
     return ToolMessage(
         content="{}",
-        artifact={"turn_id": turn_id, "domain": "service", "subagent_status": status, "question_fields": [], "results": results},
+        artifact=artifact,
         name="service_task",
         tool_call_id="c-svc",
         status="success",
@@ -766,3 +782,152 @@ async def test_move_overlapping_freed_own_and_other_customer_returns_slot_taken(
     assert c_mv["nearest"]
     assert a_mv["status"] == "refused" and a_mv["reason"] == "slot_taken"
     assert a_mv["nearest"] == c_mv["nearest"]
+
+
+@pytest.mark.asyncio
+async def test_check_4b_and_strict_grounding_rules(test_db):
+    user = await a_user(test_db)
+    ids = await seed_mock_catalogue(test_db)
+    await ShopService(test_db).set_hours("08:00", "19:00", [])
+    now = to_local(now_utc())
+    d1 = _future_day(2)
+    dt_10 = datetime(d1.year, d1.month, d1.day, 10, 0, tzinfo=TZ)
+    dt_14 = datetime(d1.year, d1.month, d1.day, 14, 0, tzinfo=TZ)
+    dt_16 = datetime(d1.year, d1.month, d1.day, 16, 0, tzinfo=TZ)
+    appts = AppointmentService(test_db)
+    appt = await appts.create(user, dt_16, None, service_ids=[ids["Cắt tóc nam"]])
+
+    pt_10 = _appt_msg([{"source_tool": "parse_time", "result": {"status": "valid", "purpose": "booking_slot", "iso": dt_10.isoformat(), "date": d1.isoformat(), "time": "10:00", "spoken": "10 giờ"}}], turn_id="t1")
+    pt_14 = _appt_msg([
+        {"source_tool": "resolve_target", "result": {"target": {"appointment_id": str(appt.id)}}},
+        {"source_tool": "parse_time", "result": {"status": "valid", "purpose": "booking_slot", "iso": dt_14.isoformat(), "date": d1.isoformat(), "time": "14:00", "spoken": "2 giờ chiều"}},
+    ], turn_id="t1")
+
+    # 1) 1-hit partial search_services and multi-hit search_services(status="ok") do NOT auto-ground
+    svc_partial = _svc_msg([{"source_tool": "search_services", "result": {"services": [{"id": ids["Sơn gel"], "name": "Sơn gel", "match_type": "partial"}]}}], turn_id="t1", purpose="book")
+    c_p, _ = await submit_proposal(
+        db=test_db, user=user, thread_id="th-4b-1", turn_id="t1", asked_at=now,
+        holder=SnapshotHolder(test_db, user, asked_at=now, thread_id="th-4b-1"),
+        messages=[HumanMessage("gel 10h"), pt_10, svc_partial], retime_revision=None,
+        kind="book", start_at=dt_10.isoformat(), service_ids=[ids["Sơn gel"]],
+    )
+    assert c_p["error"] == "unverified_service"
+
+    svc_multi_ok = _svc_msg([{"source_tool": "search_services", "result": {"services": [
+        {"id": ids["Sơn gel"], "name": "Sơn gel", "match_type": "full"},
+        {"id": ids["Sơn thường"], "name": "Sơn thường", "match_type": "full"},
+    ]}}], turn_id="t1", status="ok", purpose="book")
+    c_m, _ = await submit_proposal(
+        db=test_db, user=user, thread_id="th-4b-2", turn_id="t1", asked_at=now,
+        holder=SnapshotHolder(test_db, user, asked_at=now, thread_id="th-4b-2"),
+        messages=[HumanMessage("sơn 10h"), pt_10, svc_multi_ok], retime_revision=None,
+        kind="book", start_at=dt_10.isoformat(), service_ids=[ids["Sơn gel"]],
+    )
+    assert c_m["error"] == "unverified_service"
+
+    # 2) purpose="book" returning list_services with status="ok" (0 grounded rows) -> service_needs_clarification + question_fields=["service"]
+    svc_list_book = _svc_msg([{"source_tool": "list_services", "result": {"services": [{"id": ids["Sơn gel"], "name": "Sơn gel"}]}}], turn_id="t1", status="ok", purpose="book")
+    c_vague, a_vague = await submit_proposal(
+        db=test_db, user=user, thread_id="th-4b-3", turn_id="t1", asked_at=now,
+        holder=SnapshotHolder(test_db, user, asked_at=now, thread_id="th-4b-3"),
+        messages=[HumanMessage("làm móng 10h"), pt_10, svc_list_book], retime_revision=None,
+        kind="book", start_at=dt_10.isoformat(), service_ids=[],
+    )
+    assert c_vague["error"] == "service_needs_clarification"
+    assert a_vague["status"] == "refused" and a_vague["reason"] == "service_needs_clarification"
+    assert a_vague["question_fields"] == ["service"]
+
+    # 3) Mixed single call: 1 grounded service + need_info(["service"]) -> sids=[] refused, sids=[grounded] proposed
+    svc_mixed = _svc_msg(
+        [{"source_tool": "search_services", "result": {"services": [{"id": ids["Sơn gel"], "name": "Sơn gel", "match_type": "full"}]}}],
+        turn_id="t1", status="need_info", purpose="book", question_fields=["service"],
+    )
+    c_mix_empty, _ = await submit_proposal(
+        db=test_db, user=user, thread_id="th-4b-4", turn_id="t1", asked_at=now,
+        holder=SnapshotHolder(test_db, user, asked_at=now, thread_id="th-4b-4"),
+        messages=[HumanMessage("sơn gel và làm móng"), pt_10, svc_mixed], retime_revision=None,
+        kind="book", start_at=dt_10.isoformat(), service_ids=[],
+    )
+    assert c_mix_empty["error"] == "service_needs_clarification"
+    c_mix_ok, _ = await submit_proposal(
+        db=test_db, user=user, thread_id="th-4b-4", turn_id="t1", asked_at=now,
+        holder=SnapshotHolder(test_db, user, asked_at=now, thread_id="th-4b-4"),
+        messages=[HumanMessage("sơn gel và làm móng"), pt_10, svc_mixed], retime_revision=None,
+        kind="book", start_at=dt_10.isoformat(), service_ids=[ids["Sơn gel"]],
+    )
+    assert c_mix_ok["status"] == "proposed"
+
+    # 4) purpose="change_service" with list/need_info blocks propose_move(sids=[])
+    svc_chg = _svc_msg([{"source_tool": "list_services", "result": {"services": []}}], turn_id="t1", status="ok", purpose="change_service")
+    c_chg, a_chg = await submit_proposal(
+        db=test_db, user=user, thread_id="th-4b-5", turn_id="t1", asked_at=now,
+        holder=SnapshotHolder(test_db, user, asked_at=now, thread_id="th-4b-5"),
+        messages=[HumanMessage("đổi sang làm móng 14h"), pt_14, svc_chg], retime_revision=None,
+        kind="move", target_id=str(appt.id), start_at=dt_14.isoformat(), service_ids=[],
+    )
+    assert c_chg["error"] == "service_needs_clarification" and a_chg["question_fields"] == ["service"]
+
+    # 5) Move isolation (Review Focus #3): purpose="book" need_info OR error does NOT block ready propose_move(sids=[])
+    svc_book_ni = _svc_msg([], turn_id="t1", status="need_info", purpose="book", question_fields=["service"])
+    svc_book_err = ToolMessage(
+        content="{}", name="service_task", tool_call_id="c-err", status="error",
+        artifact={"turn_id": "t1", "domain": "service", "purpose": "book", "error": "timeout"},
+    )
+    c_mv_ok, _ = await submit_proposal(
+        db=test_db, user=user, thread_id="th-4b-6", turn_id="t1", asked_at=now,
+        holder=SnapshotHolder(test_db, user, asked_at=now, thread_id="th-4b-6"),
+        messages=[HumanMessage("dời lịch sang 14h và đặt làm móng"), pt_14, svc_book_ni, svc_book_err],
+        retime_revision=None, kind="move", target_id=str(appt.id), start_at=dt_14.isoformat(), service_ids=[],
+    )
+    assert c_mv_ok["status"] == "proposed"
+
+    # 6) Inquiry isolation (Review Focus #4): purpose="inquiry" ok/need_info/error NEVER blocks book/move(sids=[])
+    svc_inq_ni = _svc_msg([], turn_id="t1", status="need_info", purpose="inquiry", question_fields=["service"])
+    svc_inq_err = ToolMessage(
+        content="{}", name="service_task", tool_call_id="c-ierr", status="error",
+        artifact={"turn_id": "t1", "domain": "service", "purpose": "inquiry", "error": "timeout"},
+    )
+    c_inq_ok, _ = await submit_proposal(
+        db=test_db, user=user, thread_id="th-4b-7", turn_id="t1", asked_at=now,
+        holder=SnapshotHolder(test_db, user, asked_at=now, thread_id="th-4b-7"),
+        messages=[HumanMessage("10h đặt lịch + hỏi bảng giá"), pt_10, svc_inq_ni, svc_inq_err],
+        retime_revision=None, kind="book", start_at=dt_10.isoformat(), service_ids=[],
+    )
+    assert c_inq_ok["status"] == "proposed"
+
+    # 7) Legacy artifact (purpose=None, Review Focus #2): need_info(["service"]) blocks, status="ok" list does not
+    svc_leg_ni = _svc_msg([], turn_id="t1", status="need_info", question_fields=["service"])
+    c_leg_ni, _ = await submit_proposal(
+        db=test_db, user=user, thread_id="th-4b-8", turn_id="t1", asked_at=now,
+        holder=SnapshotHolder(test_db, user, asked_at=now, thread_id="th-4b-8"),
+        messages=[HumanMessage("làm móng"), pt_10, svc_leg_ni], retime_revision=None,
+        kind="book", start_at=dt_10.isoformat(), service_ids=[],
+    )
+    assert c_leg_ni["error"] == "service_needs_clarification"
+
+    svc_leg_ok = _svc_msg([{"source_tool": "list_services", "result": {"services": []}}], turn_id="t1", status="ok")
+    c_leg_ok, _ = await submit_proposal(
+        db=test_db, user=user, thread_id="th-4b-9", turn_id="t1", asked_at=now,
+        holder=SnapshotHolder(test_db, user, asked_at=now, thread_id="th-4b-9"),
+        messages=[HumanMessage("10h"), pt_10, svc_leg_ok], retime_revision=None,
+        kind="book", start_at=dt_10.isoformat(), service_ids=[],
+    )
+    assert c_leg_ok["status"] == "proposed"
+
+    # 8) Errored service_task(purpose="book") -> service_lookup_failed; bad_args (artifact=None) ignored
+    bad_args_msg = ToolMessage(content='{"error_code":"bad_args"}', name="service_task", tool_call_id="c-ba", status="error")
+    c_ba_ok, _ = await submit_proposal(
+        db=test_db, user=user, thread_id="th-4b-10", turn_id="t1", asked_at=now,
+        holder=SnapshotHolder(test_db, user, asked_at=now, thread_id="th-4b-10"),
+        messages=[HumanMessage("10h"), pt_10, bad_args_msg], retime_revision=None,
+        kind="book", start_at=dt_10.isoformat(), service_ids=[],
+    )
+    assert c_ba_ok["status"] == "proposed"
+
+    c_err, _ = await submit_proposal(
+        db=test_db, user=user, thread_id="th-4b-11", turn_id="t1", asked_at=now,
+        holder=SnapshotHolder(test_db, user, asked_at=now, thread_id="th-4b-11"),
+        messages=[HumanMessage("làm móng 10h"), pt_10, svc_book_err], retime_revision=None,
+        kind="book", start_at=dt_10.isoformat(), service_ids=[],
+    )
+    assert c_err["error"] == "service_lookup_failed"

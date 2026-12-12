@@ -48,3 +48,21 @@ async def test_empty_catalogue_has_no_get_service(test_db):
     user = await a_user(test_db)
     tools = await _tools(test_db, user)
     assert set(tools) == {"search_services", "list_services"}
+
+
+async def test_search_services_returns_match_type(test_db):
+    ids = await seed_mock_catalogue(test_db)
+    user = await a_user(test_db)
+    tools = await _tools(test_db, user)
+
+    full = json.loads(await tools["search_services"].ainvoke({"query": "sơn gel"}))
+    assert [(s["id"], s["match_type"]) for s in full["services"]] == [(ids["Sơn gel"], "full")]
+
+    partial = json.loads(await tools["search_services"].ainvoke({"query": "cắt tóc"}))
+    assert [(s["id"], s["match_type"]) for s in partial["services"]] == [
+        (ids["Cắt tóc nam"], "partial"),
+        (ids["Cắt tóc nữ"], "partial"),
+    ]
+
+    empty = json.loads(await tools["search_services"].ainvoke({"query": "làm móng"}))
+    assert empty == {"query": "làm móng", "services": []}

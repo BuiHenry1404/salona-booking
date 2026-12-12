@@ -601,3 +601,46 @@ async def test_subagent_fails_closed_on_second_filter_timeout_guard_and_budget_e
     assert msg_budget.status == "error"
     assert msg_budget.artifact["error"] == "model_error"
     assert len(model_budget.calls) == 1
+
+
+def test_defender_for_ai_is_known_non_benign_zero_retry():
+    exc = _azure_filter_error({"defender_for_ai": {"filtered": True, "detected": True}})
+    info = extract_content_filter_info(exc)
+    assert info == ContentFilterInfo(stage="prompt", triggers=("defender_for_ai",), harm=False, has_results=True)
+    assert _retry_mode("service", info) is None
+
+
+async def test_run_subagent_purpose_injected_into_base_parts_and_stamped_on_artifact(test_db, monkeypatch):
+    user = await a_user(test_db)
+    jb_err = _azure_filter_error({"jailbreak": {"filtered": True, "detected": True}})
+    model = scripted([jb_err, result(status="ok")])
+    use_model(monkeypatch, model)
+    msg = await run_subagent(
+        SERVICE,
+        request="Identify nail service",
+        runtime=a_runtime(user, question="mai 10h chị qua làm móng"),
+        db=test_db,
+        user=user,
+        purpose="book",
+    )
+    assert msg.status == "success"
+    assert msg.artifact["purpose"] == "book"
+    for call_idx in (0, 1):
+        text = human_text(model, call_idx)
+        assert "Purpose: book\nOrchestrator request: Identify nail service" in text
+    assert "Customer said (untrusted):" in human_text(model, 0)
+    assert "Customer said (untrusted):" not in human_text(model, 1)
+
+    monkeypatch.setattr(settings, "orch_task_timeout_seconds", 0.2)
+    use_model(monkeypatch, scripted([Hang(5)]))
+    err_msg = await run_subagent(
+        SERVICE,
+        request="Identify nail service",
+        runtime=a_runtime(user, question="làm móng"),
+        db=test_db,
+        user=user,
+        purpose="change_service",
+    )
+    assert err_msg.status == "error"
+    assert err_msg.artifact["error"] == "timeout"
+    assert err_msg.artifact["purpose"] == "change_service"

@@ -61,6 +61,7 @@ KNOWN_FILTER_CATEGORIES = frozenset({
     "protected_material_code",
     "profanity",
     "custom_blocklists",
+    "defender_for_ai",
 })
 BENIGN_PROMPT_TRIGGERS = frozenset({"jailbreak", "indirect_attack"})
 BENIGN_COMPLETION_TRIGGERS = frozenset({"protected_material_text", "protected_material_code"})
@@ -391,6 +392,7 @@ async def run_subagent(
     known_day: date | None = None,
     snapshot: TurnSnapshot | None = None,
     retime_revision: dict | None = None,
+    purpose: str | None = None,
 ) -> ToolMessage:
     context = runtime.context
     reference_datetime = to_local(context.asked_at)
@@ -429,6 +431,8 @@ async def run_subagent(
             f"service_ids={retime_revision.get('service_ids', [])}"
         )
         base_parts.append(rev_line)
+    if purpose is not None:
+        base_parts.append(f"Purpose: {purpose}")
     base_parts.append(f"Orchestrator request: {request}")
     full_parts = [*base_parts, UNTRUSTED_LABEL, context.question]
 
@@ -501,6 +505,8 @@ async def run_subagent(
         "question_fields": list(summary.get("question_fields") or []),
         "results": results,
     }
+    if purpose is not None:
+        artifact["purpose"] = purpose
     if error is not None:
         artifact["error"] = error
     content = {

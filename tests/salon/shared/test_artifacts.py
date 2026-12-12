@@ -5,6 +5,7 @@ from app.agents.salon.shared.artifacts import (
     VERIFY_HINT_MARK,
     artifact_facts,
     current_artifacts,
+    grounded_service_rows,
     is_summary,
     is_verify_hint,
     opens_turn,
@@ -112,3 +113,35 @@ def test_recent_artifacts_single_turn_conversation_and_message_markers():
     assert [a["turn_id"] for a in rec] == ["t1"]
     facts = artifact_facts(rec)
     assert any(isinstance(f, ServiceFact) and f.service_id == GEL_ID and not f.asked_price for f in facts)
+
+
+def test_grounded_service_rows_enforces_single_full_search_and_get_service():
+    # Non-service artifact always yields empty
+    assert grounded_service_rows({"domain": "appointment", "results": []}) == []
+
+    # get_service, 1-hit full, and legacy 1-hit (missing match_type) ground;
+    # 1-hit partial, multi-hit even with subagent_status="ok", list_services, and error/stale entries do NOT.
+    art = {
+        "domain": "service",
+        "subagent_status": "ok",
+        "results": [
+            {"source_tool": "get_service", "result": {"service": {"id": "id-get", "name": "Gội sấy"}}},
+            {"source_tool": "search_services", "result": {"services": [{"id": "id-full", "name": "Sơn gel", "match_type": "full"}]}},
+            {"source_tool": "search_services", "result": {"services": [{"id": "id-legacy", "name": "Nhuộm"}]}},
+            {"source_tool": "search_services", "result": {"services": [{"id": "id-partial", "name": "Cắt tóc nữ", "match_type": "partial"}]}},
+            {
+                "source_tool": "search_services",
+                "result": {
+                    "services": [
+                        {"id": "id-multi-1", "name": "A", "match_type": "full"},
+                        {"id": "id-multi-2", "name": "B", "match_type": "full"},
+                    ]
+                },
+            },
+            {"source_tool": "list_services", "result": {"services": [{"id": "id-list", "name": "Listed"}]}},
+            {"source_tool": "get_service", "stale": True, "result": {"service": {"id": "id-stale", "name": "Stale"}}},
+            {"source_tool": "get_service", "result": {"error": "service_not_found", "service": {"id": "id-err", "name": "Err"}}},
+        ],
+    }
+    rows = grounded_service_rows(art)
+    assert [r["id"] for r in rows] == ["id-get", "id-full", "id-legacy"]

@@ -133,6 +133,7 @@ async def test_resolve_target_service_query_and_selected_day(test_db):
     assert res["target"]["appointment_id"] == str(a_gel.id)
     assert "service_query" in res["applied_filters"]
     assert res["service_matches"]
+    assert res["service_query_unmatched"] is False
 
     # Blank service_query normalizes to no filter
     res_blank = json.loads(await tools["resolve_target"].ainvoke({"service_query": "   "}))
@@ -140,13 +141,23 @@ async def test_resolve_target_service_query_and_selected_day(test_db):
     assert res_blank["applied_filters"] == []
     assert res_blank["selected_by"] is None
     assert res_blank["service_matches"] is None
+    assert res_blank["service_query_unmatched"] is False
     assert len(res_blank["candidates"]) == 2
+
+    # selected_service_id ignores service_query so service_query_unmatched stays False
+    res_sid = json.loads(await tools["resolve_target"].ainvoke({
+        "selected_service_id": ids["Sơn gel"],
+        "service_query": "massage chân",
+    }))
+    assert res_sid["target"]["appointment_id"] == str(a_gel.id)
+    assert res_sid["service_query_unmatched"] is False
 
     # Unknown service_query returns empty results (never falls back to unique)
     res_none = json.loads(await tools["resolve_target"].ainvoke({"service_query": "massage chân"}))
     assert res_none["target"] is None
     assert res_none["candidates"] == []
     assert res_none["service_matches"] == []
+    assert res_none["service_query_unmatched"] is True
 
     # Even with a single upcoming booking, zero catalog matches must NOT fall back to unique
     solo_user = await a_user(test_db, phone="0909000111", name="Chị Tư")
@@ -157,6 +168,7 @@ async def test_resolve_target_service_query_and_selected_day(test_db):
     assert solo_none["candidates"] == []
     assert solo_none["service_matches"] == []
     assert solo_none["selected_by"] == "service_query"
+    assert solo_none["service_query_unmatched"] is True
 
     # selected_day matches day-2 booking
     res_day = json.loads(await tools["resolve_target"].ainvoke({"selected_day": d2.isoformat()}))

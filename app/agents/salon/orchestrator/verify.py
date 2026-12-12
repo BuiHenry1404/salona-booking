@@ -428,6 +428,8 @@ def _fallback_hints_from_turn(messages: Sequence[BaseMessage], turn_id: str) -> 
                     nearest.append(sp)
             if art.get("reason") == "unverified_time" and "time" not in qfields:
                 qfields.append("time")
+            if art.get("reason") == "service_needs_clarification" and "service" not in qfields:
+                qfields.append("service")
         elif art.get("subagent_status") == "need_info":
             for qf in art.get("question_fields") or []:
                 if isinstance(qf, str) and qf not in qfields:

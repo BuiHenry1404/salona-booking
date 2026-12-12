@@ -546,6 +546,7 @@ async def test_context_renders_recently_verified_pending_queue_and_retime_revisi
                 "subagent_status": "need_info",
                 "results": [
                     {"source_tool": "search_services", "result": {"services": [{"id": gel_id, "name": "Sơn gel"}]}},
+                    {"source_tool": "search_services", "result": {"services": [{"id": "partial-1", "name": "Partial", "match_type": "partial"}]}},
                     {
                         "source_tool": "search_services",
                         "result": {
@@ -556,6 +557,28 @@ async def test_context_renders_recently_verified_pending_queue_and_retime_revisi
                         },
                     },
                     {"source_tool": "list_services", "result": {"services": [{"id": "listed-1", "name": "Listed"}]}},
+                ],
+            },
+        ),
+        ToolMessage(
+            content="{}",
+            name="service_task",
+            tool_call_id="s2",
+            status="success",
+            artifact={
+                "turn_id": "old-turn",
+                "domain": "service",
+                "subagent_status": "ok",
+                "results": [
+                    {
+                        "source_tool": "search_services",
+                        "result": {
+                            "services": [
+                                {"id": "multi-ok-1", "name": "Multi 1", "match_type": "full"},
+                                {"id": "multi-ok-2", "name": "Multi 2", "match_type": "full"},
+                            ],
+                        },
+                    },
                 ],
             },
         ),
@@ -614,6 +637,8 @@ async def test_context_renders_recently_verified_pending_queue_and_retime_revisi
     assert f"Sơn gel ({gel_id})" in ctx
     assert "ambig-1" not in ctx
     assert "listed-1" not in ctx
+    assert "partial-1" not in ctx
+    assert "multi-ok-1" not in ctx
     assert f"3 giờ chiều mai ({at.isoformat()})" in ctx
     assert "appt-42 (10 giờ sáng mai)" in ctx
     assert "Pending card queue: book(5 giờ chiều mai)" in ctx

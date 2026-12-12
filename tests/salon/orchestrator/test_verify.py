@@ -470,3 +470,29 @@ async def test_truth_verifier_extracts_completion_content_filter_from_httpx_resp
         "triggers": ["protected_material_text"],
         "retried": False,
     }]
+
+
+def test_fallback_hints_maps_service_needs_clarification_to_service():
+    from app.agents.salon.orchestrator.verify import _fallback_hints_from_turn
+
+    msgs = [
+        HumanMessage("mai 10h làm móng"),
+        ToolMessage(
+            content='{"error":"service_needs_clarification"}',
+            name="propose_book",
+            tool_call_id="c-ref",
+            status="success",
+            artifact={
+                "turn_id": "t-clarify",
+                "domain": "proposal",
+                "status": "refused",
+                "kind": "book",
+                "reason": "service_needs_clarification",
+                "question_fields": ["service"],
+                "nearest": [],
+            },
+        ),
+    ]
+    nearest, qfields = _fallback_hints_from_turn(msgs, "t-clarify")
+    assert nearest == []
+    assert qfields == ["service"]
