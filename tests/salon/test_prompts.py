@@ -335,3 +335,22 @@ def test_orchestrator_prompt_always_calls_service_task_for_broad_booking_categor
         "switch to (even a vague phrase like nail or hair care), always call service_task in that "
         "turn so the reply can offer verified catalog options."
     ) in flat
+
+
+def test_orchestrator_prompt_binds_to_verified_db_state_and_forbids_tool_preamble():
+    flat = _flat(ORCHESTRATOR_PROMPT)
+    inputs = _section(ORCHESTRATOR_PROMPT, "What you receive:")
+    turn = _section(ORCHESTRATOR_PROMPT, "How a turn works:")
+    writing = _section(ORCHESTRATOR_PROMPT, "Writing the reply:")
+
+    assert "<verified_db_state>" in inputs
+    assert "<internal_tool_inputs>" in inputs
+    assert "emit ONLY tool calls with NO assistant text" in turn
+    assert "Ground every fact ONLY in <verified_db_state>" in turn
+    assert "Follow <verified_db_state> STRICTLY" in writing
+    assert "When Approved action this turn is NONE" in writing
+    assert "When PENDING PROPOSAL ONLY is NONE, NEVER mention confirmation buttons" in writing
+    assert "NEVER state that any slot in Unavailable slots is free or bookable" in writing
+    assert "NEVER output ISO dates (YYYY-MM-DD), ISO datetimes, HH:MM:SS, or hex IDs" in writing
+    assert "NEVER invent, guess, or sum unverified VND prices" in writing
+    assert flat.count("Prices are ranges") == 1

@@ -267,6 +267,72 @@ def should_run_verifier(
     return False
 
 
+_UNAVAIL_FIND_STATUSES = frozenset({
+    "taken", "yours", "off_grid", "outside_hours", "closed_day", "time_passed", "past_time",
+})
+_UNAVAIL_PROPOSAL_REASONS = frozenset({
+    "slot_taken", "blocked_by_own_appointment", "off_grid", "outside_hours", "closed_day", "past_time",
+})
+
+
+def unavailable_slots_for_turn(messages: Sequence[BaseMessage], turn_id: str) -> list[dict[str, str]]:
+    """Collect checked/refused unavailable slots in `turn_id`, excluding free/held/proposed/queued slots."""
+    if not turn_id:
+        return []
+    safe_isos: set[str] = set()
+    raw_unavail: list[tuple[str, str, str]] = []
+    for m in messages:
+        if not isinstance(m, ToolMessage) or not isinstance(m.artifact, dict) or m.artifact.get("turn_id") != turn_id:
+            continue
+        art = m.artifact
+        if art.get("stale") or art.get("error"):
+            continue
+        dom = art.get("domain")
+        if dom == "appointment":
+            for entry in art.get("results", []):
+                if (
+                    not isinstance(entry, dict)
+                    or entry.get("error")
+                    or entry.get("stale")
+                    or entry.get("status", "success") != "success"
+                ):
+                    continue
+                st, data = entry.get("source_tool"), entry.get("result") or {}
+                if not isinstance(data, dict) or data.get("error") or data.get("stale"):
+                    continue
+                if st == "hold_slot" and isinstance(data.get("held"), dict) and data["held"].get("iso"):
+                    safe_isos.add(_utc_iso(data["held"]["iso"]))
+                elif st == "find_free_slots":
+                    for sl in data.get("slots") or []:
+                        if isinstance(sl, dict) and sl.get("iso"):
+                            safe_isos.add(_utc_iso(sl["iso"]))
+                    asked = data.get("asked")
+                    asked_st = data.get("asked_status")
+                    if isinstance(asked, dict) and asked.get("iso"):
+                        if asked_st == "free":
+                            safe_isos.add(_utc_iso(asked["iso"]))
+                        elif asked_st in _UNAVAIL_FIND_STATUSES:
+                            raw_unavail.append((_utc_iso(asked["iso"]), asked.get("spoken", asked["iso"]), asked_st))
+        elif dom == "proposal":
+            status = art.get("status")
+            at = art.get("at")
+            if status in {"proposed", "queued"} and art.get("kind") in {"book", "move"} and isinstance(at, dict) and at.get("iso"):
+                safe_isos.add(_utc_iso(at["iso"]))
+            elif status == "refused":
+                reason = art.get("reason")
+                if reason in _UNAVAIL_PROPOSAL_REASONS and isinstance(at, dict) and at.get("iso"):
+                    raw_unavail.append((_utc_iso(at["iso"]), at.get("spoken", at["iso"]), reason))
+
+    seen_u: set[str] = set()
+    unavailable_slots: list[dict[str, str]] = []
+    for uk, spoken, reason in raw_unavail:
+        if uk in safe_isos or uk in seen_u:
+            continue
+        seen_u.add(uk)
+        unavailable_slots.append({"when": spoken, "reason": reason})
+    return unavailable_slots
+
+
 def build_verifier_state(
     *,
     pending: Proposal | None,
@@ -308,51 +374,10 @@ def build_verifier_state(
             "queued": queued,
         }
 
-    safe_isos: set[str] = set()
-    raw_unavail: list[tuple[str, str, str]] = []
-    for m in messages:
-        if not isinstance(m, ToolMessage) or not isinstance(m.artifact, dict) or m.artifact.get("turn_id") != turn_id:
-            continue
-        art = m.artifact
-        dom = art.get("domain")
-        if dom == "appointment":
-            for entry in art.get("results", []):
-                st, data = entry.get("source_tool"), entry.get("result") or {}
-                if st == "hold_slot" and isinstance(data.get("held"), dict) and data["held"].get("iso"):
-                    safe_isos.add(_utc_iso(data["held"]["iso"]))
-                elif st == "find_free_slots":
-                    for sl in data.get("slots") or []:
-                        if isinstance(sl, dict) and sl.get("iso"):
-                            safe_isos.add(_utc_iso(sl["iso"]))
-                    asked = data.get("asked")
-                    asked_st = data.get("asked_status")
-                    if isinstance(asked, dict) and asked.get("iso"):
-                        if asked_st == "free":
-                            safe_isos.add(_utc_iso(asked["iso"]))
-                        elif asked_st in {"taken", "yours", "off_grid", "outside_hours", "closed_day", "time_passed", "past_time"}:
-                            raw_unavail.append((_utc_iso(asked["iso"]), asked.get("spoken", asked["iso"]), asked_st))
-        elif dom == "proposal":
-            status = art.get("status")
-            at = art.get("at")
-            if status in {"proposed", "queued"} and art.get("kind") in {"book", "move"} and isinstance(at, dict) and at.get("iso"):
-                safe_isos.add(_utc_iso(at["iso"]))
-            elif status == "refused":
-                reason = art.get("reason")
-                if reason in {"slot_taken", "blocked_by_own_appointment", "off_grid", "outside_hours", "closed_day", "past_time"} and isinstance(at, dict) and at.get("iso"):
-                    raw_unavail.append((_utc_iso(at["iso"]), at.get("spoken", at["iso"]), reason))
-
-    seen_u: set[str] = set()
-    unavailable_slots: list[dict[str, str]] = []
-    for uk, spoken, reason in raw_unavail:
-        if uk in safe_isos or uk in seen_u:
-            continue
-        seen_u.add(uk)
-        unavailable_slots.append({"when": spoken, "reason": reason})
-
     return {
         "approved": approved,
         "pending_card": pending_card,
-        "unavailable_slots": unavailable_slots,
+        "unavailable_slots": unavailable_slots_for_turn(messages, turn_id),
     }
 
 

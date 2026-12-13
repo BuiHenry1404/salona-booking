@@ -437,3 +437,112 @@ async def test_load_snapshot_includes_retime_revision_and_pending_next_requests(
     assert snap_next_turn.pending is not None
     assert snap_next_turn.pending.id == str(p2.id)
     assert snap_next_turn.pending.next_requests == [{"kind": "book", "intent_id": "q2"}]
+
+
+async def test_load_snapshot_populates_same_turn_live_pending_without_db_writes(test_db):
+    from app.agents.salon.shared.schemas import LivePendingView, ServicePriceView
+    from app.repositories.proposal import ProposalRepository
+
+    user = await _make_user(test_db)
+    catalog = ServiceCatalogService(test_db)
+    ids = await catalog.upsert_many([HAIR, NAIL], overwrite=True)
+    hair_id = ids[HAIR.name]
+    nail_id = ids[NAIL.name]
+
+    appts = AppointmentService(test_db)
+    # Unrelated upcoming appointment (HAIR) must NOT leak into snapshot.service_prices.
+    await appts.create(user, _tomorrow_at(9), None, service_ids=[hair_id])
+    # Target appointment for move (NAIL).
+    target_appt = await appts.create(user, _tomorrow_at(10), None, service_ids=[nail_id])
+
+    # Expired pending proposal in another thread must remain untouched (zero DB writes).
+    old_now = now_utc() - timedelta(minutes=20)
+    expired_prop = await ProposalRepository(test_db).insert(
+        {
+            "intent_id": "exp-other",
+            "assembly_key": "k-exp-other",
+            "kind": "book",
+            "start_at": _tomorrow_at(14),
+            "duration_minutes": 45,
+            "service_ids": [nail_id],
+            "status": "pending",
+            "expires_at": now_utc() - timedelta(minutes=1),
+        },
+        user_id=str(user.id),
+        thread_id="other-thread",
+        now=old_now,
+    )
+
+    asked_at = now_utc() - timedelta(seconds=2)
+    proposals = ProposalService(test_db)
+    move_at = _tomorrow_at(15)
+    queued_at = _tomorrow_at(16)
+    move_prop = await proposals.create_from_intent(
+        user,
+        thread_id="live-ctx",
+        intent={"intent_id": "mv-1"},
+        validated={
+            "status": "valid",
+            "kind": "move",
+            "start_at": move_at.isoformat(),
+            "service_ids": [],  # Keep target's services -> fallback resolves NAIL
+            "duration_minutes": 45,
+            "target_id": str(target_appt.id),
+            "previous_at": target_appt.start_at.isoformat(),
+        },
+        recovery={
+            "request": {
+                "intent_id": "mv-1",
+                "kind": "move",
+                "next_requests": [
+                    {
+                        "intent_id": "q-hair",
+                        "kind": "book",
+                        "service_ids": [hair_id],
+                        "held": {"iso": queued_at.isoformat(), "spoken": "4 giờ chiều mai"},
+                    }
+                ],
+            },
+            "commit_turn_id": "t-live",
+            "dropped_reported": False,
+        },
+        asked_at=asked_at,
+    )
+
+    # Pure read-only peek_live_pending returns live proposal and does NOT mutate expired doc.
+    assert await proposals.peek_live_pending(user, thread_id="other-thread", now=now_utc()) is None
+    raw_expired = await test_db["proposals"].find_one({"_id": expired_prop.id})
+    assert raw_expired["status"] == "pending"
+
+    peeked = await proposals.peek_live_pending(user, thread_id="live-ctx", now=asked_at)
+    assert peeked is not None and peeked.id == move_prop.id
+
+    snapshot = await load_snapshot(test_db, user, asked_at=asked_at, thread_id="live-ctx", turn_id="t-live")
+    assert snapshot.pending is None
+    assert isinstance(snapshot.live_pending, LivePendingView)
+    assert snapshot.live_pending.id == str(move_prop.id)
+    assert snapshot.live_pending.kind == "move"
+    assert snapshot.live_pending.created_this_turn is True
+    assert snapshot.live_pending.service_names == [NAIL.name]
+    from datetime import datetime as _dt
+
+    assert snapshot.live_pending.previous_at is not None
+    assert _dt.fromisoformat(snapshot.live_pending.previous_at.iso) == target_appt.start_at
+    assert snapshot.live_pending.next_requests[0]["service_names"] == [HAIR.name]
+    assert {p.service_id: p for p in snapshot.service_prices} == {
+        nail_id: ServicePriceView(service_id=nail_id, name=NAIL.name, price_min=NAIL.price_min, price_max=NAIL.price_max),
+        hair_id: ServicePriceView(service_id=hair_id, name=HAIR.name, price_min=HAIR.price_min, price_max=HAIR.price_max),
+    }
+
+    # Unrelated upcoming appointment alone must NOT populate snapshot.service_prices.
+    other_snap = await load_snapshot(test_db, user, asked_at=asked_at, thread_id="unrelated-thread")
+    assert other_snap.upcoming
+    assert other_snap.live_pending is None
+    assert other_snap.service_prices == []
+
+    # Subagent render_context remains ISO-first for appointment and service audiences.
+    iso_today = f"Today: {to_local(asked_at).date().isoformat()}"
+    for aud in ("appointment", "service"):
+        rendered = render_context(snapshot, audience=aud, turn_facts=[], memory_text=None, now=asked_at)
+        assert rendered.startswith(iso_today), (aud, rendered)
+

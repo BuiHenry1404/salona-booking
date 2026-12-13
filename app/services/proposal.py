@@ -210,6 +210,13 @@ class ProposalService:
         row = await self.get_outstanding(user, thread_id=thread_id)
         return row if row and row.status == "pending" else None
 
+    async def peek_live_pending(self, user: User | str, *, thread_id: str, now: datetime) -> Optional[Proposal]:
+        """Read-only lookup of the latest unexpired pending proposal with zero DB writes."""
+        row = await self.repo.outstanding(_uid(user), thread_id=thread_id)
+        if row is not None and row.status == "pending" and ensure_aware(row.expires_at) > ensure_aware(now):
+            return row
+        return None
+
     async def get_owned_raw(self, user: User | str, proposal_id: str, *, thread_id: str) -> Optional[Proposal]:
         """Read an owned proposal without expiry transition side effects."""
         return await self.repo.get_owned(_uid(user), proposal_id, thread_id=thread_id)

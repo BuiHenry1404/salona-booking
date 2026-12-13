@@ -82,6 +82,26 @@ TurnFact = Annotated[
 ]
 
 
+class ServicePriceView(BaseModel):
+    service_id: str
+    name: str
+    price_min: int
+    price_max: int
+
+
+class LivePendingView(BaseModel):
+    id: str
+    kind: Literal["book", "move", "cancel"]
+    at: Moment
+    expires_at: datetime
+    created_this_turn: bool = False
+    target_id: Optional[str] = None
+    previous_at: Optional[Moment] = None
+    service_ids: list[str] = Field(default_factory=list)
+    service_names: list[str] = Field(default_factory=list)
+    next_requests: list[dict] = Field(default_factory=list)
+
+
 class PendingView(BaseModel):
     id: str
     kind: Literal["book", "move", "cancel"]
