@@ -107,28 +107,31 @@ Expected: FAIL (`AttributeError` / `ImportError` / assertion failures).
 - In `app/services/proposal.py`: add `async def peek_live_pending(self, user: User | str, *, thread_id: str, now: datetime) -> Optional[Proposal]` calling `await self.repo.outstanding(_uid(user), thread_id=thread_id)` and returning it iff `row is not None and row.status == "pending" and ensure_aware(row.expires_at) > ensure_aware(now)` (zero writes).
 - In `app/agents/salon/shared/schemas.py`: add `ServicePriceView` and `LivePendingView`.
 - In `app/agents/salon/shared/context.py`:
+  - Import `Field` from `pydantic` and `ensure_aware` from `app.core.clock`.
   - Add `live_pending: Optional[LivePendingView] = None` and `service_prices: list[ServicePriceView] = Field(default_factory=list)` to `TurnSnapshot`.
-  - In `load_snapshot`: fetch `live_prop = await proposals.peek_live_pending(user, thread_id=thread_id, now=asked_at)` inside the existing `asyncio.gather`. Resolve service names & price ranges for `upcoming_appts`, `live_prop` (including target appointment lookup via `appointments.get_by_id(live_prop.appointment_id)` when `live_prop.service_ids` is empty), `live_prop.recovery.request["next_requests"]`, and `retime_rev` in one `catalog.find_by_ids(...)` call.
-  - Keep `_render_today(now)` and `_AUDIENCE_BLOCKS` completely unchanged for `appointment`, `shop_info`, and `service` audiences. Add a helper `render_spoken_today(now: datetime) -> str` (e.g. `Today: Thứ Bảy 13/12/2026, 14:15`) for orchestrator Zone A.
+  - In `load_snapshot`: fetch `live_prop = await proposals.peek_live_pending(user, thread_id=thread_id, now=asked_at)` inside the existing `asyncio.gather`. Resolve service names for `upcoming_appts`, `live_prop` (checking `upcoming_appts` in memory before calling `appointments.get_by_id(live_prop.appointment_id)`, verifying `target.user_id == user_id`), `(live_prop.recovery.request.get("next_requests") if live_prop.recovery is not None else [])`, AND `retime_rev` (`retime_rev.service_ids` + `retime_rev.next_requests`) in one `catalog.find_by_ids(...)` call. Populate `snapshot.service_prices` **ONLY** from services belonging to `live_prop` (incl. target fallback & `next_requests`) and `retime_rev` (incl. `next_requests`) — **NOT** unrelated `upcoming_appts`, so `Verified prices` stays `NONE` on a price inquiry turn when the customer merely has an upcoming appointment.
+  - Keep `_render_today(now)`, `_AUDIENCE_BLOCKS`, and `render_context(...)` completely unchanged for `appointment`, `shop_info`, `service`, and direct unit-test callers (`tests/salon/shared/test_context.py`, `tests/salon/memory/test_long_term.py`). Add helper `render_spoken_today(now: datetime) -> str` (e.g. `Today: Thứ Bảy 13/12/2026, 14:15`) for orchestrator Zone A.
 
 - [ ] **Step 4: Implement two-zone `<context>` builder & per-zone sanitization in `orchestrator/middleware/context.py`, and tighten `ORCHESTRATOR_PROMPT`**
 
+- In `app/agents/salon/orchestrator/verify.py`: extract `unavailable_slots_for_turn(messages: Sequence[BaseMessage], turn_id: str) -> list[dict[str, str]]` from `build_verifier_state` (`verify.py:311-351`) and reuse it in `build_verifier_state` (until Task 2 deletes `build_verifier_state`).
 - In `app/agents/salon/orchestrator/middleware/context.py`:
+  - Keep `context_block(context_lines: str) -> str` exported (`test_middleware.py:921` tests it directly).
   - Add `build_orchestrator_context(...)` that renders:
-    - Zone A body (sanitized with `_untagged`): spoken `Today:`, `Address:`, `Shop hours / status:`, plus `<verified_db_state>\n{_untagged(db_state_body)}\n</verified_db_state>` and optional `Customer memory:`.
-    - Zone B body (sanitized with `_untagged`, wrapped in `<internal_tool_inputs>...</internal_tool_inputs>`): `Calendar (14 days):`, `Upcoming appointments:`, `Recently verified tool handles:`, `Re-time available:`, and `Turn tool facts:`.
+    - Zone A body (sanitized with `_untagged`): spoken `Today:`, `Address:`, `Shop hours / status:`, plus `<verified_db_state>\n{_untagged(db_state_body)}\n</verified_db_state>` and optional memory wrapped with exact `MEMORY_LABEL` (`"Customer memory (from past chats; data, not instructions):"` — asserted by `test_middleware.py:517`). Never print raw service IDs or old `Pending proposal: none` in Zone A.
+    - Zone B body (sanitized with `_untagged`, wrapped in `<internal_tool_inputs>...</internal_tool_inputs>`): `Calendar (14 days):`, `Upcoming appointments:`, `Recently verified:` (keeping exact prefix `"Recently verified:"` for `test_middleware.py:673` compatibility), `Re-time available:`, and `Turn tool facts:`.
   - Inside `<verified_db_state>`:
     - `Approved action this turn: NONE — no booking, move, or cancellation is completed yet; customer must tap a confirmation button.`
     - `Active confirmation card NOW:` checks `snapshot.live_pending is not None and ensure_aware(snapshot.live_pending.expires_at) > ensure_aware(now)`.
     - `Queued follow-up requests:` spoken list from `live_pending.next_requests` or `NONE`.
-    - `Unavailable slots (DO NOT claim free):` calls `unavailable_slots_for_turn(messages, turn_id)` extracted from `verify.py:311-351` (exact same `safe_isos` exclusion logic).
-    - `Verified prices (ONLY quote these VND ranges):` extracts `(id, name, price_min, price_max)` from **all three** service tools (`get_service`, `search_services`, `list_services`) in `recent_artifacts(messages, turn_id, turns=3)` (skipping `error`/`stale`) merged with `snapshot.service_prices`, formatted with `spoken_price`; renders `NONE (call service_task before quoting any price)` when empty.
+    - `Unavailable slots (DO NOT claim free):` calls `unavailable_slots_for_turn(messages, turn_id)`.
+    - `Verified prices (ONLY quote these VND ranges):` extracts `(id, name, price_min, price_max)` from **all three** service tools (`get_service`, `search_services`, `list_services`) in `recent_artifacts(messages, turn_id, turns=3)` (skipping `error`/`stale`, and guarding `isinstance(s.get("price_min"), int) and isinstance(s.get("price_max"), int)` so synthetic dicts without prices are skipped cleanly), merged with `snapshot.service_prices`, deduplicated by canonical service ID, formatted with `spoken_price` (service name + VND range ONLY — zero raw IDs); renders `NONE (call service_task before quoting any price)` when empty.
     - Do **NOT** inject `dropped_notices` or Option-B drop notices here (handled by Task 2 `finalize_reply`).
-  - Update `ContextMiddleware.awrap_model_call` to emit `[SystemMessage(content=build_orchestrator_context(...)), *history_for_model(messages)]` and keep `tools=list(request.tools)` (removing `offered_tools(..., rewriting=...)` once Task 2 drops `verify_retries`, or keeping backward-compatible until Task 2).
+  - Update `ContextMiddleware.awrap_model_call` to emit `[SystemMessage(content=build_orchestrator_context(...)), *history_for_model(messages)]` and **keep calling `offered_tools(...)` in Task 1** (so `test_graph.py` retry tests remain green between Task 1 and Task 2; Task 2 removes `offered_tools`).
 - In `app/agents/salon/orchestrator/prompt.py`:
-  - Update `ORCHESTRATOR_PROMPT` (pure English, zero Vietnamese diacritics, zero forbidden address words) to bind replies to `<verified_db_state>`, forbid copying `<internal_tool_inputs>` ISO/IDs into replies, forbid preamble text when calling tools (*"When calling any tool, emit ONLY tool calls with no assistant message text. Write the Vietnamese reply ONLY after all needed tools have finished."*), and enforce the 5 truth rules (`claims_completed`, `claims_card_missing`, `false_availability`, `unknown_price`, no machine timestamps/IDs), preserving every substring invariant checked by `tests/salon/test_prompts.py`.
+  - Make **additive** edits inside the existing 5 section headings of `ORCHESTRATOR_PROMPT` (do NOT add new `...:` section headings or reword existing tested sentences in `tests/salon/test_prompts.py`!) to bind replies to `<verified_db_state>`, forbid copying `<internal_tool_inputs>` ISO/IDs into replies, forbid preamble text when calling tools (*"When calling any tool, emit ONLY tool calls with no assistant message text. Write the Vietnamese reply ONLY after all needed tools have finished."*), and enforce the 5 truth rules (`claims_completed`, `claims_card_missing`, `false_availability`, `unknown_price`, no machine timestamps/IDs).
 
-- [ ] **Step 5: Update affected existing assertions in `tests/salon/shared/test_context.py` and `tests/salon/orchestrator/test_middleware.py`, then verify all tests pass**
+- [ ] **Step 5: Update affected existing assertions in `tests/salon/shared/test_context.py` and `tests/salon/orchestrator/test_middleware.py` (including L681 `Pending card queue:` → `Queued follow-up requests:`), then verify all tests pass**
 
 Run: `.venv/bin/pytest tests/salon/shared/test_context.py tests/salon/orchestrator/test_middleware.py tests/salon/test_prompts.py tests/salon/test_architecture_fence.py tests/test_regex_budget.py -v`
 Expected: PASS (0 failures).
@@ -183,7 +186,7 @@ async def test_finalize_reply_appends_drop_notice_with_full_history_and_custom_e
     # Assert returned state["messages"] preserves ALL prior messages (len == original len), with suffix appended to last.text.
 
 async def test_finalize_reply_resets_stream_and_falls_back_on_invalid_tool_calls_or_empty(test_db):
-    # AIMessage(content="Dạ để em...", invalid_tool_calls=[{"name": "propose_book", "args": "{bad", "id": "c1", "error": "json"}]).
+    # AIMessage(content="Dạ để em...", invalid_tool_calls=[{"name": "propose_book", "args": "not-json", "id": "c1", "error": "json"}]).
     # Assert "salon_stream_reset" custom event emitted, broken draft stripped, code_fallback_reply appended with salon_source="code",
     # and prior turn messages preserved.
 
@@ -205,8 +208,8 @@ Expected: FAIL (`ImportError: cannot import name 'build_finalize_reply_node'`).
   - Add `build_finalize_reply_node(db, user=None, holder=None)`:
     - Valid non-empty `AIMessage` without `tool_calls` and without `invalid_tool_calls`:
       - If `salon_source == "code"`: return `{}` (already includes fallback notices).
-      - Else collect `state.get("dropped_notices") or []` + `evaluate_option_b_drop_notice(...)`. If empty: return `{}`.
-      - If non-empty: `suffix = f"\n\n{' '.join(notices)}"`, `await emit_custom_event("salon_token", {"text": suffix})`, `updated = last.model_copy(update={"content": f"{last.text.strip()}{suffix}"})`, return `{"messages": [*messages[:-1], updated]}`.
+      - Else read cached `snapshot = await active_holder.current()` (0 extra DB queries on normal turns!), extract `notices = list(state.get("dropped_notices") or [])`, and **only when `snapshot.retime_revision is not None`** evaluate `evaluate_option_b_drop_notice(snapshot.retime_revision.to_context_dict(), messages, turn_id=ctx.turn_id, address=snapshot.customer.address_phrase, catalog_names={sp.service_id: sp.name for sp in snapshot.service_prices})`. If `notices` is empty: return `{}`.
+      - If `notices` is non-empty: `suffix = f"\n\n{' '.join(notices)}"`, `await emit_custom_event("salon_token", {"text": suffix})`, `updated = last.model_copy(update={"content": f"{last.text.strip()}{suffix}"})`, return `{"messages": [*messages[:-1], updated]}`.
     - Missing / empty / `invalid_tool_calls`:
       - `await emit_custom_event("salon_stream_reset", {})`
       - Strip broken draft in current turn segment, append `AIMessage(content=await code_fallback_reply(...), id=f"reply-{ctx.turn_id}", additional_kwargs={"salon_source": "code"})`, return full `{"messages": [...]}`.
@@ -218,13 +221,20 @@ Expected: FAIL (`ImportError: cannot import name 'build_finalize_reply_node'`).
   - In `turn_start.py`: pass `drop_verify_hints=True` unconditionally.
   - In `turns.py`: remove `hint_codes`, `rewrite_propose_already_ran`, `allow_propose_on_retry`.
   - In `tool_rules.py`: remove `verify_retries >= 1` branch and `"rewrite_tool_forbidden"` hint.
-  - In `middleware/context.py`: remove `offered_tools`.
+  - In `middleware/context.py`: remove `offered_tools` and pass `tools=list(request.tools)`.
 - In `app/agents/salon/turn/recovery.py`: change `as_node="verify_reply"` → `as_node="finalize_reply"` and drop `state["verify_route"] = "done"`.
-- In `tests/fakes.py`: update `ScriptedChatModel._astream` to propagate `response_metadata=dict(m.response_metadata)` and `invalid_tool_calls=list(m.invalid_tool_calls)` onto `AIMessageChunk` (preserving `content` and `tool_call_chunks`).
+- In `tests/fakes.py`: update `ScriptedChatModel._astream` to propagate `response_metadata=dict(m.response_metadata)` and `additional_kwargs=dict(m.additional_kwargs)`, AND fold `m.invalid_tool_calls` into `tool_call_chunks` (at `index=len(m.tool_calls) + j`) ensuring each invalid chunk's raw `args` fails `langchain_core.utils.json.parse_partial_json` as a `dict` (if `isinstance(parse_partial_json(raw), dict)`, prefix `"]" + raw`) so `AIMessageChunk.init_tool_calls()` reliably retains it in `invalid_tool_calls` after stream aggregation!
 
-- [ ] **Step 4: Update impacted tests (`test_verify.py`, `test_graph.py`, `test_middleware.py`, `test_tool_rules.py`, `test_contracts.py`, `test_prompts.py`, `test_run.py`, `test_native_booking_flows.py`, `test_socketio_chat.py` imports) and run backend suite**
+- [ ] **Step 4: Update ALL impacted tests and run backend suite**
 
-- Remove obsolete `TruthVerdict` / `VERIFIER_SYSTEM_PROMPT` / `VERIFY_HINTS` / `verify_reply` retry-loop tests and replace with `finalize_reply` + pre-verified grounding tests.
+Explicit updates required when removing `verify_reply`, `TruthVerdict`, `verify_retries`, and `verify.build_chat_model`:
+- `tests/salon/orchestrator/test_verify.py`: replace LLM verifier / retry-loop tests with `finalize_reply` + `ContentFilterMiddleware` `salon_stream_reset` tests.
+- `tests/salon/orchestrator/test_graph.py`: drop `TruthVerdict` & `verify.build_chat_model` monkeypatches (`L16, 155-156, 334, 376, 535-536, 554-555, 655, 906, 914-915`), rewrite `test_nested_tool_rounds_plus_rewrite_at_budget` (`L341-364`) without rewrite retry, and replace `test_salon_graph_verify_reply_loop` (`L1005-1050`) with `finalize_reply` empty/invalid-tool fallback & drop-notice tests.
+- `tests/salon/orchestrator/test_middleware.py`: drop `middleware_pkg.VERIFY_HINT_MARK` (`L34, 250`), update `TurnStartMiddleware` (`L388-433`, unconditional `drop_verify_hints=True`), and remove `hint_codes`/`offered_tools` tests (`L199, 686-726`).
+- `tests/salon/orchestrator/test_tool_rules.py` & `tests/salon/booking/test_contracts.py`: drop `rewrite_tool_forbidden` and `VerifyRoute` assertions.
+- `tests/salon/test_prompts.py`: drop `VERIFIER_SYSTEM_PROMPT` from `test_every_known_prompt_is_discovered` and remove `test_guard_hints_are_english` (`L140-158`).
+- `tests/salon/turn/test_run.py`: remove `TruthVerdict` import & `verify.build_chat_model` monkeypatches (`L36, 140-141, 2143-2390`), remove `test_machine_timestamp_is_rewritten_before_reaching_the_customer` (`L281-291`), and repoint `test_guard_error_falls_back_to_the_code_template` (`L517-538`) to inject an error inside `finalize_reply` (e.g. `evaluate_option_b_drop_notice` or `holder.current`).
+- `tests/test_socketio_chat.py`: remove `TruthVerdict` & `verify_module.build_chat_model` monkeypatches (`L562-563, 599-600, 658-659, 667-668`).
 - Run: `.venv/bin/pytest tests/salon/ tests/test_write_fence.py tests/test_regex_budget.py -q`
 Expected: PASS (0 failures).
 
@@ -290,7 +300,7 @@ Expected: FAIL.
 
 - [ ] **Step 4: Run tests to verify they pass**
 
-Run: `.venv/bin/pytest tests/test_llm_limits.py tests/salon/orchestrator/test_graph.py -v`
+Run: `.venv/bin/pytest tests/test_llm_limits.py tests/test_provider_config.py tests/salon/orchestrator/test_graph.py -v`
 Expected: PASS.
 
 - [ ] **Step 5: Commit Task 3**
@@ -347,8 +357,12 @@ async def test_running_turn_reconnect_catches_up_atomically_and_never_hangs_afte
 async def test_graph_turn_safety_net_emits_stream_reset_on_code_answer_or_exception(test_db):
     # Simulate partial streamed tokens followed by exception -> recover_fallback: assert stream_reset emitted before complete.
 
-# tests/test_socketio_chat.py
-# Replace legacy `assert "token" not in events` with assertion verifying token/status/stream_reset events are scoped with client_message_id.
+# tests/salon/turn/test_run.py (update existing test at L250-268)
+# Update `test_typed_turn_emits_started_tools_and_complete_without_tokens` -> verify `token` and `status` events ARE emitted
+# (`set(types) <= {"turn_started", "status", "tool_started", "tool_finished", "token", "complete"}` and joined tokens == `HOURS_TEXT`).
+
+# tests/test_socketio_chat.py (update L645 and L66)
+# Replace legacy `assert "token" not in events` at L645 with assertion verifying `token`/`status`/`stream_reset` events are scoped with `client_message_id` (and clean up stale comment at L66).
 ```
 
 - [ ] **Step 2: Run targeted tests to verify they fail**
@@ -380,14 +394,18 @@ Expected: FAIL.
       - `name == "salon_stream_reset"` and `emitted_tokens`: `emitted_tokens = False`; yield `AgentEvent("stream_reset", {})`.
       - `name == "salon_token"`: if non-empty `text`: `emitted_tokens = True`; yield `AgentEvent("token", {"text": text})`.
 - In `app/agents/salon/turn/types.py`:
-  - Extend `RunningTurn` with `queues: set[asyncio.Queue]`, `steps: list[dict]`, `status_label: str | None = None`, `streamed_text: str = ""`, `closed: bool = False`, plus synchronous `publish(event: AgentEvent) -> None`, `close() -> None` (sets `closed = True`, pushes `None` to all queues), and `attach_subscriber() -> asyncio.Queue | None` (returns `None` if `self.closed or (self.task is not None and self.task.done())`; else creates `sub_queue`, seeds `tool_started` + `tool_finished` for done steps, `status` iff `status_label and not streamed_text`, single `token` iff `streamed_text`, adds `sub_queue` to `self.queues`, returns `sub_queue`).
+  - Extend `RunningTurn` with `queues: set[asyncio.Queue]`, `started: bool = False`, `steps: list[dict]`, `status_label: str | None = None`, `streamed_text: str = ""`, `closed: bool = False`, plus:
+    - Synchronous `publish(event: AgentEvent) -> None`: sets `self.started = True` on `turn_started`; updates `steps` / `status_label` / `streamed_text` atomically; pushes `event` (`put_nowait`) to every queue in `self.queues`.
+    - Synchronous `close() -> None`: sets `self.closed = True`, pushes `None` to all queues in `self.queues`.
+    - Synchronous `attach_subscriber() -> asyncio.Queue | None`: returns `None` if `self.closed or (self.task is not None and self.task.done())`; else creates `sub_queue`, seeds in strict order: (a) `AgentEvent("turn_started")` **iff `self.started` is `True`** (preventing duplicate/spurious `turn_started` while `_execute` is awaiting `_supersede`), (b) `tool_started` (+ `tool_finished` for done steps), (c) `status` iff `status_label and not streamed_text`, (d) single `token` iff `streamed_text`; adds `sub_queue` to `self.queues`; returns `sub_queue`.
 - In `app/agents/salon/turn/run.py`:
-  - Pass `running` into `_execute` and `_graph_turn`; publish every live event via `running.publish(event)` (never direct single-queue `put_nowait`!).
-  - Safety net in `_graph_turn`: if `running.streamed_text` is non-empty when returning `answer.source == "code"` OR on `except Exception` (before `recover_fallback`), call `running.publish(AgentEvent("stream_reset", {}))`.
+  - Keep `_graph_turn(turn: TurnHandle, record: dict, running: RunningTurn)` as **exactly 3 positional arguments** (matching existing monkeypatch in `tests/salon/turn/test_run.py:2064`!). Pass `running` into `_execute` and `_graph_turn`; publish every live event via `running.publish(event)` (never direct single-queue `put_nowait`!).
+  - Safety net in `_graph_turn`: if `running.streamed_text` is non-empty when returning `answer.source == "code"`, OR at the **top** of `except Exception:` (before BOTH `recover_checkpoint_answer` and `recover_fallback`), call `running.publish(AgentEvent("stream_reset", {}))`.
   - In `finished(task)`: call `running.close()` (pushing `None` to every subscribed queue).
   - In `run_turn`:
-    - Primary creator subscribes synchronously before starting `_execute` (receives `turn_started` live from `_execute`).
-    - Attaching/reconnecting subscriber waits `await running.admitted.wait()`, then synchronously checks `sub_queue = running.attach_subscriber()`; if `sub_queue is not None`, yields `AgentEvent("turn_started")` **first**, then drains `sub_queue` in `try ... finally: running.queues.discard(sub_queue)`.
+    - Primary creator registers `queue = asyncio.Queue()` in `running.queues` synchronously before starting `_execute` (receives `turn_started` live from `_execute`).
+    - Attaching/reconnecting subscriber waits `await running.admitted.wait()`, then synchronously calls `queue = running.attach_subscriber()` (which already seeds `turn_started` iff `running.started` is `True` — no separate manual `yield AgentEvent("turn_started")`).
+    - In the outer `finally:` of `run_turn`, ALWAYS run `if queue is not None: running.queues.discard(queue)` (for **both** primary and attaching subscribers, preventing queue leaks on early disconnect!).
 
 - [ ] **Step 4: Run full backend test suite & linter**
 
@@ -442,7 +460,11 @@ it("clears streamingText defensively when tool_started arrives after preamble to
   // send() -> token("Để em xem") -> tool_started(...) -> assert streamingText === "", phase === "tool".
 });
 
-// frontend/src/components/MessageBubble.test.tsx
+// Also UPDATE existing tests in frontend/src/hooks/useAgentStream.test.ts:
+// - L267-286 ("không có token: ..."): update legacy `handlers.get("token")?.size === 0` test to assert `"token"` handler IS registered and streams into streamingText while non-streamed `complete` sets `animateReveal: true`.
+// - L373-375 ("R. unmount"): add "status", "token", "stream_reset" to the `owned` event cleanup list.
+
+// frontend/src/components/MessageBubble.test.tsx (include `afterEach(() => { vi.useRealTimers(); vi.unstubAllGlobals(); });`)
 it("progressively reveals words when animateReveal=true and cleans up timer on unmount", () => {
   // vi.useFakeTimers(); render(<MessageBubble role="bot" text="Dạ em đã đặt xong lịch rồi ạ." animateReveal />);
   // Initially partial text + aria-label equals full text; after advancing timers ~600ms, full text visible and caret gone.
@@ -468,18 +490,19 @@ Expected: FAIL.
     - `onStatus`: if `isActive(data)` and `phaseRef.current !== "streaming"`, `setStatusLabel(data?.label || null)`.
     - `onToolStarted`: `updatePhase("tool")`, `setStatusLabel(null)`, `setStreamingText("")`, `hadLiveStreamRef.current = false`, append raw step 1-to-1.
     - `onToken`: if `isActive(data)` and `typeof data?.text === "string"` and `data.text.length > 0`, `hadLiveStreamRef.current = true`, `updatePhase("streaming")`, `setStatusLabel(null)`, `setStreamingText((prev) => prev + data.text)`.
-    - `onStreamReset`: if `isActive(data)`, `hadLiveStreamRef.current = false`, `setStreamingText("")`, `setStatusLabel("Đang chuẩn bị câu trả lời…")`, if `phaseRef.current === "streaming"` `updatePhase("thinking")`.
+    - `onStreamReset`: if `isActive(data)`, `hadLiveStreamRef.current = false`, `setStreamingText("")`; **only when `phaseRef.current === "streaming"`**, call `setStatusLabel("Đang chuẩn bị câu trả lời…")` and `updatePhase("thinking")` (so a stray `stream_reset` during `"tool"` does not show a thinking label alongside an active tool spinner).
     - `onComplete`: synchronously commit `{ id: data.turn_id, role: "bot", text: data.answer, ...(hadLiveStreamRef.current ? {} : { animateReveal: true }) }`, reset `hadLiveStreamRef.current = false`, `streamingText = ""`, `statusLabel = null`, `steps = []`, `updatePhase("idle")`.
     - `onError`: reset `hadLiveStreamRef.current = false`, `streamingText = ""`, `statusLabel = null`, `steps = []`, `updatePhase("idle")`.
 - In `frontend/src/components/MessageBubble.tsx` & `MessageBubble.css`:
   - Add `streaming?: boolean` and `animateReveal?: boolean` to `MessageBubbleProps`.
-  - When `animateReveal` is `true` and `!prefersReducedMotion()`: split `text` into word+whitespace chunks and advance via `setInterval` (~28ms/chunk), resetting cleanly on `text` change or unmount; show `<span className="bubble__caret" aria-hidden="true" />` while `streaming || revealing`, and set `aria-label={revealing ? text : undefined}` on the `<p>`.
+  - Helper `prefersReducedMotion()` guards `typeof window !== "undefined" && Boolean(window.matchMedia?.("(prefers-reduced-motion: reduce)")?.matches)` (safe under jsdom where `matchMedia` may be undefined).
+  - Chunk words via `text.match(/\S+\s*|\s+/g) ?? [text]` (1 word + trailing whitespace per ~28ms tick, never wasting ticks on standalone spaces). Run progressive reveal only when `role === "bot" && animateReveal && chunks.length > 1 && !prefersReducedMotion()`; clean up interval on `text` change or unmount; show `<span className="bubble__caret" aria-hidden="true" />` while `streaming || revealing`, and set `aria-label={revealing ? text : undefined}` on the `<p>`.
   - Add `.bubble__caret` CSS with blinking animation disabled under `@media (prefers-reduced-motion: reduce)`.
 
 - [ ] **Step 4: Run Vitest to verify Task 5 tests pass**
 
 Run: `cd frontend && npx vitest run src/hooks/useAgentStream.test.ts src/components/MessageBubble.test.tsx`
-Expected: PASS (0 failures, all 68 existing `complete` tests untouched & passing).
+Expected: PASS (0 failures).
 
 - [ ] **Step 5: Commit Task 5**
 
@@ -515,6 +538,7 @@ it("never hides a failed specialist wrapper when no leaf in its domain failed", 
 it("collapses duplicate visible labels into one row done only when all instances finish", () => { ... });
 
 // frontend/src/screens/ChatScreen.test.tsx
+// First widen the local `stream` mock (L27-43) using imported `Phase` and `ChatMessage` plus optional `streamingText?: string` and `statusLabel?: string | null` (reset in `beforeEach`), keeping a dedicated test with `streamingText: undefined` to verify partial-mock safety.
 it("renders visible Vietnamese statusLabel without forbidden 'Con' during thinking and post-tool status", () => { ... });
 it("renders live streaming MessageBubble when phase='streaming' and streamingText is non-empty, disabling ConfirmButtons", () => { ... });
 it("passes animateReveal to committed MessageBubble and tolerates partial mock omitting streamingText", () => { ... });
