@@ -12,7 +12,6 @@ from app.models.proposal import Proposal
 BookingKind = Literal["book", "move", "cancel"]
 BookingAsk = Literal["service", "day", "time", "which_appointment", "part_of_day", "week"]
 EntryRoute = Literal["orchestrator", "decision", "prepare_approval", "__end__"]
-VerifyRoute = Literal["retry", "done"]
 DecisionRoute = Literal["prepare_approval", "__end__"]
 DecisionStatus = Literal["decided", "stale", "invalid_action"]
 

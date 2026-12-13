@@ -30,10 +30,9 @@ from app.agents.salon import TURN_ERROR_MESSAGE, AgentEvent, ButtonReply, run_tu
 from app.agents.salon.memory import long_term
 from app.agents.salon.memory.long_term import MEMORY_NAMESPACE
 from app.agents.salon.orchestrator import agent as agent_module
+from app.agents.salon.orchestrator import graph as graph_module
 from app.agents.salon.orchestrator import middleware as middleware_pkg
-from app.agents.salon.orchestrator import verify as verify_module
 from app.agents.salon.orchestrator.prompt import ORCHESTRATOR_PROMPT
-from app.agents.salon.orchestrator.verify import TruthVerdict
 from app.agents.salon.shared import context as context_module
 from app.agents.salon.shared.ledger import TurnLedger
 from app.agents.salon.shared.schemas import Moment, PendingOutcome
@@ -134,11 +133,9 @@ def subagents(monkeypatch, replies) -> ScriptedChatModel:
 
 @pytest.fixture(autouse=True)
 def no_azure(monkeypatch):
-    """Model nén, model verifier và model gom bộ nhớ giả — không bao giờ Azure."""
+    """Model nén và model gom bộ nhớ giả — không bao giờ Azure."""
     summary = scripted([AIMessage("The customer chatted.")] * 40, tags=("summary",))
     monkeypatch.setattr(middleware_pkg, "build_chat_model", lambda **kwargs: summary)
-    verifier = scripted([TruthVerdict(ok=True)] * 40, tags=("verifier",))
-    monkeypatch.setattr(verify_module, "build_chat_model", lambda **kwargs: verifier)
     memory = scripted([], tags=("memory",))
     monkeypatch.setattr(long_term, "build_chat_model", lambda **kwargs: memory)
     return memory
@@ -276,19 +273,6 @@ async def test_typed_turn_emits_started_tools_and_complete_without_tokens(test_d
     log = await test_db["conversations"].find_one({"user_id": str(user.id)})
     assert [(m["role"], m["content"], m["source"]) for m in log["messages"]] == [
         ("user", "tiệm mở cửa mấy giờ vậy em", "llm"), ("assistant", HOURS_TEXT, "llm")]
-
-
-async def test_machine_timestamp_is_rewritten_before_reaching_the_customer(test_db, monkeypatch):
-    await default_hours(test_db)
-    user = await a_user(test_db)
-    orchestrator(monkeypatch, [
-        tool_call("shop_info_task", SHOP),
-        AIMessage("Dạ tiệm mở cửa từ 08:00:00 đến 19:00:00 ạ."),
-        HOURS,
-    ])
-    subagents(monkeypatch, shop_hours())
-
-    assert completed(await turn(test_db, user, "tiệm mở cửa mấy giờ vậy em"))["answer"] == HOURS_TEXT
 
 
 async def test_customer_text_is_one_line_and_capped_at_1000_chars(test_db, monkeypatch):
@@ -515,17 +499,20 @@ async def test_second_request_after_first_decision_is_replayable(test_db, monkey
 
 
 async def test_guard_error_falls_back_to_the_code_template(test_db, monkeypatch):
-    """Verify node raising after a valid reply falls back to `code_fallback_reply` via `_fallback`."""
+    """`finalize_reply` raising after a valid reply falls back to `code_fallback_reply` via `recover_fallback`."""
     await default_hours(test_db)
     await block_15(test_db)
     user = await a_user(test_db)
     orchestrator(monkeypatch, [tool_call("appointment_task", BOOK_15), ASK_OTHER_TIME])
     subagents(monkeypatch, need_info_15())
 
-    async def _boom(*args, **kwargs):
-        raise RuntimeError("verify blew up after a valid reply")
+    def _boom_finalize(*args, **kwargs):
+        async def _fail(state, runtime):
+            raise RuntimeError("finalize_reply blew up after a valid reply")
 
-    monkeypatch.setattr(verify_module, "verify_reply_truth", _boom)
+        return _fail
+
+    monkeypatch.setattr(graph_module, "build_finalize_reply_node", _boom_finalize)
 
     events = await turn(test_db, user, "đặt cho chị 3 giờ chiều mai")
 
@@ -815,23 +802,25 @@ async def gel_at_10(db, user):
                                                service_ids=[str(svc.id)])
 
 
-async def test_two_subagents_and_a_rewrite_fit_in_one_turn(test_db, monkeypatch):
+async def test_two_subagents_fit_in_one_turn(test_db, monkeypatch):
     await default_hours(test_db)
     await seed_mock_catalogue(test_db)
     user = await a_user(test_db)
-    monkeypatch.setattr(settings, "salon_model_calls_per_turn", 4)
+    monkeypatch.setattr(settings, "salon_model_calls_per_turn", 3)
+    answer = "Dạ nhuộm tóc khoảng 350 nghìn tới 700 nghìn, tiệm mở cửa từ 8 giờ sáng tới 7 giờ tối ạ."
     model = orchestrator(monkeypatch, [
         tool_call("service_task", {"request": "Look up dye prices.", "purpose": "inquiry"}),
         tool_call("shop_info_task", SHOP),
-        AIMessage("Dạ nhuộm tóc giá 999 nghìn ạ."),
-        AIMessage(HOURS_TEXT),
+        AIMessage(answer),
     ])
     subs = subagents(monkeypatch, dye_found() + shop_hours())
 
     events = await turn(test_db, user, "Giá nhuộm tóc và giờ mở cửa thế nào em?")
 
-    assert completed(events)["answer"] == HOURS_TEXT
-    assert len(model.calls) == 4 and len(subs.calls) == 4
+    assert completed(events)["answer"] == answer
+    assert len(model.calls) == 3 and len(subs.calls) == 4
+    ctx_sys = next(m.content for m in model.calls[-1] if isinstance(m, SystemMessage) and m.content.startswith("<context>"))
+    assert "Nhuộm: 350 đến 700 nghìn" in ctx_sys
     assert {e.data["name"] for e in events if e.type == "tool_finished"} == {
         "service_task", "search_services", "shop_info_task", "get_shop_hours"}
     [row] = await ledger_rows(test_db, user)
@@ -884,16 +873,13 @@ def haircut_price(amount: str) -> AIMessage:
     return AIMessage(f"Dạ cắt tóc nữ {amount} ạ.")
 
 
-@pytest.mark.parametrize("amount, rewritten", [("khoảng 150 nghìn", False), ("200k", True)])
-async def test_price_question_is_answered_from_the_catalogue(test_db, monkeypatch, amount, rewritten):
+async def test_price_question_is_answered_from_the_catalogue(test_db, monkeypatch):
     await default_hours(test_db)
     ids = await seed_mock_catalogue(test_db)
     user = await a_user(test_db)
-    said = f"Dạ cắt tóc nữ {amount} ạ."
     good = "Dạ cắt tóc nữ từ 100 nghìn tới 150 nghìn ạ."
     model = orchestrator(monkeypatch, [
         tool_call("service_task", {"request": "Price of a women's haircut.", "purpose": "inquiry"}),
-        haircut_price(amount),
         haircut_price("từ 100 nghìn tới 150 nghìn"),
     ])
     subagents(monkeypatch, [tool_call("search_services", {"query": "cắt tóc nữ"}),
@@ -901,8 +887,10 @@ async def test_price_question_is_answered_from_the_catalogue(test_db, monkeypatc
 
     done = completed(await turn(test_db, user, "cắt tóc nữ giá bao nhiêu em"))
 
-    assert done["answer"] == (good if rewritten else said)
-    assert len(model.calls) == (3 if rewritten else 2)
+    assert done["answer"] == good
+    assert len(model.calls) == 2
+    ctx_sys = next(m.content for m in model.calls[1] if isinstance(m, SystemMessage) and m.content.startswith("<context>"))
+    assert "Cắt tóc nữ: 100 đến 150 nghìn" in ctx_sys
     [row] = await ledger_rows(test_db, user)
     assert row["answer_source"] == "llm"
     assert [f["service_id"] for f in row["facts"] if f["kind"] == "service"] == [ids["Cắt tóc nữ"]]
@@ -1154,11 +1142,21 @@ async def test_button_decision_replays_its_own_receipt(test_db, monkeypatch):
     assert await test_db.salon_turns.count_documents({"decision.outcome": "approved"}) == 1
 
 
-async def test_two_rejected_replies_end_the_turn_on_the_template(test_db, monkeypatch):
+@pytest.mark.parametrize(
+    "broken",
+    [
+        AIMessage(""),
+        AIMessage(
+            "Dạ để em...",
+            invalid_tool_calls=[{"name": "shop_info_task", "args": "not-json", "id": "bad-1", "error": "json"}],
+        ),
+    ],
+    ids=["empty", "invalid_tool_calls"],
+)
+async def test_broken_reply_ends_the_turn_on_the_template(test_db, monkeypatch, broken):
     await default_hours(test_db)
     user = await a_user(test_db)
-    orchestrator(monkeypatch, [AIMessage("Dạ 2026-12-10 còn trống ạ."),
-                               AIMessage("Dạ 2026-12-10 được ạ.")])
+    orchestrator(monkeypatch, [broken])
 
     events = await turn(test_db, user, "alo em")
 
@@ -1166,6 +1164,9 @@ async def test_two_rejected_replies_end_the_turn_on_the_template(test_db, monkey
     assert completed(events)["answer"] == GENERIC_FALLBACK.format(address="chị Lan")
     [row] = await ledger_rows(test_db, user)
     assert (row["ended_by"], row["answer_source"]) == ("fallback", "code")
+    messages = await thread_messages(test_db, user)
+    assert_valid_thread(messages)
+    assert not any(getattr(m, "invalid_tool_calls", None) for m in messages)
 
 
 # ---------------------------------------------------------------------------
@@ -2139,16 +2140,9 @@ async def test_composer_lock_refuses_typed_message_without_consuming_interrupt_o
 
 async def test_propose_marks_running_turn_protected_synchronously(test_db, monkeypatch):
     from app.agents.salon.orchestrator import tools as tools_module
-    from app.agents.salon.orchestrator import verify as verify_module
-    from app.agents.salon.orchestrator.verify import TruthVerdict
 
     await default_hours(test_db)
     user = await a_user(test_db)
-    monkeypatch.setattr(
-        verify_module,
-        "build_chat_model",
-        lambda **kwargs: scripted([TruthVerdict(ok=True)] * 5, tags=("verifier",)),
-    )
     slot_iso = ISO15
     model = scripted([
         tool_call("appointment_task", {"request": "Hold 3pm tomorrow"}),
@@ -2193,8 +2187,6 @@ async def test_open_gate_builds_interrupt_for_proposal_with_assembly_key(test_db
 
 async def test_checkpoint_answer_recovers_persisted_promotion_failures(test_db, monkeypatch):
     from app.agents.salon.orchestrator import decide as decide_module
-    from app.agents.salon.orchestrator import verify as verify_module
-    from app.agents.salon.orchestrator.verify import TruthVerdict
     from app.services.conversation_thread import ConversationThreadService
     from app.services.proposal import ProposalService
     from app.services.proposal_validator import ProposalValidator
@@ -2203,11 +2195,6 @@ async def test_checkpoint_answer_recovers_persisted_promotion_failures(test_db, 
     await default_hours(test_db)
     ids = await seed_services(test_db)
     user = await a_user(test_db)
-    monkeypatch.setattr(
-        verify_module,
-        "build_chat_model",
-        lambda **kwargs: scripted([TruthVerdict(ok=True)] * 5, tags=("verifier",)),
-    )
     a_block = await AppointmentService(test_db).create(user, tomorrow_at(10), None, service_ids=[ids["Sơn gel"]])
     a_move = await AppointmentService(test_db).create(user, tomorrow_at(14), None, service_ids=[ids["Sơn gel"]])
 
@@ -2286,8 +2273,6 @@ async def test_checkpoint_answer_recovers_persisted_promotion_failures(test_db, 
 
 
 async def test_post_publish_marks_dropped_proposals_reported(test_db, monkeypatch):
-    from app.agents.salon.orchestrator import verify as verify_module
-    from app.agents.salon.orchestrator.verify import TruthVerdict
     from app.models.proposal import RetimeRevisionDoc
     from app.repositories.proposal import ProposalRepository
     from app.services.conversation_thread import ConversationThreadService
@@ -2295,11 +2280,6 @@ async def test_post_publish_marks_dropped_proposals_reported(test_db, monkeypatc
     await default_hours(test_db)
     ids = await seed_mock_catalogue(test_db)
     user = await a_user(test_db)
-    monkeypatch.setattr(
-        verify_module,
-        "build_chat_model",
-        lambda **kwargs: scripted([TruthVerdict(ok=True)] * 5, tags=("verifier",)),
-    )
     thread, _ = await ConversationThreadService(test_db).current(str(user.id), now_utc())
     thread_id = str(thread.id)
     start = tomorrow_at(15)
@@ -2375,19 +2355,12 @@ async def test_post_publish_marks_dropped_proposals_reported(test_db, monkeypatc
 async def test_unpublished_typed_recovery_marks_dropped_proposals_reported(
     test_db, monkeypatch, restart_mongo_saver,
 ):
-    from app.agents.salon.orchestrator import verify as verify_module
-    from app.agents.salon.orchestrator.verify import TruthVerdict
     from app.repositories.proposal import ProposalRepository
     from app.services.conversation_thread import ConversationThreadService
 
     await default_hours(test_db)
     ids = await seed_mock_catalogue(test_db)
     user = await a_user(test_db)
-    monkeypatch.setattr(
-        verify_module,
-        "build_chat_model",
-        lambda **kwargs: scripted([TruthVerdict(ok=True)] * 5, tags=("verifier",)),
-    )
     thread, _ = await ConversationThreadService(test_db).current(str(user.id), now_utc())
     thread_id = str(thread.id)
     start = tomorrow_at(15)

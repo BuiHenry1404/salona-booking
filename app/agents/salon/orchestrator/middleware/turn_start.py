@@ -59,7 +59,7 @@ class TurnStartMiddleware(AgentMiddleware[SalonState, SalonContext]):
         context = runtime.context
         broken = broken_message_ids(
             state["messages"],
-            drop_verify_hints=not state.get("verify_retries"),
+            drop_verify_hints=True,
         )
         if broken:
             logger.info(

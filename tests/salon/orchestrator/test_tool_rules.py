@@ -20,7 +20,6 @@ from app.agents.salon.orchestrator.tools import (
     make_orchestrator_tools,
     resolve_known_day,
 )
-from app.agents.salon.shared.artifacts import VERIFY_HINT_MARK
 from app.agents.salon.shared.context import SnapshotHolder
 from app.core.clock import now_utc
 from app.repositories.user import UserRepository
@@ -122,20 +121,6 @@ _MOVE = {"target_id": "appt-1", "start_at": "2026-11-30T15:00:00+07:00", "servic
 _CANCEL = {"target_id": "appt-1"}
 
 
-def _hint(codes: list[str]) -> HumanMessage:
-    return HumanMessage("fix", additional_kwargs={VERIFY_HINT_MARK: codes})
-
-
-def _prop_tm(name: str = "propose_book", status: str = "refused", turn_id: str = "turn-1") -> ToolMessage:
-    return ToolMessage(
-        content="{}",
-        name=name,
-        tool_call_id=uuid.uuid4().hex,
-        status="success",
-        artifact={"turn_id": turn_id, "domain": "proposal", "status": status},
-    )
-
-
 # (id, tool, args, setup, expected error_code or None = allowed)
 _RULES = [
     # 1 — schema validation & request content rules
@@ -171,66 +156,6 @@ _RULES = [
     ("retry_once_allowed", "shop_info_task", _SHOP, {"failures": ["shop_info"]}, None),
     ("retry_exhausted", "shop_info_task", _SHOP, {"failures": ["shop_info", "shop_info"]}, "retry_exhausted"),
     ("other_agent_failed_twice", "appointment_task", _APPT, {"failures": ["shop_info", "shop_info"]}, None),
-    # 5 — verify_retries >= 1 rules
-    (
-        "retry_blocks_specialist",
-        "appointment_task",
-        _APPT,
-        {"state": {"verify_retries": 1}, "extra_messages": [_hint(["claims_card_missing"])]},
-        "rewrite_tool_forbidden",
-    ),
-    (
-        "retry_blocks_propose_on_unrelated_hint",
-        "propose_book",
-        _BOOK,
-        {"state": {"verify_retries": 1}, "extra_messages": [_hint(["unknown_price"])]},
-        "rewrite_tool_forbidden",
-    ),
-    (
-        "retry_allows_propose_book_on_card_missing",
-        "propose_book",
-        _BOOK,
-        {"state": {"verify_retries": 1}, "extra_messages": [_hint(["claims_card_missing"])]},
-        None,
-    ),
-    (
-        "retry_allows_propose_cancel_on_claims_completed",
-        "propose_cancel",
-        _CANCEL,
-        {"state": {"verify_retries": 1}, "extra_messages": [_hint(["claims_completed"])]},
-        None,
-    ),
-    (
-        "retry_allows_second_propose_in_same_round",
-        "propose_move",
-        _MOVE,
-        {
-            "state": {"verify_retries": 1},
-            "extra_messages": [_hint(["claims_card_missing"])],
-            "round": (["propose_cancel", "propose_move"], 1),
-        },
-        None,
-    ),
-    (
-        "retry_blocks_second_round_propose_after_post_hint_tool_message",
-        "propose_book",
-        _BOOK,
-        {
-            "state": {"verify_retries": 1},
-            "extra_messages": [_hint(["claims_card_missing"]), _prop_tm("propose_book", "refused")],
-        },
-        "rewrite_tool_forbidden",
-    ),
-    (
-        "retry_blocks_propose_when_turn_already_has_proposed_card",
-        "propose_book",
-        _BOOK,
-        {
-            "state": {"verify_retries": 1},
-            "extra_messages": [_prop_tm("propose_book", "proposed"), _hint(["claims_completed"])],
-        },
-        "rewrite_tool_forbidden",
-    ),
 ]
 
 

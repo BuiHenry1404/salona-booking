@@ -125,8 +125,7 @@ async def recover_fallback(
     messages.append(AIMessage(text, id=reply_id, additional_kwargs=dict(CODE_SOURCE)))
     state["turn_id"] = turn.turn_id
     state["messages"] = messages
-    state["verify_route"] = "done"
-    await turn.agent.aupdate_state(turn.config, state, as_node="verify_reply")
+    await turn.agent.aupdate_state(turn.config, state, as_node="finalize_reply")
     await turn.agent.ainvoke({"prepare_only": True}, turn.config, context=context)
     return TurnAnswer(text, "code", "limit" if limit else "fallback", facts)
 

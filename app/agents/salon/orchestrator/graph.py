@@ -24,7 +24,7 @@ from app.agents.salon.orchestrator.agent import build_orchestrator
 from app.agents.salon.orchestrator.decide import decide_and_advance
 from app.agents.salon.orchestrator.middleware.turns import BUTTON_MARK
 from app.agents.salon.orchestrator.state import SalonContext, SalonGraphState
-from app.agents.salon.orchestrator.verify import build_verify_reply_node
+from app.agents.salon.orchestrator.verify import build_finalize_reply_node
 from app.agents.salon.shared.context import SnapshotHolder, address_phrase
 from app.agents.salon.shared.ledger import TurnLedger
 from app.agents.salon.shared.templates import BUTTON_STALE_REPLY, button_reply
@@ -153,8 +153,6 @@ def build_salon_graph(
                     dropped_proposal_ids.append(str(exp_prop.id))
 
         return {
-            "verify_retries": 0,
-            "verify_route": "done",
             "decision_route": "prepare_approval",
             "decision_status": None,
             "dropped_notices": dropped_notices,
@@ -263,19 +261,15 @@ def build_salon_graph(
     graph = StateGraph(SalonGraphState, context_schema=SalonContext, input_schema=GraphInput)
     graph.add_node("turn_entry", turn_entry)
     graph.add_node("orchestrator", build_orchestrator(db, user, holder))
-    graph.add_node("verify_reply", build_verify_reply_node(db, user, holder))
+    graph.add_node("finalize_reply", build_finalize_reply_node(db, user, holder))
     graph.add_node("decision", decision)
     graph.add_node("prepare_approval", prepare_approval)
     graph.add_node("approval_gate", approval_gate)
     graph.add_edge(START, "turn_entry")
     graph.add_conditional_edges("turn_entry", lambda state: state["entry_route"],
                                 ["orchestrator", "decision", "prepare_approval", END])
-    graph.add_edge("orchestrator", "verify_reply")
-    graph.add_conditional_edges(
-        "verify_reply",
-        lambda state: state.get("verify_route", "done"),
-        {"retry": "orchestrator", "done": "prepare_approval"},
-    )
+    graph.add_edge("orchestrator", "finalize_reply")
+    graph.add_edge("finalize_reply", "prepare_approval")
     graph.add_conditional_edges(
         "decision",
         lambda state: state.get("decision_route", "prepare_approval"),

@@ -35,7 +35,6 @@ from app.agents.salon.orchestrator.middleware.tool_limit import (
 )
 from app.agents.salon.orchestrator.middleware.tool_rules import ToolRulesMiddleware
 from app.agents.salon.orchestrator.middleware.turn_start import TurnStartMiddleware
-from app.agents.salon.orchestrator.middleware.turns import VERIFY_HINT_MARK
 from app.agents.salon.shared.context import SnapshotHolder
 from app.agents.salon.subagents.dispatch import MODEL_RETRY_DELAY_SECONDS, is_transient
 from app.core.config import settings
@@ -54,7 +53,6 @@ __all__ = [
     "SUMMARY_MIN_NEW_MESSAGES",
     "ToolRulesMiddleware",
     "TurnStartMiddleware",
-    "VERIFY_HINT_MARK",
     "orchestrator_middleware",
 ]
 

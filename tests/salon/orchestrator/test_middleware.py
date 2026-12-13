@@ -31,7 +31,6 @@ from app.agents.salon.memory.prompts import SUMMARY_PROMPT
 from app.agents.salon.orchestrator import agent as agent_module
 from app.agents.salon.orchestrator import middleware as middleware_pkg
 from app.agents.salon.orchestrator.middleware import (
-    VERIFY_HINT_MARK,
     ContentFilterMiddleware,
     orchestrator_middleware,
 )
@@ -41,6 +40,7 @@ from app.agents.salon.orchestrator.middleware.turn_start import TurnStartMiddlew
 from app.agents.salon.orchestrator.prompt import ORCHESTRATOR_PROMPT
 from app.agents.salon.orchestrator.state import SalonContext, SalonState
 from app.agents.salon.orchestrator.tools import make_orchestrator_tools
+from app.agents.salon.shared.artifacts import VERIFY_HINT_MARK
 from app.agents.salon.shared.context import (
     MEMORY_LABEL,
     UNTRUSTED_LABEL,
@@ -196,7 +196,6 @@ async def _turn(
         {
             "messages": [message],
             "turn_id": turn_id,
-            "verify_retries": 0,
             "turn_kind": "button" if button else "typed",
             **(extra_state or {}),
         },
@@ -247,7 +246,7 @@ async def test_middleware_stack_drops_reply_guard_and_turn_commit_and_uses_conte
     assert "ContentFilterMiddleware" in names
     assert not hasattr(middleware_pkg, "ReplyGuardMiddleware")
     assert not hasattr(middleware_pkg, "GUARD_HINT_MARK")
-    assert middleware_pkg.VERIFY_HINT_MARK == VERIFY_HINT_MARK
+    assert not hasattr(middleware_pkg, "VERIFY_HINT_MARK")
 
     retry_idx = next(i for i, m in enumerate(stack) if isinstance(m, ModelRetryMiddleware))
     cf_idx = next(i for i, m in enumerate(stack) if isinstance(m, ContentFilterMiddleware))
@@ -385,7 +384,7 @@ async def test_dangling_tool_call_after_a_fallback_is_still_repaired(test_db):
     assert fallback.content in _texts(state["messages"], AIMessage)
 
 
-async def test_turn_start_drops_hints_at_zero_retries_and_preserves_current_hint_on_retry():
+async def test_turn_start_unconditionally_drops_legacy_verify_hints():
     from types import SimpleNamespace
 
     mw = TurnStartMiddleware()
@@ -402,34 +401,16 @@ async def test_turn_start_drops_hints_at_zero_retries_and_preserves_current_hint
         cur_hint,
     ]
 
-    # verify_retries == 0 (fresh turn / crashed prior turn): BOTH hints are dropped
-    patch_fresh = await mw.abefore_agent({"messages": msgs, "verify_retries": 0}, runtime)
-    assert patch_fresh is not None
-    assert [m.id for m in patch_fresh["messages"]] == ["h-old", "h-cur"]
+    # Legacy hints are dropped unconditionally (even if stale verify_retries exists in a legacy checkpoint).
+    patch = await mw.abefore_agent({"messages": msgs}, runtime)
+    assert patch is not None
+    assert [m.id for m in patch["messages"]] == ["h-old", "h-cur"]
 
-    # verify_retries == 1 (retry loop from verify_reply): prior turn's hint is dropped, current hint PRESERVED
-    patch_retry = await mw.abefore_agent({"messages": msgs, "verify_retries": 1}, runtime)
-    assert patch_retry is not None
-    assert [m.id for m in patch_retry["messages"]] == ["h-old"]
+    patch_legacy = await mw.abefore_agent({"messages": msgs, "verify_retries": 1}, runtime)
+    assert patch_legacy is not None
+    assert [m.id for m in patch_legacy["messages"]] == ["h-old", "h-cur"]
 
-    # verify_retries == 1 with only current hint: returns None (nothing dropped)
-    patch_noop = await mw.abefore_agent(
-        {"messages": [HumanMessage("turn 2", id="t2"), cur_hint], "verify_retries": 1},
-        runtime,
-    )
-    assert patch_noop is None
-
-
-def test_hint_codes_scoped_to_current_turn():
-    from app.agents.salon.orchestrator.middleware.turns import hint_codes
-
-    prior_hint = HumanMessage("old", additional_kwargs={VERIFY_HINT_MARK: ["claims_card_missing"]})
-    cur_hint = HumanMessage("cur", additional_kwargs={VERIFY_HINT_MARK: ["claims_completed"]})
-    assert hint_codes([HumanMessage("turn 1"), prior_hint, AIMessage("ok"), HumanMessage("turn 2")]) == []
-    assert (
-        hint_codes([HumanMessage("turn 1"), prior_hint, AIMessage("ok"), HumanMessage("turn 2"), cur_hint])
-        == ["claims_completed"]
-    )
+    assert await mw.abefore_agent({"messages": [HumanMessage("turn 2", id="t2")]}, runtime) is None
 
 
 def _preset(hour=15) -> PendingOutcome:
@@ -683,8 +664,16 @@ async def test_context_renders_recently_verified_pending_queue_and_retime_revisi
     assert "Booking state:" not in ctx
 
 
-async def test_tools_offered_follow_verify_retry_state(test_db):
-    all_tools = [
+async def test_context_middleware_passes_all_tools_through(test_db):
+    from types import SimpleNamespace
+
+    from langchain.agents.middleware import ModelRequest
+
+    await default_hours(test_db)
+    user = await a_user(test_db)
+    holder = SnapshotHolder(test_db, user, asked_at=now_utc(), thread_id=THREAD_ID, turn_id="t1")
+    tools = make_orchestrator_tools(test_db, user, holder)
+    expected = [
         "appointment_task",
         "propose_book",
         "propose_cancel",
@@ -693,36 +682,29 @@ async def test_tools_offered_follow_verify_retry_state(test_db):
         "service_task",
         "shop_info_task",
     ]
-    assert sorted(t.name for t in make_orchestrator_tools(test_db, None, None)) == all_tools
+    assert sorted(t.name for t in tools) == expected
+    assert not hasattr(context_module, "offered_tools")
 
-    tools = make_orchestrator_tools(test_db, None, None)
-    names = lambda items: sorted(t.name for t in items)  # noqa: E731
+    ctx = SalonContext(
+        user_id=str(user.id),
+        turn_id="t1",
+        thread_id=THREAD_ID,
+        asked_at=now_utc(),
+        question="chào",
+        preset=None,
+        holder=holder,
+    )
+    seen_tools = []
 
-    # Normal turn: all 7 tools offered
-    assert names(context_module.offered_tools(tools, rewriting=False, codes=[], messages=[], turn_id="t1")) == all_tools
+    async def _capture(req: ModelRequest):
+        seen_tools.extend(req.tools)
+        return SimpleNamespace(result=[AIMessage("ok")])
 
-    # Retry with claims_card_missing (or claims_completed): ONLY propose_* offered
-    hint_msg = HumanMessage("hint", additional_kwargs={VERIFY_HINT_MARK: ["claims_card_missing"]})
-    assert names(
-        context_module.offered_tools(tools, rewriting=True, codes=["claims_card_missing"], messages=[HumanMessage("hi"), hint_msg], turn_id="t1")
-    ) == ["propose_book", "propose_cancel", "propose_move"]
-
-    # After a propose_* ToolMessage already ran post-hint: empty tool list
-    ran_propose = ToolMessage(content="{}", name="propose_book", tool_call_id="p1", status="success", artifact={"turn_id": "t1", "domain": "proposal", "status": "refused"})
-    assert names(
-        context_module.offered_tools(tools, rewriting=True, codes=["claims_card_missing"], messages=[HumanMessage("hi"), hint_msg, ran_propose], turn_id="t1")
-    ) == []
-
-    # When a proposed card already exists this turn: empty tool list
-    proposed_tm = ToolMessage(content="{}", name="propose_book", tool_call_id="p1", status="success", artifact={"turn_id": "t1", "domain": "proposal", "status": "proposed"})
-    assert names(
-        context_module.offered_tools(tools, rewriting=True, codes=["claims_completed"], messages=[HumanMessage("hi"), proposed_tm, hint_msg], turn_id="t1")
-    ) == []
-
-    # Unrelated verify error (e.g. unknown_price): empty tool list
-    assert names(
-        context_module.offered_tools(tools, rewriting=True, codes=["unknown_price"], messages=[HumanMessage("hi")], turn_id="t1")
-    ) == []
+    mw = context_module.ContextMiddleware(test_db, holder)
+    msgs = [HumanMessage("chào")]
+    req = ModelRequest(model=None, messages=msgs, tools=tools, state={"messages": msgs, "turn_id": "t1"}, runtime=SimpleNamespace(context=ctx))
+    await mw.awrap_model_call(req, _capture)
+    assert sorted(t.name for t in seen_tools) == expected
 
 
 async def test_previous_turns_send_only_customer_and_final_reply(test_db):

@@ -12,10 +12,6 @@ from langgraph.prebuilt.tool_node import ToolCallRequest
 from langgraph.types import Command
 from pydantic import ValidationError
 
-from app.agents.salon.orchestrator.middleware.turns import (
-    allow_propose_on_retry,
-    hint_codes,
-)
 from app.agents.salon.orchestrator.state import SalonState
 from app.agents.salon.orchestrator.verify import has_machine_timestamp
 from app.agents.salon.shared.context import SnapshotHolder
@@ -36,7 +32,6 @@ _ISO_REQUEST_HINT = (
 )
 
 _HINTS = {
-    "rewrite_tool_forbidden": "Use the existing results to rewrite the reply.",
     "bad_args": (
         "Arguments do not match the tool schema. Send every parameter with the right "
         "type (use null for an empty optional value)."
@@ -86,13 +81,6 @@ class ToolRulesMiddleware(AgentMiddleware[SalonState, Any]):
         state = request.state
         messages = state.get("messages", [])
         context = request.runtime.context
-
-        if state.get("verify_retries", 0) >= 1:
-            if not (
-                name in _PROPOSE_TOOLS
-                and allow_propose_on_retry(messages, turn_id=context.turn_id, codes=hint_codes(messages))
-            ):
-                return ("rewrite_tool_forbidden", None)
 
         if _bad_args(request):
             return ("bad_args", None)

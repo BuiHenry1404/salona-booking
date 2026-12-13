@@ -18,7 +18,7 @@ from app.agents.salon.orchestrator.state import SalonGraphState, SalonState
 
 
 def test_removed_structured_outcome_contracts_are_absent():
-    for removed in ("TurnOutcomeDict", "BookingMutationDict", "BookingDecisionDict", "EvidenceRef"):
+    for removed in ("TurnOutcomeDict", "BookingMutationDict", "BookingDecisionDict", "EvidenceRef", "VerifyRoute"):
         assert not hasattr(booking_pkg, removed), removed
         assert not hasattr(contracts, removed), removed
 
@@ -135,6 +135,8 @@ def test_salon_state_removes_duplicated_booking_fields_and_roundtrips():
         "pending_outcome",
         "retime_revision",
         "pending_decided",
+        "verify_retries",
+        "verify_route",
     ):
         assert removed not in SalonState.__annotations__
         assert removed not in SalonGraphState.__annotations__
@@ -142,13 +144,11 @@ def test_salon_state_removes_duplicated_booking_fields_and_roundtrips():
     sample = {
         "turn_id": "turn-1",
         "turn_kind": "typed",
-        "verify_retries": 0,
         "dropped_notices": [],
         "dropped_proposal_ids": [],
         "dropped_retime_proposal_ids": [],
         "decision_status": "decided",
         "entry_route": "orchestrator",
-        "verify_route": "done",
         "decision_route": "prepare_approval",
         "proposal_interrupt_payload": {
             "type": "booking_proposal",

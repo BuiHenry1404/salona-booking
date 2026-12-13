@@ -12,7 +12,10 @@ from langgraph.runtime import Runtime
 from motor.motor_asyncio import AsyncIOMotorDatabase
 
 from app.agents.salon.orchestrator.state import SalonContext, SalonState
-from app.agents.salon.orchestrator.verify import code_fallback_reply
+from app.agents.salon.orchestrator.verify import (
+    code_fallback_reply,
+    emit_custom_event,
+)
 from app.agents.salon.shared.context import SnapshotHolder
 from app.agents.salon.subagents.dispatch import (
     ContentFilterInfo,
@@ -45,6 +48,7 @@ class ContentFilterMiddleware(AgentMiddleware[SalonState, SalonContext]):
 
     async def _fallback_end(self, state: SalonState, runtime: Runtime[SalonContext], *, replace_id: str | None = None) -> dict:
         active_holder = runtime.context.holder or self.holder
+        await emit_custom_event("salon_stream_reset", {})
         text = await code_fallback_reply(self.db, active_holder, state, runtime.context)
         msg_id = replace_id or f"reply-{runtime.context.turn_id}"
         return {

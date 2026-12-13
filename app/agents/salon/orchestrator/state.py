@@ -12,7 +12,6 @@ from app.agents.salon.booking.contracts import (
     DecisionRoute,
     DecisionStatus,
     EntryRoute,
-    VerifyRoute,
 )
 from app.agents.salon.shared.context import SnapshotHolder
 from app.agents.salon.shared.schemas import PendingOutcome
@@ -24,7 +23,6 @@ class SalonState(AgentState[dict]):
 
     turn_id: NotRequired[str]
     turn_kind: NotRequired[Literal["typed", "button"]]
-    verify_retries: NotRequired[int]
     dropped_notices: NotRequired[list[str]]
     dropped_proposal_ids: NotRequired[list[str]]
     dropped_retime_proposal_ids: NotRequired[list[str]]
@@ -66,5 +64,4 @@ class SalonGraphState(SalonState):
     decision_target: NotRequired[Optional[str]]
     decision_status: NotRequired[Optional[DecisionStatus]]
     entry_route: NotRequired[EntryRoute]
-    verify_route: NotRequired[VerifyRoute]
     decision_route: NotRequired[DecisionRoute]

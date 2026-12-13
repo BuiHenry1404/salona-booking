@@ -559,8 +559,6 @@ class TestCompleteProposalContract:
         from app.agents.salon.memory import long_term
         from app.agents.salon.orchestrator import agent as agent_module
         from app.agents.salon.orchestrator import middleware as middleware_pkg
-        from app.agents.salon.orchestrator import verify as verify_module
-        from app.agents.salon.orchestrator.verify import TruthVerdict
         from app.core.clock import now_utc, to_local
         from app.services.proposal import ProposalService
         from tests.fakes import scripted, tool_call
@@ -596,8 +594,6 @@ class TestCompleteProposalContract:
         use_model(monkeypatch, subagent)
         summary = scripted([AIMessage("The customer chatted.")] * 10, tags=("summary",))
         monkeypatch.setattr(middleware_pkg, "build_chat_model", lambda **kw: summary)
-        monkeypatch.setattr(verify_module, "build_chat_model",
-                            lambda **kw: scripted([TruthVerdict(ok=True)] * 10, tags=("verifier",)))
         monkeypatch.setattr(long_term, "build_chat_model",
                             lambda **kw: scripted([], tags=("memory",)))
 
@@ -655,17 +651,12 @@ class TestCompleteProposalContract:
 async def test_registered_native_payload_uses_client_scope_and_replays(test_db, monkeypatch, id_field):
     from langchain_core.messages import AIMessage
 
-    from app.agents.salon.orchestrator import verify as verify_module
-    from app.agents.salon.orchestrator.verify import TruthVerdict
-    from tests.fakes import scripted
     from tests.salon.subagents import a_user, default_hours
     from tests.salon.turn.test_run import a_proposal, orchestrator
 
     await default_hours(test_db)
     user = await a_user(test_db)
     proposal = await a_proposal(test_db, user)
-    monkeypatch.setattr(verify_module, "build_chat_model",
-                        lambda **kw: scripted([TruthVerdict(ok=True)] * 5, tags=("verifier",)))
     model = orchestrator(monkeypatch, [AIMessage("Dạ vâng ạ.")])
     service = SocketIOService(test_db)
     handlers = service.sio.handlers["/"]

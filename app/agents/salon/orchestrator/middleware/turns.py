@@ -1,4 +1,4 @@
-"""Turn boundary helpers shared across turn_start, context, tool_rules, and verify."""
+"""Turn boundary helpers shared across turn_start, context, and finalize_reply."""
 from __future__ import annotations
 
 from collections.abc import Sequence
@@ -7,32 +7,25 @@ from langchain_core.messages import (
     AIMessage,
     BaseMessage,
     HumanMessage,
-    ToolMessage,
 )
 
 from app.agents.salon.shared.artifacts import (
     BUTTON_MARK,
     SUMMARY_SOURCE,
-    VERIFY_HINT_MARK,
     is_summary,
     is_verify_hint,
     opens_turn,
     turn_openers,
 )
 
-_PROPOSE_TOOL_NAMES = frozenset({"propose_book", "propose_move", "propose_cancel"})
-
 __all__ = [
     "BUTTON_MARK",
     "SUMMARY_SOURCE",
-    "VERIFY_HINT_MARK",
-    "allow_propose_on_retry",
     "call_ids",
     "current_question",
     "current_turn_start",
     "final_reply",
     "has_calls",
-    "hint_codes",
     "is_button",
     "is_customer_text",
     "is_summary",
@@ -40,7 +33,6 @@ __all__ = [
     "opens_turn",
     "previous_replies",
     "previous_segments",
-    "rewrite_propose_already_ran",
     "turn_openers",
 ]
 
@@ -103,37 +95,3 @@ def current_question(messages: Sequence[BaseMessage]) -> str:
     if not openers or not is_customer_text(messages[openers[-1]]):
         return ""
     return messages[openers[-1]].text
-
-
-def hint_codes(messages: Sequence[BaseMessage]) -> list[str]:
-    """Rejection codes from the latest verify hint in the current turn (empty if none)."""
-    for message in reversed(messages[current_turn_start(messages):]):
-        if is_verify_hint(message):
-            return list(message.additional_kwargs[VERIFY_HINT_MARK])
-    return []
-
-
-def rewrite_propose_already_ran(messages: Sequence[BaseMessage]) -> bool:
-    """Return True if any propose_* ToolMessage appears after VERIFY_HINT_MARK in the current turn."""
-    segment = messages[current_turn_start(messages):]
-    hint_idx = next((i for i in range(len(segment) - 1, -1, -1) if is_verify_hint(segment[i])), None)
-    if hint_idx is None:
-        return False
-    return any(isinstance(m, ToolMessage) and m.name in _PROPOSE_TOOL_NAMES for m in segment[hint_idx + 1:])
-
-
-def allow_propose_on_retry(messages: Sequence[BaseMessage], *, turn_id: str, codes: Sequence[str]) -> bool:
-    """Allow a single round of propose_* calls on verify retry only when a card-missing/completed violation occurred."""
-    has_turn_prop = any(
-        isinstance(m, ToolMessage)
-        and isinstance(m.artifact, dict)
-        and m.artifact.get("turn_id") == turn_id
-        and m.artifact.get("domain") == "proposal"
-        and m.artifact.get("status") == "proposed"
-        for m in messages
-    )
-    return (
-        any(c in {"claims_card_missing", "claims_completed"} for c in codes)
-        and not has_turn_prop
-        and not rewrite_propose_already_ran(messages)
-    )

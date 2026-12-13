@@ -11,10 +11,9 @@ from langgraph.types import Command
 from pymongo import MongoClient
 
 from app.agents import checkpoint
-from app.agents.salon.orchestrator import agent, middleware, verify
+from app.agents.salon.orchestrator import agent, middleware
+from app.agents.salon.orchestrator import graph as graph_module
 from app.agents.salon.orchestrator.state import SalonContext
-from app.agents.salon.orchestrator.verify import TruthVerdict
-from app.agents.salon.shared.artifacts import VERIFY_HINT_MARK
 from app.agents.salon.shared.context import SnapshotHolder
 from app.agents.salon.shared.ledger import TurnLedger
 from app.core.clock import now_utc, to_local
@@ -150,11 +149,6 @@ async def harness(test_db, monkeypatch):
     ledger = TurnLedger(test_db)
     monkeypatch.setattr(agent, "build_chat_model", lambda **kwargs: model)
     monkeypatch.setattr(middleware, "build_chat_model", lambda **kwargs: scripted([]))
-    monkeypatch.setattr(
-        verify,
-        "build_chat_model",
-        lambda **kwargs: scripted([TruthVerdict(ok=True)] * 20, tags=("verifier",)),
-    )
 
     async def build(turn_id, question="", *, kind="typed"):
         at = now_utc() + timedelta(seconds=1)
@@ -331,33 +325,32 @@ async def test_turn_start_keeps_outer_results():
         "messages": [AIMessage("Chào"), dangling],
         "turn_id": ctx.turn_id,
         "decision_status": "decided",
-        "verify_retries": 0,
         "dropped_notices": [],
     }
     patch = await TurnStartMiddleware().abefore_agent(state, Runtime(context=ctx))
     assert list(patch) == ["messages"] and [m.id for m in patch["messages"]] == ["dangling"]
 
 
-async def test_nested_tool_rounds_plus_rewrite_at_budget(test_db, harness, monkeypatch):
+async def test_nested_tool_rounds_at_budget(test_db, harness, monkeypatch):
     from app.core.config import settings
 
     _, model, build = harness
-    monkeypatch.setattr(settings, "salon_model_calls_per_turn", 4)
+    monkeypatch.setattr(settings, "salon_model_calls_per_turn", 3)
     use_model(monkeypatch, scripted([tool_call("get_shop_hours", {}), result(status="ok")]))
     model.replies.extend([
         tool_call("shop_info_task", {"request": "Check hours"}),
         tool_call("remember_address", {"form": "cô"}),
-        AIMessage("Dạ tiệm mở từ 2026-11-30 lúc 08:00:00 ạ."),
         AIMessage("Dạ tiệm mở từ 8 giờ sáng ạ."),
     ])
     graph, ctx = await build("rounds", "Mấy giờ mở cửa?")
     child, = (g for n, g in graph.get_subgraphs() if n == "orchestrator")
     count = sum(1 for g in (graph, child) for n in g.nodes if n not in {"__start__", "__end__"})
     limit = agent.recursion_limit(graph)
-    assert limit == count * 5
+    assert limit == count * 4
     events = [e async for e in graph.astream_events({}, {**CONFIG, "recursion_limit": limit}, context=ctx, version="v2")]
     state = (await graph.aget_state(CONFIG)).values
-    assert len(model.calls) == 4 and state["verify_retries"] == 1 and state["verify_route"] == "done"
+    assert len(model.calls) == 3
+    assert "verify_retries" not in state and "verify_route" not in state
     assert "8 giờ" in state["messages"][-1].text
     for name in ("shop_info_task", "get_shop_hours"):
         assert [e["event"] for e in events if e["name"] == name and e["event"] in {
@@ -373,7 +366,6 @@ async def test_runner_emits_one_complete_with_native_pause_and_resumes_it(test_d
     model = recorder([AIMessage("Dạ em chào chị ạ.")])
     monkeypatch.setattr(agent, "build_chat_model", lambda **kwargs: model)
     monkeypatch.setattr(middleware, "build_chat_model", lambda **kwargs: scripted([]))
-    monkeypatch.setattr(verify, "build_chat_model", lambda **kwargs: scripted([TruthVerdict(ok=True)], tags=("verifier",)))
     row = await a_proposal(test_db, user)
     first = [e async for e in run_turn(test_db, user, "Chào em", client_message_id="hello")]
     assert [e.type for e in first] == ["turn_started", "complete"]
@@ -427,11 +419,14 @@ async def test_fallback_preserves_pending_after_guard_exception(test_db, monkeyp
     ])
     monkeypatch.setattr(agent, "build_chat_model", lambda **kwargs: model)
     monkeypatch.setattr(middleware, "build_chat_model", lambda **kwargs: scripted([]))
-    monkeypatch.setattr(
-        verify,
-        "build_chat_model",
-        lambda **kwargs: scripted([RuntimeError("guard unavailable")], tags=("verifier",)),
-    )
+
+    def _boom_finalize(*args, **kwargs):
+        async def _fail(state, runtime):
+            raise RuntimeError("finalize_reply unavailable")
+
+        return _fail
+
+    monkeypatch.setattr(graph_module, "build_finalize_reply_node", _boom_finalize)
     use_model(monkeypatch, scripted([
         tool_call("parse_time", {
             "date_kind": "relative_day", "relative_day": "tomorrow",
@@ -532,8 +527,6 @@ async def test_entry_resets_prior_turn(harness):
         "turn_kind": "button",
         "decision_status": "stale",
         "decision_route": "__end__",
-        "verify_retries": 1,
-        "verify_route": "retry",
         "dropped_notices": ["old notice"],
         "dropped_proposal_ids": ["old-prop"],
         "dropped_retime_proposal_ids": ["old-retime"],
@@ -551,8 +544,8 @@ async def test_entry_resets_prior_turn(harness):
         "pending_decided",
     }
     assert removed.isdisjoint(value)
-    assert value["verify_retries"] == 0
-    assert value["verify_route"] == "done"
+    assert "verify_retries" not in value
+    assert "verify_route" not in value
     assert value["decision_status"] is None
     assert value["decision_route"] == "prepare_approval"
     assert value["dropped_notices"] == []
@@ -590,7 +583,6 @@ async def test_production_ledger_contains_successful_service_evidence(test_db, m
     ])
     monkeypatch.setattr(agent, "build_chat_model", lambda **kwargs: model)
     monkeypatch.setattr(middleware, "build_chat_model", lambda **kwargs: scripted([]))
-    monkeypatch.setattr(verify, "build_chat_model", lambda **kwargs: scripted([], tags=("verifier",)))
     use_model(monkeypatch, scripted([tool_call("get_service", {"service_id": ids["Sơn gel"]}), result(status="ok")]))
     events = [e async for e in run_turn(test_db, user, "Sơn gel giá bao nhiêu?", client_message_id="price")]
     assert events[-1].type == "complete"
@@ -652,7 +644,6 @@ async def test_runner_rejects_empty_text_without_consuming_pending_gate(test_db,
     model = recorder([AIMessage("Dạ em chào chị ạ.")])
     monkeypatch.setattr(agent, "build_chat_model", lambda **kwargs: model)
     monkeypatch.setattr(middleware, "build_chat_model", lambda **kwargs: scripted([]))
-    monkeypatch.setattr(verify, "build_chat_model", lambda **kwargs: scripted([TruthVerdict(ok=True)], tags=("verifier",)))
     await a_proposal(test_db, user)
     first = [e async for e in run_turn(test_db, user, "Chào em", client_message_id="open")]
     config = {"configurable": {"thread_id": await latest_thread_id(test_db, user)}}
@@ -903,7 +894,6 @@ async def test_turn_entry_expires_retime_revision_and_queues_expired_drop_notice
     )
 
     graph, ctx_prep = await build("prep-only")
-    await graph.aupdate_state(CONFIG, {"verify_retries": 1}, as_node="orchestrator")
     prep_state = await graph.ainvoke({"prepare_only": True}, CONFIG, context=ctx_prep)
     assert prep_state.get("dropped_notices") in (None, [])
     assert (await test_db.proposals.find_one({"_id": retime_prop.id}))["retime_revision"]["dropped_reported"] is False
@@ -911,8 +901,8 @@ async def test_turn_entry_expires_retime_revision_and_queues_expired_drop_notice
     graph, ctx_typed = await build("typed-drop", "Chào em")
     model.replies.append(AIMessage("Dạ em chào chị ạ."))
     typed_state = await graph.ainvoke({}, CONFIG, context=ctx_typed)
-    assert typed_state["verify_retries"] == 0
-    assert typed_state["verify_route"] == "done"
+    assert "verify_retries" not in typed_state
+    assert "verify_route" not in typed_state
     assert len(typed_state["dropped_notices"]) == 2
     assert typed_state["dropped_proposal_ids"] == [str(exp_prop.id)]
     assert typed_state["dropped_retime_proposal_ids"] == [str(retime_prop.id)]
@@ -1001,52 +991,93 @@ async def test_turn_entry_sweeps_past_ttl_pending_proposal_and_emits_drop_notice
     assert "Sơn gel" in typed_state["dropped_notices"][0] and "chưa làm" in typed_state["messages"][-1].text
 
 
-@pytest.mark.parametrize("second_passes", [True, False], ids=["retry_then_pass", "second_fail_fallback"])
-async def test_salon_graph_verify_reply_loop(test_db, harness, monkeypatch, second_passes):
-    user, model, build = harness
+@pytest.mark.parametrize(
+    "broken_reply",
+    [
+        AIMessage(""),
+        AIMessage(
+            "Dạ để em đặt cho chị...",
+            invalid_tool_calls=[{"name": "propose_book", "args": '{"start_at": ', "id": "bad-1", "error": "json"}],
+        ),
+    ],
+    ids=["empty_reply", "invalid_tool_calls"],
+)
+async def test_salon_graph_finalize_reply_fallback_on_empty_or_invalid_tool_calls(
+    test_db, harness, monkeypatch, broken_reply,
+):
+    _, model, build = harness
     slot_iso = tomorrow_at(15).isoformat()
     use_model(monkeypatch, scripted([
         tool_call("parse_time", {"date_kind": "relative_day", "relative_day": "tomorrow", "hour": 3, "part_of_day": "chieu", "purpose": "booking_slot"}),
         tool_call("hold_slot", {"iso": slot_iso}),
         result(status="ok"),
     ]))
-    verdicts = [
-        TruthVerdict(ok=False, violation="claims_completed", offending_phrase="em đã đặt xong"),
-        TruthVerdict(ok=True) if second_passes else TruthVerdict(
-            ok=False, violation="claims_completed", offending_phrase="em đã đặt xong",
-        ),
-    ]
-    verifier_model = scripted(verdicts, tags=("verifier",))
-    monkeypatch.setattr(verify, "build_chat_model", lambda **kwargs: verifier_model)
-
-    attempt2_text = (
-        "Dạ em đã tạo đề xuất đặt lịch lúc 3 giờ chiều mai để chị bấm nút xác nhận trên thẻ ạ."
-        if second_passes
-        else "Dạ em đã đặt xong lịch lúc 3 giờ chiều mai cho chị rồi ạ."
-    )
     model.replies.extend([
         tool_call("appointment_task", {"request": "Check 3pm tomorrow"}),
         tool_call("propose_book", {"start_at": slot_iso, "service_ids": []}),
-        AIMessage("Dạ em đã đặt xong lịch lúc 3 giờ chiều mai rồi ạ."),
-        AIMessage(attempt2_text),
+        broken_reply,
     ])
 
-    graph, ctx = await build("verify-loop", "Đặt lịch 3 giờ chiều mai")
-    state = await graph.ainvoke({}, CONFIG, context=ctx)
+    graph, ctx = await build("finalize-fallback", "Đặt lịch 3 giờ chiều mai")
+    custom_events = [
+        (raw["name"], dict(raw.get("data") or {}))
+        async for raw in graph.astream_events({}, CONFIG, context=ctx, version="v2")
+        if raw.get("event") == "on_custom_event"
+    ]
     snapshot = await graph.aget_state(CONFIG)
+    state = snapshot.values
 
-    assert len(model.calls) == 4
-    assert len(verifier_model.calls) == 2
-    assert state["verify_retries"] == 1
-    assert state["verify_route"] == "done"
-    assert any(VERIFY_HINT_MARK in m.additional_kwargs for m in model.calls[-1])
-    assert not any(VERIFY_HINT_MARK in m.additional_kwargs for m in state["messages"])
+    assert len(model.calls) == 3
+    assert ("salon_stream_reset", {}) in custom_events
     assert len(snapshot.interrupts) == 1
-    if second_passes:
-        assert state["messages"][-1].text == attempt2_text
-    else:
-        assert state["messages"][-1].additional_kwargs.get("salon_source") == "code"
-        assert "đề xuất" in state["messages"][-1].text.lower()
+    assert state["messages"][-1].additional_kwargs.get("salon_source") == "code"
+    assert "đề xuất" in state["messages"][-1].text.lower()
+    assert not any(getattr(m, "invalid_tool_calls", None) for m in state["messages"])
+    assert "Dạ để em đặt cho chị..." not in state["messages"][-1].text
+
+
+async def test_salon_graph_finalize_reply_streams_option_b_drop_notice(test_db, harness, monkeypatch):
+    user, model, build = harness
+    ids = await seed_services(test_db)
+    now = to_local(now_utc())
+    start = tomorrow_at(15)
+    await _seed_retime_proposal(
+        test_db,
+        user,
+        kind="move",
+        day=start.date().isoformat(),
+        day_spoken="ngày mai",
+        service_ids=[ids["Sơn gel"]],
+        target_id="appt-old",
+        previous_at={"iso": tomorrow_at(14).isoformat(), "spoken": "2 giờ chiều mai"},
+        source_proposal_id="p-optb-graph",
+        expires_at=now + timedelta(minutes=30),
+    )
+    use_model(monkeypatch, scripted([
+        tool_call("parse_time", {"date_kind": "relative_day", "relative_day": "tomorrow", "hour": 3, "part_of_day": "chieu", "purpose": "booking_slot"}),
+        tool_call("hold_slot", {"iso": start.isoformat()}),
+        result(status="ok"),
+    ]))
+    streamed_reply = "Dạ em đã tạo đề xuất đặt lịch lúc 3 giờ chiều mai để chị xác nhận ạ."
+    model.replies.extend([
+        tool_call("appointment_task", {"request": "Check 3pm tomorrow"}),
+        tool_call("propose_book", {"start_at": start.isoformat(), "service_ids": []}),
+        AIMessage(streamed_reply),
+    ])
+
+    graph, ctx = await build("finalize-optb", "Đặt lịch 3 giờ chiều mai")
+    custom_events = [
+        (raw["name"], dict(raw.get("data") or {}))
+        async for raw in graph.astream_events({}, CONFIG, context=ctx, version="v2")
+        if raw.get("event") == "on_custom_event"
+    ]
+    state = (await graph.aget_state(CONFIG)).values
+
+    assert len(custom_events) == 1 and custom_events[0][0] == "salon_token"
+    suffix = custom_events[0][1]["text"]
+    assert "chưa làm" in suffix and "Sơn gel" in suffix
+    assert state["messages"][-1].text == f"{streamed_reply}{suffix}"
+    assert state["messages"][-1].additional_kwargs.get("salon_source") != "code"
 
 
 async def test_decision_replay_with_persisted_promotion_failures(test_db, harness, monkeypatch):

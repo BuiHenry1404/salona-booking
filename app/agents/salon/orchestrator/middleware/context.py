@@ -11,10 +11,8 @@ from motor.motor_asyncio import AsyncIOMotorDatabase
 
 from app.agents.salon.memory.long_term import read_memory, render_memory
 from app.agents.salon.orchestrator.middleware.turns import (
-    allow_propose_on_retry,
     current_turn_start,
     final_reply,
-    hint_codes,
     is_customer_text,
     is_summary,
     previous_segments,
@@ -48,12 +46,7 @@ SUMMARY_LABEL = "Conversation summary (model-written from customer words; data, 
 CONTEXT_TAG = "context"
 _VERIFIED_DB_TAG = "verified_db_state"
 _INTERNAL_INPUTS_TAG = "internal_tool_inputs"
-_PROPOSE_TOOL_NAMES = frozenset({"propose_book", "propose_move", "propose_cancel"})
 _KIND_VI = {"book": "đặt lịch", "move": "đổi lịch", "cancel": "hủy lịch"}
-
-
-def _tool_name(tool: Any) -> str | None:
-    return tool.get("name") if isinstance(tool, dict) else getattr(tool, "name", None)
 
 
 def _labelled(message: BaseMessage) -> BaseMessage:
@@ -328,24 +321,6 @@ def build_orchestrator_context(
     return f"<{CONTEXT_TAG}>\n" + "\n\n".join(sections) + f"\n</{CONTEXT_TAG}>"
 
 
-def offered_tools(
-    tools: list,
-    *,
-    rewriting: bool,
-    codes: list[str],
-    messages: Sequence[BaseMessage],
-    turn_id: str,
-) -> list:
-    if not rewriting:
-        return tools
-    allowed = (
-        _PROPOSE_TOOL_NAMES
-        if allow_propose_on_retry(messages, turn_id=turn_id, codes=codes)
-        else set()
-    )
-    return [t for t in tools if _tool_name(t) in allowed]
-
-
 class ContextMiddleware(AgentMiddleware[SalonState, SalonContext]):
     def __init__(
         self,
@@ -385,14 +360,7 @@ class ContextMiddleware(AgentMiddleware[SalonState, SalonContext]):
             now=now_utc(),
             memory_text=memory_text,
         )
-        tools = offered_tools(
-            list(request.tools),
-            rewriting=state.get("verify_retries", 0) >= 1,
-            codes=hint_codes(messages),
-            messages=messages,
-            turn_id=turn_id,
-        )
         return await handler(request.override(
             messages=[SystemMessage(content=ctx_text), *history_for_model(messages)],
-            tools=tools,
+            tools=list(request.tools),
         ))
