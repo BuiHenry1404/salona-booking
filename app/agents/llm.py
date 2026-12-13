@@ -52,8 +52,30 @@ async def close_http_clients() -> None:
         await client.aclose()
 
 
+def _raise_if_content_filter(raw: dict) -> None:
+    """Raise ValueError with preserved Azure filter metadata when a choice was filtered."""
+    nested = raw.get("chunk")
+    nested_dict = nested if isinstance(nested, dict) else {}
+    choices = raw.get("choices") or nested_dict.get("choices") or ()
+    prompt_filter_results = raw.get("prompt_filter_results")
+    if prompt_filter_results is None:
+        prompt_filter_results = nested_dict.get("prompt_filter_results")
+    for choice in choices:
+        if isinstance(choice, dict) and choice.get("finish_reason") == "content_filter":
+            exc = ValueError(_AZURE_CONTENT_FILTER_MSG)
+            exc._salon_response_metadata = {  # type: ignore[attr-defined]
+                "finish_reason": "content_filter",
+                "content_filter_results": choice.get("content_filter_results"),
+                "prompt_filter_results": prompt_filter_results,
+            }
+            raise exc
+
+
 class _SalonAzureChatOpenAI(AzureChatOpenAI):
-    """Preserve Azure `content_filter_results` before langchain_openai raises ValueError."""
+    """Preserve Azure `content_filter_results` before langchain_openai raises ValueError.
+
+    Stateless across invocations so a process-shared singleton can serve concurrent turns.
+    """
 
     def _create_chat_result(self, response, generation_info=None):
         if isinstance(response, dict):
@@ -63,16 +85,22 @@ class _SalonAzureChatOpenAI(AzureChatOpenAI):
         else:
             raw = None
         if isinstance(raw, dict):
-            for choice in raw.get("choices") or ():
-                if isinstance(choice, dict) and choice.get("finish_reason") == "content_filter":
-                    exc = ValueError(_AZURE_CONTENT_FILTER_MSG)
-                    exc._salon_response_metadata = {  # type: ignore[attr-defined]
-                        "finish_reason": "content_filter",
-                        "content_filter_results": choice.get("content_filter_results"),
-                        "prompt_filter_results": raw.get("prompt_filter_results"),
-                    }
-                    raise exc
+            _raise_if_content_filter(raw)
         return super()._create_chat_result(response, generation_info)
+
+    def _convert_chunk_to_generation_chunk(
+        self,
+        chunk: dict,
+        default_chunk_class: type,
+        base_generation_info: Optional[dict],
+    ):
+        # Inspect before super(): Azure sends delta=None on filtered chunks (which super()
+        # drops as None) and empty choices on chunk 0 / final stream_usage chunks.
+        if isinstance(chunk, dict):
+            _raise_if_content_filter(chunk)
+        return super()._convert_chunk_to_generation_chunk(
+            chunk, default_chunk_class, base_generation_info
+        )
 
 
 def model_kwargs(
@@ -81,10 +109,13 @@ def model_kwargs(
     timeout: float,
     max_retries: Optional[int],
     reasoning_effort: Optional[Literal["none", "low", "medium", "high"]],
+    stream_usage: Optional[bool] = None,
 ) -> dict:
     """Shared kwargs across providers. Drops `temperature` when `reasoning_effort` is set
     because Azure gpt-5.4-mini returns HTTP 400 if both are sent together."""
     kwargs: dict = {"streaming": streaming, "timeout": timeout}
+    if stream_usage is not None:
+        kwargs["stream_usage"] = stream_usage
     if max_retries is not None:
         kwargs["max_retries"] = max_retries
     if reasoning_effort is not None:
@@ -101,15 +132,24 @@ def build_chat_model(
     timeout: float = LLM_TIMEOUT_SECONDS,
     max_retries: Optional[int] = None,
     reasoning_effort: Optional[Literal["none", "low", "medium", "high"]] = None,
+    stream_usage: Optional[bool] = None,
 ):
     """Build a chat model according to `LLM_PROVIDER` (azure, openai, openai_compatible).
 
-    Agent callers (orchestrator, subagents, verifier, summary) pass `streaming=False` and
-    `max_retries=0` so `ModelRetryMiddleware` owns transient retries within turn budgets.
+    Subagent, summary, and memory callers pass `streaming=False`; the Orchestrator
+    passes `streaming=True, stream_usage=True`. Agent callers pass `max_retries=0`
+    so `ModelRetryMiddleware` owns transient retries within turn budgets.
     Missing configuration raises `RuntimeError` naming only the missing env vars (never secrets).
     """
     provider = settings.llm_provider
-    kw = model_kwargs(temperature, streaming, timeout, max_retries, reasoning_effort)
+    kw = model_kwargs(
+        temperature,
+        streaming,
+        timeout,
+        max_retries,
+        reasoning_effort,
+        stream_usage=stream_usage,
+    )
     http_async_client = _shared_async_http_client()
     if http_async_client is not None:
         kw["http_async_client"] = http_async_client
