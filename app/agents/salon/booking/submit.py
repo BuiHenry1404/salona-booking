@@ -1,22 +1,39 @@
-"""Direct truth-checked proposal assembly backend for orchestrator propose_* tools."""
+"""Direct truth-checked proposal submission pipeline for orchestrator propose_* tools.
+
+`submit_proposal` serializes concurrent tool calls in the same turn under `lock`,
+verifies grounding and slot availability against live MongoDB records, and persists
+either Card #1 (`proposals.create_from_intent`) or Card #2+ (`proposals.append_next_request`).
+"""
 from __future__ import annotations
 
 import asyncio
 import hashlib
 from collections.abc import Sequence
-from datetime import datetime, timezone
+from datetime import datetime
 from typing import Any, Literal
 
-from langchain_core.messages import BaseMessage, ToolMessage
+from langchain_core.messages import BaseMessage
 from motor.motor_asyncio import AsyncIOMotorDatabase
 
+from app.agents.salon.booking.grounding import (
+    check_collisions,
+    check_service_grounding,
+    check_target_grounding,
+    is_swap_conflict,
+    is_valid_start_iso,
+    proposed_response,
+    queue_summary,
+    queued_response,
+    recent_turn_artifacts,
+    refusal,
+    service_names,
+    time_grounded,
+    utc_iso,
+)
 from app.agents.salon.booking.queue import RETIME_TTL, day_moment
-from app.agents.salon.shared.artifacts import grounded_service_rows, turn_openers
 from app.agents.salon.shared.context import SnapshotHolder
 from app.core.clock import ensure_aware, to_local
-from app.core.errors import AppError
 from app.core.logging import get_logger
-from app.core.slots import booking_slot_keys, quantize
 from app.core.vi_format import format_vi_datetime
 from app.models.proposal import Proposal
 from app.models.service import canonical_service_id
@@ -28,286 +45,170 @@ from app.services.proposal_validator import ProposalValidator
 logger = get_logger(__name__)
 
 
-def _utc_iso(value: str | datetime) -> str:
-    dt = datetime.fromisoformat(value) if isinstance(value, str) else value
-    return ensure_aware(dt).astimezone(timezone.utc).isoformat()
-
-
-def _recent_turn_artifacts(messages: Sequence[BaseMessage], turns: int = 3) -> list[dict]:
-    """Artifacts from this customer turn + the previous (turns - 1) customer turns."""
-    openers = turn_openers(messages)
-    start = openers[-min(turns, len(openers))] if openers else 0
-    window = messages[start:]
-    return [
-        m.artifact
-        for m in window
-        if isinstance(m, ToolMessage)
-        and m.status == "success"
-        and isinstance(m.artifact, dict)
-        and not m.artifact.get("error")
-        and not m.artifact.get("stale")
-    ]
-
-
-def _refusal(
+async def _check_same_turn_replay(
+    proposals: ProposalService,
+    appts: AppointmentService,
+    user: User,
+    *,
+    thread_id: str,
     turn_id: str,
     kind: str,
-    error: str,
+    intent_id: str,
+    moment: dict | None,
+    target_id: str | None,
+) -> tuple[Proposal | None, list[dict], tuple[dict, dict] | None]:
+    """Check if this turn already created Card #1 (replay or closed refusal before DB checks)."""
+    existing = await proposals.find_by_commit_turn(user, thread_id=thread_id, turn_id=turn_id)
+    if existing is None:
+        return None, [], None
+
+    existing = await proposals.get(user, str(existing.id), thread_id=thread_id)
+    if existing is None:
+        return None, [], refusal(
+            turn_id, kind, "proposal_closed", at=moment, target_id=target_id, extra={"status": "missing"},
+        )
+    existing_queue = (existing.recovery.request.get("next_requests") if existing.recovery else []) or []
+
+    if existing.intent_id == intent_id:
+        if existing.status != "pending":
+            return existing, existing_queue, refusal(
+                turn_id, kind, "proposal_closed", at=moment, target_id=target_id, extra={"status": existing.status},
+            )
+        svc_names = await service_names(appts, existing.service_ids, target_id=existing.appointment_id)
+        inherited = await queue_summary(appts, existing_queue)
+        return existing, existing_queue, proposed_response(
+            turn_id=turn_id, proposal=existing, svc_names=svc_names, inherited_summary=inherited,
+        )
+
+    if existing.status != "pending":
+        return existing, existing_queue, refusal(
+            turn_id, kind, "proposal_closed", at=moment, target_id=target_id, extra={"status": existing.status},
+        )
+
+    for idx, q in enumerate(existing_queue):
+        if q.get("intent_id") == intent_id:
+            svc_names = await service_names(appts, q.get("service_ids"), target_id=q.get("target_id"))
+            at_dict = q.get("held") or q.get("previous_at")
+            return existing, existing_queue, queued_response(
+                turn_id=turn_id,
+                after_proposal_id=str(existing.id),
+                position=idx + 2,
+                kind=q["kind"],
+                at=at_dict,
+                when=(at_dict or {}).get("spoken") or "",
+                svc_names=svc_names,
+                service_ids=list(q.get("service_ids") or []),
+                target_id=q.get("target_id"),
+                depends_on=q.get("depends_on"),
+            )
+    return existing, existing_queue, None
+
+
+async def _check_assembly_replay(
+    proposals: ProposalService,
+    appts: AppointmentService,
+    user: User,
     *,
-    hint: str | None = None,
-    at: dict | None = None,
-    nearest: list[dict] | None = None,
-    target_id: str | None = None,
-    question_fields: Sequence[str] | None = None,
-    extra: dict | None = None,
-) -> tuple[dict, dict]:
-    content: dict[str, Any] = {"error": error}
-    if hint:
-        content["hint"] = hint
-    if nearest is not None:
-        content["nearest"] = nearest
-    if extra:
-        content.update(extra)
-    # Refusal artifact has NO "error" key so current_artifacts retains nearest & reason
-    artifact: dict[str, Any] = {
-        "turn_id": turn_id,
-        "domain": "proposal",
-        "status": "refused",
-        "kind": kind,
-        "reason": error,
-        "at": at,
-        "target_id": target_id,
-        "nearest": nearest or [],
-    }
-    if question_fields:
-        artifact["question_fields"] = list(question_fields)
-    return content, artifact
-
-
-def _is_valid_start_iso(value: str | None) -> datetime | None:
-    if not isinstance(value, str) or "T" not in value:
-        return None
-    try:
-        dt = datetime.fromisoformat(value.strip())
-    except ValueError:
-        return None
-    return to_local(dt) if dt.utcoffset() is not None else None
-
-
-def _slot_keys_safe(dt: datetime | None) -> set[str]:
-    if dt is None:
-        return set()
-    try:
-        return set(booking_slot_keys(dt))
-    except AppError:
-        return set()
-
-
-def _valid_entries(artifact: dict) -> list[dict]:
-    return [
-        entry
-        for entry in artifact.get("results", [])
-        if isinstance(entry, dict)
-        and isinstance(entry.get("result"), dict)
-        and not entry.get("error")
-        and not entry.get("stale")
-        and entry.get("status", "success") == "success"
-        and not entry["result"].get("error")
-    ]
-
-
-def _time_grounded(recent: Sequence[dict], parsed_at: datetime) -> tuple[bool, str | None]:
-    want_utc = _utc_iso(parsed_at)
-    want_hm = (parsed_at.date().isoformat(), parsed_at.strftime("%H:%M"))
-    valid_isos: set[str] = set()
-    latest_status_by_hm: dict[tuple[str, str], str] = {}
-    for art in recent:
-        if art.get("domain") != "appointment":
-            continue
-        for entry in _valid_entries(art):
-            if entry.get("source_tool") != "parse_time":
-                continue
-            res = entry["result"]
-            st = res.get("status")
-            if res.get("date") and res.get("time") and isinstance(st, str):
-                latest_status_by_hm[(res["date"], res["time"])] = st
-            if st == "valid" and res.get("iso"):
-                valid_isos.add(_utc_iso(res["iso"]))
-    if latest_status_by_hm.get(want_hm) == "needs_confirmation":
-        return False, "Time was approximate (needs_confirmation); ask the customer to confirm an exact time before proposing."
-    if want_utc not in valid_isos:
-        return False, "Validate the exact slot with appointment_task before proposing."
-    return True, None
-
-
-def _target_grounded(
-    recent: Sequence[dict],
-    current_only: Sequence[dict],
-    target_id: str,
-    active_rev: dict | None,
-) -> bool:
-    if active_rev and active_rev.get("target_id") == target_id:
-        return True
-    turn_rt = [
-        entry["result"]
-        for art in current_only
-        if art.get("domain") == "appointment"
-        for entry in _valid_entries(art)
-        if entry.get("source_tool") == "resolve_target"
-    ]
-    pool = turn_rt if turn_rt else [
-        entry["result"]
-        for art in recent
-        if art.get("domain") == "appointment"
-        for entry in _valid_entries(art)
-        if entry.get("source_tool") == "resolve_target"
-    ]
-    grounded_targets = {
-        (r["target"]["appointment_id"] if isinstance(r.get("target"), dict) else r.get("target"))
-        for r in pool
-        if r.get("target")
-    }
-    return target_id in grounded_targets
-
-
-def _services_grounded(
-    recent: Sequence[dict],
-    sids: Sequence[str],
+    thread_id: str,
+    turn_id: str,
+    intent_id: str,
+    kind: str,
+    parsed_at: datetime | None,
+    sids: list[str],
+    target_id: str | None,
     target_appt,
-    active_rev: dict | None,
-) -> bool:
-    grounded_sids: set[str] = set()
-    if target_appt is not None:
-        grounded_sids.update(canonical_service_id(s) for s in target_appt.service_ids)
-    if active_rev is not None:
-        grounded_sids.update(canonical_service_id(s) for s in (active_rev.get("service_ids") or []))
-    for art in recent:
-        for row in grounded_service_rows(art):
-            grounded_sids.add(canonical_service_id(row["id"]))
-    return all(canonical_service_id(sid) in grounded_sids for sid in sids)
+    moment: dict | None,
+) -> tuple[dict, dict] | None:
+    """Idempotent replay lookup by deterministic assembly_key."""
+    key = assembly_key(
+        str(user.id), thread_id, intent_id, kind,
+        parsed_at if kind != "cancel" else None,
+        None if (kind == "move" and not sids) else sids,
+        target_id,
+        to_local(target_appt.start_at) if target_appt else None,
+    )
+    replay = await proposals.find_by_assembly_key(user, key, thread_id=thread_id)
+    if replay is None:
+        return None
+    fresh = await proposals.get(user, str(replay.id), thread_id=thread_id)
+    if fresh is not None and fresh.status == "pending":
+        svc_names = await service_names(appts, fresh.service_ids, target_appt)
+        inherited = await queue_summary(
+            appts, (fresh.recovery.request.get("next_requests") if fresh.recovery else []),
+        )
+        return proposed_response(
+            turn_id=turn_id, proposal=fresh, svc_names=svc_names, inherited_summary=inherited,
+        )
+    return refusal(
+        turn_id, kind, "proposal_closed", at=moment, target_id=target_id,
+        extra={"status": fresh.status if fresh else "missing"},
+    )
 
 
-def _is_swap_conflict(
-    own_id: str,
+async def _validate_candidate(
+    validator: ProposalValidator,
+    appts: AppointmentService,
+    user: User,
+    *,
+    turn_id: str,
+    kind: str,
+    candidate: dict[str, Any],
+    parsed_at: datetime | None,
+    moment: dict | None,
+    asked_at: datetime,
+    target_id: str | None,
     target_appt,
+    existing: Proposal | None,
+    existing_queue: Sequence[dict],
     turn_committed_items: Sequence[dict],
     current_only: Sequence[dict],
-) -> bool:
-    if target_appt is None:
-        return False
-    target_keys = _slot_keys_safe(quantize(target_appt.start_at))
-    if not target_keys:
-        return False
-    for it in turn_committed_items:
-        if it.get("kind") == "move" and it.get("target_id") == own_id and isinstance(it.get("held"), dict):
-            dt = _is_valid_start_iso(it["held"].get("iso"))
-            if dt is not None and (_slot_keys_safe(quantize(dt)) & target_keys):
-                return True
-    for art in current_only:
-        if (
-            art.get("domain") == "proposal"
-            and art.get("status") == "refused"
-            and art.get("kind") == "move"
-            and art.get("target_id") == own_id
-            and isinstance(art.get("at"), dict)
+) -> tuple[dict | None, str | None, tuple[dict, dict] | None]:
+    """Validate candidate live against MongoDB, handling swap conflicts and dependent queuing."""
+    freed_targets = [
+        it["target_id"] for it in turn_committed_items
+        if it.get("kind") in {"cancel", "move"} and it.get("target_id")
+    ]
+    checked = await validator.validate(user, candidate, asked_at=asked_at)
+    depends_on: str | None = None
+    if checked["status"] != "invalid":
+        return checked, depends_on, None
+
+    if checked["invalid_fields"] == ["held"] and checked.get("held_reason") == "slot_taken" and parsed_at is not None:
+        own = await appts.own_covering(user, parsed_at, ignore_appointment_id=target_id)
+        if kind == "move" and own is not None and is_swap_conflict(
+            str(own.id), target_appt, turn_committed_items, current_only,
         ):
-            dt = _is_valid_start_iso(art["at"].get("iso"))
-            if dt is not None and (_slot_keys_safe(quantize(dt)) & target_keys):
-                return True
-    return False
+            return None, None, refusal(turn_id, kind, "swap_not_supported", at=moment, target_id=target_id)
+        if existing is not None and freed_targets:
+            rechecked = await validator.validate(
+                user, candidate, asked_at=asked_at, ignore_appointment_ids=freed_targets,
+            )
+            if rechecked["status"] == "valid":
+                checked = rechecked
+                if own is not None:
+                    blocker_q = next((q for q in existing_queue if q.get("target_id") == str(own.id)), None)
+                    depends_on = blocker_q["intent_id"] if blocker_q and blocker_q.get("intent_id") else str(existing.id)
+                else:
+                    depends_on = str(existing.id)
+        if checked["status"] == "invalid" and own is not None and str(own.id) in freed_targets:
+            own = await appts.own_covering(
+                user, parsed_at, ignore_appointment_id=target_id, ignore_appointment_ids=freed_targets,
+            )
+        if checked["status"] == "invalid" and own is not None and str(own.id) not in freed_targets:
+            return None, None, refusal(
+                turn_id, kind, "blocked_by_own_appointment",
+                hint="Propose the cancel or move of that appointment first, then call this again.",
+                at=moment, nearest=checked.get("nearest"), target_id=target_id,
+                extra={"appointment_id": str(own.id)},
+            )
 
-
-async def _service_names(
-    appts: AppointmentService,
-    service_ids: list[str] | None,
-    target_appt=None,
-    *,
-    target_id: str | None = None,
-) -> list[str]:
-    ids = [canonical_service_id(s) for s in service_ids] if service_ids else []
-    if not ids:
-        if target_appt is not None:
-            ids = [canonical_service_id(s) for s in target_appt.service_ids]
-        elif target_id:
-            appt = await appts.get_by_id(target_id)
-            if appt is not None:
-                ids = [canonical_service_id(s) for s in appt.service_ids]
-    if not ids:
-        return []
-    found = await appts.catalog.find_by_ids(ids)
-    return [found[sid].name for sid in ids if sid in found]
-
-
-async def _queue_summary(appts: AppointmentService, items: Sequence[dict]) -> list[dict]:
-    out = []
-    for q in items:
-        when = (q.get("held") or q.get("previous_at") or {}).get("spoken")
-        names = await _service_names(appts, q.get("service_ids"), target_id=q.get("target_id"))
-        out.append({"kind": q.get("kind"), "when": when, "services": names})
-    return out
-
-
-def _proposed_response(
-    *,
-    turn_id: str,
-    proposal: Proposal,
-    svc_names: list[str],
-    inherited_summary: list[dict],
-) -> tuple[dict, dict]:
-    local_start = to_local(proposal.start_at)
-    spoken = format_vi_datetime(local_start)
-    return {
-        "status": "proposed",
-        "proposal_id": str(proposal.id),
-        "kind": proposal.kind,
-        "when": spoken,
-        "services": svc_names,
-        "inherited_queue": inherited_summary,
-    }, {
-        "turn_id": turn_id,
-        "domain": "proposal",
-        "status": "proposed",
-        "proposal_id": str(proposal.id),
-        "kind": proposal.kind,
-        "at": {"iso": local_start.isoformat(), "spoken": spoken},
-        "service_ids": list(proposal.service_ids or []),
-        "target_id": proposal.appointment_id,
-    }
-
-
-def _queued_response(
-    *,
-    turn_id: str,
-    after_proposal_id: str,
-    position: int,
-    kind: str,
-    at: dict | None,
-    when: str,
-    svc_names: list[str],
-    service_ids: list[str],
-    target_id: str | None,
-    depends_on: str | None,
-) -> tuple[dict, dict]:
-    out_content: dict[str, Any] = {
-        "status": "queued",
-        "position": position,
-        "after_proposal_id": after_proposal_id,
-        "kind": kind,
-        "when": when,
-        "services": svc_names,
-    }
-    if depends_on:
-        out_content["depends_on"] = depends_on
-    return out_content, {
-        "turn_id": turn_id,
-        "domain": "proposal",
-        "status": "queued",
-        "after_proposal_id": after_proposal_id,
-        "kind": kind,
-        "at": at,
-        "service_ids": service_ids,
-        "target_id": target_id,
-    }
+    if checked["status"] == "invalid":
+        err = checked.get("held_reason") or checked["invalid_fields"][0]
+        return None, None, refusal(
+            turn_id, kind, err, at=moment, nearest=checked.get("nearest"),
+            target_id=target_id, extra={"details": checked},
+        )
+    return checked, depends_on, None
 
 
 async def submit_proposal(
@@ -331,39 +232,36 @@ async def submit_proposal(
     validator = ProposalValidator(db)
     sids = [canonical_service_id(s) for s in (service_ids or [])] if kind != "cancel" else []
 
-    # Pure synchronous checks before acquiring lock (0 awaits before lock so parallel calls cannot overtake).
+    # Pure synchronous checks before acquiring lock (0 awaits so parallel calls cannot overtake).
     parsed_at: datetime | None = None
     moment: dict | None = None
     if kind in {"book", "move"}:
-        parsed_at = _is_valid_start_iso(start_at)
+        parsed_at = is_valid_start_iso(start_at)
         if parsed_at is None:
-            return _refusal(
+            return refusal(
                 turn_id, kind, "unverified_time", target_id=target_id,
                 hint="start_at must be an exact ISO 8601 datetime with timezone offset copied from parse_time.iso or hold_slot.held.iso (never spoken Vietnamese).",
             )
         moment = {"iso": parsed_at.isoformat(), "spoken": format_vi_datetime(parsed_at)}
 
-    recent = _recent_turn_artifacts(messages, turns=3)
+    recent = recent_turn_artifacts(messages, turns=3)
     current_only = [a for a in recent if a.get("turn_id") == turn_id]
 
-    # Check 2: parse_time(status="valid") grounding — NO purpose condition and zero NLP clock scan.
     if kind in {"book", "move"} and parsed_at is not None:
-        ok_time, time_hint = _time_grounded(recent, parsed_at)
+        ok_time, time_hint = time_grounded(recent, parsed_at)
         if not ok_time:
-            return _refusal(turn_id, kind, "unverified_time", hint=time_hint, at=moment, target_id=target_id)
+            return refusal(turn_id, kind, "unverified_time", hint=time_hint, at=moment, target_id=target_id)
 
-    utc_part = _utc_iso(parsed_at) if parsed_at else ""
+    utc_part = utc_iso(parsed_at) if parsed_at else ""
     intent_id = hashlib.sha256(
         f"{turn_id}|{kind}|{target_id or ''}|{utc_part}|{','.join(sorted(sids))}".encode()
     ).hexdigest()[:24]
 
     async def _critical() -> tuple[dict, dict]:
-        rev_doc = await proposals.active_retime_revision(
-            user, thread_id=thread_id, now=asked_at, turn_id=turn_id,
-        )
+        rev_doc = await proposals.active_retime_revision(user, thread_id=thread_id, now=asked_at, turn_id=turn_id)
         active_rev = rev_doc.to_context_dict() if rev_doc is not None else None
 
-        # Check 1 (Spec §3.2.1): no non-expired pending/approving proposal from an earlier turn.
+        # Step 1: reject if a non-expired pending/approving proposal from an earlier turn exists.
         live_any = await proposals.get_outstanding(user, thread_id=thread_id)
         if (
             live_any is not None
@@ -371,149 +269,32 @@ async def submit_proposal(
             and (not live_any.recovery or live_any.recovery.commit_turn_id != turn_id)
         ):
             logger.warning("pending_proposal_exists_invariant", extra={"turn_id": turn_id, "proposal_id": str(live_any.id)})
-            return _refusal(turn_id, kind, "pending_proposal_exists", at=moment, target_id=target_id)
+            return refusal(turn_id, kind, "pending_proposal_exists", at=moment, target_id=target_id)
 
-        # Check 0: by_commit_turn replay/closed check BEFORE mutable DB checks (Check 3 & 4).
-        existing = await proposals.find_by_commit_turn(user, thread_id=thread_id, turn_id=turn_id)
-        existing_queue: list[dict] = []
-        if existing is not None:
-            existing = await proposals.get(user, str(existing.id), thread_id=thread_id)
-            if existing is None:
-                return _refusal(
-                    turn_id, kind, "proposal_closed", at=moment, target_id=target_id,
-                    extra={"status": "missing"},
-                )
-            existing_queue = (existing.recovery.request.get("next_requests") if existing.recovery else []) or []
-            if existing.intent_id == intent_id:
-                if existing.status != "pending":
-                    return _refusal(
-                        turn_id, kind, "proposal_closed", at=moment, target_id=target_id,
-                        extra={"status": existing.status},
-                    )
-                svc_names = await _service_names(appts, existing.service_ids, target_id=existing.appointment_id)
-                inherited = await _queue_summary(appts, existing_queue)
-                return _proposed_response(
-                    turn_id=turn_id, proposal=existing, svc_names=svc_names, inherited_summary=inherited,
-                )
-            if existing.status != "pending":
-                return _refusal(
-                    turn_id, kind, "proposal_closed", at=moment, target_id=target_id,
-                    extra={"status": existing.status},
-                )
-            for idx, q in enumerate(existing_queue):
-                if q.get("intent_id") == intent_id:
-                    svc_names = await _service_names(appts, q.get("service_ids"), target_id=q.get("target_id"))
-                    at_dict = q.get("held") or q.get("previous_at")
-                    return _queued_response(
-                        turn_id=turn_id,
-                        after_proposal_id=str(existing.id),
-                        position=idx + 2,
-                        kind=q["kind"],
-                        at=at_dict,
-                        when=(at_dict or {}).get("spoken") or "",
-                        svc_names=svc_names,
-                        service_ids=list(q.get("service_ids") or []),
-                        target_id=q.get("target_id"),
-                        depends_on=q.get("depends_on"),
-                    )
+        # Step 2: same-turn replay/closed check before mutable DB checks.
+        existing, existing_queue, same_turn_reply = await _check_same_turn_replay(
+            proposals, appts, user, thread_id=thread_id, turn_id=turn_id,
+            kind=kind, intent_id=intent_id, moment=moment, target_id=target_id,
+        )
+        if same_turn_reply is not None:
+            return same_turn_reply
 
-        # Check 3: target grounding (DB ownership + resolve_target override rule + retime_revision immunity).
-        target_appt = None
-        prev_moment: dict | None = None
-        if kind in {"move", "cancel"}:
-            if not target_id:
-                return _refusal(
-                    turn_id, kind, "unverified_target", at=moment, target_id=target_id,
-                    hint="Resolve the exact appointment with appointment_task before proposing.",
-                )
-            target_appt = await appts.get_by_id(target_id)
-            if (
-                target_appt is None
-                or target_appt.user_id != str(user.id)
-                or target_appt.status != "booked"
-                or ensure_aware(target_appt.start_at) <= ensure_aware(asked_at)
-            ):
-                return _refusal(
-                    turn_id, kind, "unverified_target", at=moment, target_id=target_id,
-                    hint="Target appointment is not an upcoming booked appointment.",
-                )
-            if not _target_grounded(recent, current_only, target_id, active_rev):
-                return _refusal(
-                    turn_id, kind, "unverified_target", at=moment, target_id=target_id,
-                    hint="Resolve the exact appointment with appointment_task before proposing.",
-                )
-            prev_local = to_local(target_appt.start_at)
-            prev_moment = {"iso": prev_local.isoformat(), "spoken": format_vi_datetime(prev_local)}
-            if kind == "move" and parsed_at is not None and _utc_iso(parsed_at) == _utc_iso(prev_local):
-                return _refusal(
-                    turn_id, kind, "same_time", at=moment, target_id=target_id,
-                    hint="New time is identical to the existing appointment's time.",
-                )
+        # Step 3 & 4: target and service grounding against MongoDB + recent tool artifacts.
+        target_appt, prev_moment, target_err = await check_target_grounding(
+            appts, user, turn_id=turn_id, kind=kind, target_id=target_id,
+            parsed_at=parsed_at, moment=moment, asked_at=asked_at,
+            recent=recent, current_only=current_only, active_rev=active_rev,
+        )
+        if target_err is not None:
+            return target_err
 
-        # Check 4: service grounding (active DB check + v1.11 1-hit search_services uniqueness rule).
-        if sids:
-            catalog_map = await appts.catalog.find_by_ids(sids)
-            if any(sid not in catalog_map or not catalog_map[sid].active for sid in sids):
-                return _refusal(
-                    turn_id, kind, "unknown_service", at=moment, target_id=target_id,
-                    hint="One or more service_ids are invalid or inactive.",
-                )
-            if not _services_grounded(recent, sids, target_appt, active_rev):
-                return _refusal(
-                    turn_id, kind, "unverified_service", at=moment, target_id=target_id,
-                    hint="Look up services with service_task before proposing.",
-                )
-        elif kind in {"book", "move"}:
-            # Check 4b: block empty service_ids when a matching-purpose lookup remained unclear or failed.
-            want_purpose = "book" if kind == "book" else "change_service"
-            for art in current_only:
-                if art.get("domain") != "service":
-                    continue
-                art_purpose = art.get("purpose")
-                is_need_info_service = (
-                    art.get("subagent_status") == "need_info"
-                    and "service" in (art.get("question_fields") or [])
-                )
-                if (
-                    art_purpose == want_purpose
-                    and (is_need_info_service or not grounded_service_rows(art))
-                ) or (art_purpose is None and is_need_info_service):
-                    return _refusal(
-                        turn_id,
-                        kind,
-                        "service_needs_clarification",
-                        at=moment,
-                        target_id=target_id,
-                        question_fields=["service"],
-                        hint=(
-                            "The customer named a service that has not been uniquely identified yet. "
-                            "Ask the customer which specific service they want before calling "
-                            "propose_book or propose_move."
-                        ),
-                    )
-            if any(
-                isinstance(msg, ToolMessage)
-                and msg.name == "service_task"
-                and isinstance(msg.artifact, dict)
-                and msg.artifact.get("turn_id") == turn_id
-                and msg.artifact.get("domain") == "service"
-                and msg.artifact.get("purpose") == want_purpose
-                and not msg.artifact.get("stale")
-                and (msg.status == "error" or bool(msg.artifact.get("error")))
-                for msg in messages
-            ):
-                return _refusal(
-                    turn_id,
-                    kind,
-                    "service_lookup_failed",
-                    at=moment,
-                    target_id=target_id,
-                    hint=(
-                        "The service lookup failed this turn; do not create a booking or move "
-                        "without the customer's service. Retry service_task or ask the customer "
-                        "to clarify."
-                    ),
-                )
+        svc_err = await check_service_grounding(
+            appts, turn_id=turn_id, kind=kind, sids=sids, moment=moment,
+            target_id=target_id, target_appt=target_appt, active_rev=active_rev,
+            recent=recent, current_only=current_only, messages=messages,
+        )
+        if svc_err is not None:
+            return svc_err
 
         candidate: dict[str, Any] = {
             "intent_id": intent_id,
@@ -530,99 +311,46 @@ async def submit_proposal(
             "expires_at": (ensure_aware(asked_at) + RETIME_TTL).isoformat(),
         }
 
-        # Check 0a: Replay check via assembly_key (Card #1 idempotency).
-        key = assembly_key(
-            str(user.id), thread_id, intent_id, kind,
-            parsed_at if kind != "cancel" else None,
-            None if (kind == "move" and not sids) else sids,
-            target_id,
-            to_local(target_appt.start_at) if target_appt else None,
+        # Step 5: deterministic assembly-key replay check.
+        assembly_reply = await _check_assembly_replay(
+            proposals, appts, user, thread_id=thread_id, turn_id=turn_id,
+            intent_id=intent_id, kind=kind, parsed_at=parsed_at, sids=sids,
+            target_id=target_id, target_appt=target_appt, moment=moment,
         )
-        replay = await proposals.find_by_assembly_key(user, key, thread_id=thread_id)
-        if replay is not None:
-            fresh = await proposals.get(user, str(replay.id), thread_id=thread_id)
-            if fresh is not None and fresh.status == "pending":
-                svc_names = await _service_names(appts, fresh.service_ids, target_appt)
-                inherited = await _queue_summary(
-                    appts, (fresh.recovery.request.get("next_requests") if fresh.recovery else [])
-                )
-                return _proposed_response(
-                    turn_id=turn_id, proposal=fresh, svc_names=svc_names, inherited_summary=inherited,
-                )
-            return _refusal(
-                turn_id, kind, "proposal_closed", at=moment, target_id=target_id,
-                extra={"status": fresh.status if fresh else "missing"},
-            )
+        if assembly_reply is not None:
+            return assembly_reply
 
-        # Collision items include active_rev's queue; freed_targets only includes committed this-turn Card #1 + its queue.
-        collision_items: list[dict] = []
+        # Step 6: queue collision checks (duplicate_target / overlapping 60-min slot frame).
         turn_committed_items: list[dict] = []
+        collision_items: list[dict] = []
         if existing is not None and existing.recovery is not None:
-            turn_committed_items.append(existing.recovery.request)
-            turn_committed_items.extend(existing_queue)
-            collision_items.extend(turn_committed_items)
+            turn_committed_items = [existing.recovery.request, *existing_queue]
+            collision_items = list(turn_committed_items)
         elif active_rev is not None:
-            collision_items.extend(active_rev.get("next_requests") or [])
+            collision_items = list(active_rev.get("next_requests") or [])
 
-        # Check 5: duplicate_target & 60-min frame overlap duplicate_slot.
-        if target_id and any(it.get("target_id") == target_id for it in collision_items):
-            return _refusal(turn_id, kind, "duplicate_target", at=moment, target_id=target_id)
-        if parsed_at is not None:
-            new_keys = _slot_keys_safe(parsed_at)
-            if new_keys:
-                for it in collision_items:
-                    if it.get("kind") in {"book", "move"} and isinstance(it.get("held"), dict) and it["held"].get("iso"):
-                        old_keys = _slot_keys_safe(_is_valid_start_iso(it["held"]["iso"]))
-                        if new_keys & old_keys:
-                            return _refusal(turn_id, kind, "duplicate_slot", at=moment, target_id=target_id)
+        collision_err = check_collisions(
+            collision_items, turn_id=turn_id, kind=kind,
+            target_id=target_id, parsed_at=parsed_at, moment=moment,
+        )
+        if collision_err is not None:
+            return collision_err
 
-        # Check 6: live ProposalValidator + swap_not_supported BEFORE freed_targets dependent queuing.
-        freed_targets = [
-            it["target_id"] for it in turn_committed_items
-            if it.get("kind") in {"cancel", "move"} and it.get("target_id")
-        ]
-        checked = await validator.validate(user, candidate, asked_at=asked_at)
-        depends_on: str | None = None
-        if checked["status"] == "invalid":
-            if checked["invalid_fields"] == ["held"] and checked.get("held_reason") == "slot_taken" and parsed_at is not None:
-                own = await appts.own_covering(user, parsed_at, ignore_appointment_id=target_id)
-                if kind == "move" and own is not None and _is_swap_conflict(
-                    str(own.id), target_appt, turn_committed_items, current_only
-                ):
-                    return _refusal(turn_id, kind, "swap_not_supported", at=moment, target_id=target_id)
-                if existing is not None and freed_targets:
-                    rechecked = await validator.validate(
-                        user, candidate, asked_at=asked_at, ignore_appointment_ids=freed_targets,
-                    )
-                    if rechecked["status"] == "valid":
-                        checked = rechecked
-                        if own is not None:
-                            blocker_q = next((q for q in existing_queue if q.get("target_id") == str(own.id)), None)
-                            depends_on = blocker_q["intent_id"] if blocker_q and blocker_q.get("intent_id") else str(existing.id)
-                        else:
-                            depends_on = str(existing.id)
-                if checked["status"] == "invalid" and own is not None and str(own.id) in freed_targets:
-                    own = await appts.own_covering(
-                        user, parsed_at, ignore_appointment_id=target_id, ignore_appointment_ids=freed_targets,
-                    )
-                if checked["status"] == "invalid" and own is not None and str(own.id) not in freed_targets:
-                    return _refusal(
-                        turn_id, kind, "blocked_by_own_appointment",
-                        hint="Propose the cancel or move of that appointment first, then call this again.",
-                        at=moment, nearest=checked.get("nearest"), target_id=target_id,
-                        extra={"appointment_id": str(own.id)},
-                    )
-            if checked["status"] == "invalid":
-                err = checked.get("held_reason") or checked["invalid_fields"][0]
-                return _refusal(
-                    turn_id, kind, err, at=moment, nearest=checked.get("nearest"),
-                    target_id=target_id, extra={"details": checked},
-                )
+        # Step 7: live ProposalValidator + dependent queue check.
+        checked, depends_on, val_err = await _validate_candidate(
+            validator, appts, user, turn_id=turn_id, kind=kind, candidate=candidate,
+            parsed_at=parsed_at, moment=moment, asked_at=asked_at,
+            target_id=target_id, target_appt=target_appt, existing=existing,
+            existing_queue=existing_queue, turn_committed_items=turn_committed_items,
+            current_only=current_only,
+        )
+        if val_err is not None or checked is None:
+            return val_err  # type: ignore[return-value]
 
-        svc_names = await _service_names(appts, checked["service_ids"], target_appt)
+        # Step 8: persist Card #1 or append Card #2+ via `proposals` (Write Fence).
+        svc_names = await service_names(appts, checked["service_ids"], target_appt)
         spoken = format_vi_datetime(to_local(datetime.fromisoformat(checked["start_at"])))
 
-        # Check 7: Proposal #1 vs Queued #2+ (both via `proposals` for Write Fence).
         if existing is None:
             inherited = list(active_rev["next_requests"]) if active_rev else []
             recovery = {
@@ -632,26 +360,22 @@ async def submit_proposal(
             }
             try:
                 proposal = await proposals.create_from_intent(
-                    user,
-                    thread_id=thread_id,
-                    intent=candidate,
-                    validated=checked,
-                    recovery=recovery,
-                    asked_at=asked_at,
+                    user, thread_id=thread_id, intent=candidate,
+                    validated=checked, recovery=recovery, asked_at=asked_at,
                 )
             except PendingProposalConflict:
                 holder.mark_stale()
-                return _refusal(turn_id, kind, "pending_proposal_exists", at=moment, target_id=target_id)
+                return refusal(turn_id, kind, "pending_proposal_exists", at=moment, target_id=target_id)
             holder.mark_stale()
             if proposal.status != "pending":
-                return _refusal(
+                return refusal(
                     turn_id, kind, "proposal_closed", at=moment, target_id=target_id,
                     extra={"status": proposal.status},
                 )
-            inherited_summary = await _queue_summary(
-                appts, (proposal.recovery.request.get("next_requests") if proposal.recovery else [])
+            inherited_summary = await queue_summary(
+                appts, (proposal.recovery.request.get("next_requests") if proposal.recovery else []),
             )
-            return _proposed_response(
+            return proposed_response(
                 turn_id=turn_id, proposal=proposal, svc_names=svc_names, inherited_summary=inherited_summary,
             )
 
@@ -661,18 +385,17 @@ async def submit_proposal(
         )
         holder.mark_stale()
         if updated is None:
-            # Re-read to distinguish idempotent duplicate from concurrent close/expiry.
             fresh = await proposals.get(user, str(existing.id), thread_id=thread_id)
             q_now = (fresh.recovery.request.get("next_requests") if (fresh and fresh.recovery) else []) or []
             if fresh is None or fresh.status != "pending" or not any(q.get("intent_id") == intent_id for q in q_now):
-                return _refusal(
+                return refusal(
                     turn_id, kind, "proposal_closed", at=moment, target_id=target_id,
                     extra={"status": fresh.status if fresh else "missing"},
                 )
             updated = fresh
         q_list = (updated.recovery.request.get("next_requests") if updated.recovery else []) or []
         pos = next((i + 2 for i, q in enumerate(q_list) if q.get("intent_id") == intent_id), len(q_list) + 1)
-        return _queued_response(
+        return queued_response(
             turn_id=turn_id,
             after_proposal_id=str(existing.id),
             position=pos,
