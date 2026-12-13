@@ -1,19 +1,55 @@
+import asyncio
+import weakref
 from typing import Literal, Optional
 
+import httpx
 from langchain_openai import AzureChatOpenAI, ChatOpenAI
 
 from app.core.config import settings
 
 SUPPORTED_CHAT_PROVIDERS = ("azure", "openai", "openai_compatible")
 
-# Trần mỗi lần gọi LLM (A-04: A không có, Azure treo là lượt treo theo). Các
-# node có `wait_for` 8 giây riêng (rewrite, phrase, analyze, timeparse — bẫy
-# #10) vẫn giữ trần của mình; con số này là lưới cuối cho mọi lần gọi.
+# Default per-call HTTP timeout (A-04); callers like the verifier can pass a shorter value.
 LLM_TIMEOUT_SECONDS = 20
 
 _AZURE_CONTENT_FILTER_MSG = (
     "Azure has not provided the response due to a content filter being triggered"
 )
+
+# Per-event-loop keep-alive pool shared across orchestrator, subagents, verifier, summary, and memory
+# so subagent/verifier calls reuse warm TCP+TLS sockets instead of handshaking per invocation.
+_ASYNC_HTTP_CLIENTS: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, httpx.AsyncClient] = (
+    weakref.WeakKeyDictionary()
+)
+
+
+def _shared_async_http_client() -> Optional[httpx.AsyncClient]:
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        return None
+    client = _ASYNC_HTTP_CLIENTS.get(loop)
+    if client is None or client.is_closed:
+        client = httpx.AsyncClient(
+            limits=httpx.Limits(
+                max_connections=32,
+                max_keepalive_connections=16,
+                keepalive_expiry=60.0,
+            ),
+        )
+        _ASYNC_HTTP_CLIENTS[loop] = client
+    return client
+
+
+async def close_http_clients() -> None:
+    """Close the shared async HTTP client for the current event loop (called on shutdown)."""
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        return
+    client = _ASYNC_HTTP_CLIENTS.pop(loop, None)
+    if client is not None and not client.is_closed:
+        await client.aclose()
 
 
 class _SalonAzureChatOpenAI(AzureChatOpenAI):
@@ -39,23 +75,18 @@ class _SalonAzureChatOpenAI(AzureChatOpenAI):
         return super()._create_chat_result(response, generation_info)
 
 
-def _missing(names: list[str]) -> str:
-    return ", ".join(names)
-
-
-def _limits(timeout: float, max_retries: Optional[int]) -> dict:
-    limits = {"timeout": timeout}
+def model_kwargs(
+    temperature: float,
+    streaming: bool,
+    timeout: float,
+    max_retries: Optional[int],
+    reasoning_effort: Optional[Literal["none", "low", "medium", "high"]],
+) -> dict:
+    """Shared kwargs across providers. Drops `temperature` when `reasoning_effort` is set
+    because Azure gpt-5.4-mini returns HTTP 400 if both are sent together."""
+    kwargs: dict = {"streaming": streaming, "timeout": timeout}
     if max_retries is not None:
-        limits["max_retries"] = max_retries
-    return limits
-
-
-def model_kwargs(temperature: float, streaming: bool, timeout: float,
-                 max_retries: Optional[int],
-                 reasoning_effort: Optional[Literal["none", "low", "medium", "high"]]) -> dict:
-    """Kwargs chung cho mọi provider. Bật `reasoning_effort` thì BỎ `temperature`:
-    deployment gpt-5.4-mini trả 400 nếu gửi cả hai cùng lúc."""
-    kwargs: dict = {"streaming": streaming, **_limits(timeout, max_retries)}
+        kwargs["max_retries"] = max_retries
     if reasoning_effort is not None:
         kwargs["reasoning_effort"] = reasoning_effort
     else:
@@ -71,31 +102,17 @@ def build_chat_model(
     max_retries: Optional[int] = None,
     reasoning_effort: Optional[Literal["none", "low", "medium", "high"]] = None,
 ):
-    """Model cho một node cụ thể, theo `LLM_PROVIDER` trong .env.
+    """Build a chat model according to `LLM_PROVIDER` (azure, openai, openai_compatible).
 
-    `tags` là thứ cho phép lọc sự kiện stream: chỉ node respond được gắn
-    tag "respond", và chỉ token mang tag đó mới được đẩy ra màn hình khách.
-    Không có tags thì token JSON định tuyến của supervisor sẽ chạy ngang màn hình.
-
-    `streaming=False` dành cho những lượt gọi sinh JSON chứ không sinh câu trả
-    lời — parser thời gian ở task 4b là một. Không có gì để hiện dần cho khách xem.
-
-    `max_retries=None` giữ retry mặc định của SDK (như A) cho rewrite,
-    phrase, timeparse, analyze — cả bốn bọc `wait_for` 8 giây nên retry SDK
-    không kéo dài được bước. Supervisor truyền 1 và cũng bọc `wait_for` 8 giây
-    (review M4 I-1). Model agent truyền 0: ở đó
-    `ModelRetryMiddleware` thử lại đúng một lần — SDK thử thêm nữa là nhân số
-    lần gọi lên và vượt trần thời gian lượt (F11).
-
-    `reasoning_effort` bật reasoning cho deployment gpt-5.4-mini (các bộ phân
-    loại: supervisor, analyze, timeparse). Có giá trị thì KHÔNG gửi
-    `temperature` — Azure trả 400 nếu gửi cả hai.
-
-    Thiếu cấu hình thì ném lỗi nêu đúng TÊN BIẾN còn thiếu — không bao giờ kèm
-    giá trị secret.
+    Agent callers (orchestrator, subagents, verifier, summary) pass `streaming=False` and
+    `max_retries=0` so `ModelRetryMiddleware` owns transient retries within turn budgets.
+    Missing configuration raises `RuntimeError` naming only the missing env vars (never secrets).
     """
     provider = settings.llm_provider
     kw = model_kwargs(temperature, streaming, timeout, max_retries, reasoning_effort)
+    http_async_client = _shared_async_http_client()
+    if http_async_client is not None:
+        kw["http_async_client"] = http_async_client
 
     if provider == "azure":
         missing = [
@@ -105,7 +122,7 @@ def build_chat_model(
             ) if not value
         ]
         if missing:
-            raise RuntimeError(f"Thiếu {_missing(missing)} cho provider azure")
+            raise RuntimeError(f"Thiếu {', '.join(missing)} cho provider azure")
 
         return _SalonAzureChatOpenAI(
             azure_endpoint=settings.azure_openai_endpoint,
@@ -137,7 +154,7 @@ def build_chat_model(
 
         missing = [name for name, value in checks if not value]
         if missing:
-            raise RuntimeError(f"Thiếu {_missing(missing)} cho provider {provider}")
+            raise RuntimeError(f"Thiếu {', '.join(missing)} cho provider {provider}")
 
         return ChatOpenAI(
             model=model,

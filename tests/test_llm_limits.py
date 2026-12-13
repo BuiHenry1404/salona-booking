@@ -88,3 +88,21 @@ def test_plain_timeouts_are_transient():
     assert is_transient(asyncio.TimeoutError())
     assert is_transient(httpx.ReadTimeout("chậm"))
     assert is_transient(httpx.ConnectError("mất mạng"))
+
+
+async def test_shared_async_http_client_reuses_pool_and_preserves_per_model_timeout(azure):
+    m1 = llm.build_chat_model(tags=["orchestrate"], streaming=False, timeout=20, max_retries=0)
+    m2 = llm.build_chat_model(tags=["verifier"], streaming=False, timeout=8, max_retries=0)
+    shared = m1.root_async_client._client
+    assert shared is m2.root_async_client._client
+    assert m1.request_timeout == 20.0
+    assert m2.request_timeout == 8.0
+    assert not shared.is_closed
+
+    await llm.close_http_clients()
+    assert shared.is_closed
+
+    m3 = llm.build_chat_model(tags=["orchestrate"], streaming=False, timeout=20, max_retries=0)
+    assert m3.root_async_client._client is not shared
+    assert not m3.root_async_client._client.is_closed
+    await llm.close_http_clients()
