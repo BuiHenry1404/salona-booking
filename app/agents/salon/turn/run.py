@@ -8,9 +8,9 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-from collections.abc import Callable
+from collections.abc import AsyncIterator, Awaitable, Callable
 from datetime import datetime
-from typing import Any, AsyncIterator, Awaitable
+from typing import Any
 from weakref import WeakValueDictionary
 
 from langchain_core.messages import HumanMessage
@@ -108,7 +108,7 @@ async def _consolidate(
         )
 
 
-async def _graph_turn(turn: TurnHandle, record: dict, events: asyncio.Queue) -> TurnAnswer | None:
+async def _graph_turn(turn: TurnHandle, record: dict, running: RunningTurn) -> TurnAnswer | None:
     request = record["request"]
     text = request.get("message", "")
     context = turn.context(question=text)
@@ -119,13 +119,17 @@ async def _graph_turn(turn: TurnHandle, record: dict, events: asyncio.Queue) -> 
     graph_input = await resolve_gate_input(turn, record, context)
     try:
         async for event in _orchestrate(turn, graph_input, context):
-            events.put_nowait(event)
+            running.publish(event)
         state = dict((await turn.agent.aget_state(turn.config)).values or {})
         answer = final_answer(turn, state, opener)
         if answer is None:
             raise RuntimeError("turn_ended_without_reply")
+        if answer.source == "code" and running.streamed_text:
+            running.publish(AgentEvent("stream_reset", {}))
         return answer
     except Exception as exc:
+        if running.streamed_text:
+            running.publish(AgentEvent("stream_reset", {}))
         log_turn_failure(turn, exc)
         saved = await turn.ledger.reservation(turn.turn_id)
         if saved.get("decision"):
@@ -350,7 +354,7 @@ async def _publish(
 # ---------------------------------------------------------------------------
 
 
-async def _execute(db, user, ledger, record, running, events) -> AgentEvent:
+async def _execute(db, user, ledger, record, running: RunningTurn) -> AgentEvent:
     def _mark_protected() -> None:
         running.protected = True
 
@@ -395,7 +399,7 @@ async def _execute(db, user, ledger, record, running, events) -> AgentEvent:
     turn = turn or _build_turn(db, user, ledger, record, mark_protected=_mark_protected)
     await _supersede(turn, running, record)
     try:
-        events.put_nowait(AgentEvent("turn_started"))
+        running.publish(AgentEvent("turn_started"))
         if previous:
             await _consolidate(db, user, previous, turn.asked_at, turn.ids)
         # Composer lock: refuse fresh typed messages while a confirmation card is live.
@@ -413,7 +417,7 @@ async def _execute(db, user, ledger, record, running, events) -> AgentEvent:
                 )
                 return await _publish(turn, record, refusal, cur_int, cur_prop, now_ms())
         try:
-            answer = await _graph_turn(turn, record, events)
+            answer = await _graph_turn(turn, record, running)
         except TurnRejected as exc:
             if exc.code != "stale" or "proposal_id" not in record["request"]:
                 raise
@@ -445,6 +449,7 @@ async def run_turn(
 ) -> AsyncIterator[AgentEvent]:
     try:
         running = None
+        queue = None
         try:
             async with contextlib.AsyncExitStack() as selection:
                 ledger, record = await _resolve(
@@ -456,10 +461,10 @@ async def run_turn(
                     return
                 turn_id = record["turn_id"]
                 running = _RUNNING.get(turn_id)
-                queue = None
                 if running is None:
                     running = RunningTurn(turn_id=turn_id, protected=record["kind"] == "button")
                     queue = asyncio.Queue()
+                    running.queues.add(queue)
 
                     def finished(task):
                         if _RUNNING.get(turn_id) is running:
@@ -467,19 +472,25 @@ async def run_turn(
                         if not task.cancelled():
                             task.exception()
                         running.admitted.set()
-                        queue.put_nowait(None)
+                        running.close()
 
                     _RUNNING[turn_id] = running
-                    running.task = asyncio.create_task(_execute(db, user, ledger, record, running, queue))
+                    running.task = asyncio.create_task(_execute(db, user, ledger, record, running))
                     running.task.add_done_callback(finished)
-                running.subscribers += 1
-                await running.admitted.wait()
+                    running.subscribers += 1
+                    await running.admitted.wait()
+                else:
+                    running.subscribers += 1
+                    await running.admitted.wait()
+                    queue = running.attach_subscriber()
             if queue is not None:
                 while (event := await queue.get()) is not None:
                     yield event
             yield await asyncio.shield(running.task)
         finally:
             if running is not None:
+                if queue is not None:
+                    running.queues.discard(queue)
                 running.subscribers -= 1
                 if not running.subscribers and not running.protected and not running.task.done():
                     running.task.cancel()

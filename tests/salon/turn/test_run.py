@@ -11,6 +11,7 @@ Checkpointer / store là `InMemorySaver` / `InMemoryStore` của fixture autouse
 from __future__ import annotations
 
 import asyncio
+import json
 from datetime import datetime, time, timedelta
 from uuid import uuid4
 
@@ -19,11 +20,13 @@ import openai
 import pytest
 from langchain_core.messages import (
     AIMessage,
+    AIMessageChunk,
     BaseMessage,
     HumanMessage,
     SystemMessage,
     ToolMessage,
 )
+from langchain_core.outputs import ChatGenerationChunk
 
 from app.agents import checkpoint
 from app.agents.salon import TURN_ERROR_MESSAGE, AgentEvent, ButtonReply, run_turn
@@ -42,6 +45,7 @@ from app.agents.salon.shared.templates import (
     GENERIC_FALLBACK,
 )
 from app.agents.salon.turn import run as run_module
+from app.agents.salon.turn import stream as stream_module
 from app.agents.salon.turn.events import TOOL_LABELS
 from app.core.clock import TZ, now_utc, to_local
 from app.core.config import settings
@@ -244,7 +248,7 @@ def shop_hours() -> list[AIMessage]:
 # ---------------------------------------------------------------------------
 
 
-async def test_typed_turn_emits_started_tools_and_complete_without_tokens(test_db, monkeypatch):
+async def test_typed_turn_emits_started_tools_status_tokens_and_complete(test_db, monkeypatch):
     await default_hours(test_db)
     user = await a_user(test_db)
     model = orchestrator(monkeypatch, [tool_call("shop_info_task", SHOP), HOURS])
@@ -261,8 +265,13 @@ async def test_typed_turn_emits_started_tools_and_complete_without_tokens(test_d
     types = [event.type for event in events]
     assert types[0] == "turn_started"
     assert types[-1] == "complete"
-    assert "token" not in types and "error" not in types
-    assert set(types) <= {"turn_started", "tool_started", "tool_finished", "complete"}
+    assert "error" not in types
+    assert set(types) <= {"turn_started", "status", "tool_started", "tool_finished", "token", "complete"}
+    assert {"status", "token"} <= set(types)
+    assert [event.data for event in events if event.type == "status"] == [
+        {"label": "Đang đối chiếu dữ liệu…"},
+    ]
+    assert "".join(event.data["text"] for event in events if event.type == "token") == HOURS_TEXT
     started = [event.data["name"] for event in events if event.type == "tool_started"]
     assert "shop_info_task" in started and "get_shop_hours" in started
     assert "SubagentResult" not in started
@@ -2419,3 +2428,360 @@ async def test_unpublished_typed_recovery_marks_dropped_proposals_reported(
 
     follow_up = completed(await keyed(test_db, user, "Tiệm mở cửa không?", "msg-after", thread_id=thread_id))
     assert "chưa làm" not in follow_up["answer"]
+
+
+# ---------------------------------------------------------------------------
+# Streaming events (`token`, `status`, `stream_reset`), fan-out & reconnect
+# ---------------------------------------------------------------------------
+
+
+def _synthetic_turn(raw_events: list[dict]):
+    from types import SimpleNamespace
+
+    class _FakeAgent:
+        async def astream_events(self, graph_input, config=None, context=None, version="v2"):
+            for item in raw_events:
+                yield item
+
+    return SimpleNamespace(kind="typed", agent=_FakeAgent(), config={})
+
+
+async def test_stream_graph_events_emits_tokens_preserves_inner_whitespace_and_ignores_subagent_tags():
+    raw_events = [
+        {"event": "on_chat_model_stream", "tags": ["service"], "data": {"chunk": AIMessageChunk(content="subagent leak")}},
+        {"event": "on_chat_model_stream", "tags": ["summary"], "data": {"chunk": AIMessageChunk(content="summary leak")}},
+        {"event": "on_chat_model_stream", "tags": ["orchestrate"], "data": {"chunk": AIMessageChunk(content="  \n")}},
+        {"event": "on_chat_model_stream", "tags": ["orchestrate"], "data": {"chunk": AIMessageChunk(content="")}},
+        {"event": "on_chat_model_stream", "tags": ["orchestrate"], "data": {"chunk": AIMessageChunk(content="Dạ")}},
+        {"event": "on_chat_model_stream", "tags": ["orchestrate"], "data": {"chunk": AIMessageChunk(content=" ")}},
+        {"event": "on_chat_model_stream", "tags": ["orchestrate"], "data": {"chunk": AIMessageChunk(content="cô")}},
+        {"event": "on_chat_model_stream", "tags": ["orchestrate"], "data": {"chunk": AIMessageChunk(content="\n")}},
+        {
+            "event": "on_chat_model_stream",
+            "tags": ["orchestrate"],
+            "data": {
+                "chunk": AIMessageChunk(
+                    content=[
+                        {"type": "reasoning", "reasoning": "internal thought"},
+                        {"type": "text", "text": "Lan"},
+                    ]
+                )
+            },
+        },
+        {"event": "on_custom_event", "name": "salon_token", "data": {"text": ""}},
+        {"event": "on_custom_event", "name": "salon_token", "data": {"text": "\n\nThông báo"}},
+    ]
+
+    events = [ev async for ev in stream_module.stream_graph_events(_synthetic_turn(raw_events), {}, None)]
+
+    assert events == [
+        AgentEvent("token", {"text": "Dạ"}),
+        AgentEvent("token", {"text": " "}),
+        AgentEvent("token", {"text": "cô"}),
+        AgentEvent("token", {"text": "\n"}),
+        AgentEvent("token", {"text": "Lan"}),
+        AgentEvent("token", {"text": "\n\nThông báo"}),
+    ]
+    assert "".join(ev.data["text"] for ev in events) == "Dạ cô\nLan\n\nThông báo"
+
+
+async def test_stream_graph_events_emits_status_after_tools_and_resets_on_preamble_retry_and_custom_reset():
+    raw_events = [
+        {"event": "on_chat_model_start", "tags": ["orchestrate"], "data": {}},
+        {"event": "on_chat_model_stream", "tags": ["orchestrate"], "data": {"chunk": AIMessageChunk(content="Dạ để em")}},
+        {
+            "event": "on_chat_model_stream",
+            "tags": ["orchestrate"],
+            "data": {"chunk": AIMessageChunk(content="", tool_call_chunks=[{"name": "shop_info_task", "args": "", "id": "c1", "index": 0}])},
+        },
+        {"event": "on_tool_start", "name": "shop_info_task", "data": {}},
+        {"event": "on_tool_end", "name": "shop_info_task", "data": {}},
+        {"event": "on_chat_model_start", "tags": ["orchestrate"], "data": {}},
+        {"event": "on_chat_model_stream", "tags": ["orchestrate"], "data": {"chunk": AIMessageChunk(content="Mở cửa ")}},
+        {"event": "on_chat_model_start", "tags": ["orchestrate"], "data": {}},
+        {"event": "on_chat_model_stream", "tags": ["orchestrate"], "data": {"chunk": AIMessageChunk(content="Nhạy cảm")}},
+        {"event": "on_custom_event", "name": "salon_stream_reset", "data": {}},
+        {"event": "on_custom_event", "name": "salon_stream_reset", "data": {}},
+        {"event": "on_chat_model_stream", "tags": ["orchestrate"], "data": {"chunk": AIMessageChunk(content="Trước tool 2")}},
+        {"event": "on_tool_start", "name": "get_shop_hours", "data": {}},
+        {"event": "on_tool_end", "name": "get_shop_hours", "data": {}},
+    ]
+
+    events = [ev async for ev in stream_module.stream_graph_events(_synthetic_turn(raw_events), {}, None)]
+
+    assert events == [
+        AgentEvent("token", {"text": "Dạ để em"}),
+        AgentEvent("stream_reset", {}),
+        AgentEvent("tool_started", {"name": "shop_info_task", "label": TOOL_LABELS["shop_info_task"]}),
+        AgentEvent("tool_finished", {"name": "shop_info_task", "label": TOOL_LABELS["shop_info_task"], "ok": True}),
+        AgentEvent("status", {"label": "Đang đối chiếu dữ liệu…"}),
+        AgentEvent("token", {"text": "Mở cửa "}),
+        AgentEvent("stream_reset", {}),
+        AgentEvent("status", {"label": "Đang đối chiếu dữ liệu…"}),
+        AgentEvent("token", {"text": "Nhạy cảm"}),
+        AgentEvent("stream_reset", {}),
+        AgentEvent("token", {"text": "Trước tool 2"}),
+        AgentEvent("stream_reset", {}),
+        AgentEvent("tool_started", {"name": "get_shop_hours", "label": TOOL_LABELS["get_shop_hours"]}),
+        AgentEvent("tool_finished", {"name": "get_shop_hours", "label": TOOL_LABELS["get_shop_hours"], "ok": True}),
+    ]
+
+
+async def emit_scripted_chunk(m: AIMessage, run_manager=None) -> ChatGenerationChunk:
+    chunk = ChatGenerationChunk(
+        message=AIMessageChunk(
+            content=m.content,
+            additional_kwargs=dict(m.additional_kwargs),
+            response_metadata=dict(m.response_metadata),
+            tool_call_chunks=[
+                {"name": t["name"], "args": json.dumps(t["args"]), "id": t["id"], "index": i}
+                for i, t in enumerate(m.tool_calls)
+            ],
+        )
+    )
+    if run_manager:
+        await run_manager.on_llm_new_token(m.content or "", chunk=chunk)
+    return chunk
+
+
+async def test_running_turn_reconnect_catches_up_atomically_and_never_hangs_after_completion(test_db, monkeypatch):
+    await default_hours(test_db)
+    user = await a_user(test_db)
+
+    class _ChunkedStreamingModel(AzureLike):
+        mid_stream_gate: asyncio.Event | None = None
+
+        async def _astream(self, messages, stop=None, run_manager=None, **kw):
+            m = await self._anext(messages)
+            if m.tool_calls or m.invalid_tool_calls:
+                yield await emit_scripted_chunk(m, run_manager)
+                return
+            parts = ["Dạ ", "chào", " chị", " Lan ạ."]
+            for idx, part in enumerate(parts):
+                chunk = ChatGenerationChunk(message=AIMessageChunk(content=part))
+                if run_manager:
+                    await run_manager.on_llm_new_token(part, chunk=chunk)
+                yield chunk
+                if idx == 1 and self.mid_stream_gate is not None:
+                    await self.mid_stream_gate.wait()
+
+    mid_gate = asyncio.Event()
+    model = _ChunkedStreamingModel(
+        replies=[tool_call("shop_info_task", SHOP), AIMessage("Dạ chào chị Lan ạ.")],
+        calls=[],
+        bind_kwargs=[],
+        tags=["orchestrate"],
+        mid_stream_gate=mid_gate,
+    )
+    monkeypatch.setattr(agent_module, "build_chat_model", lambda **kwargs: model)
+    subagents(monkeypatch, shop_hours())
+
+    sub1_events: list[AgentEvent] = []
+    sub1_two_tokens = asyncio.Event()
+
+    async def _collect_sub1() -> None:
+        async for ev in run_turn(test_db, user, "tiệm mở cửa mấy giờ", client_message_id="reconn-1"):
+            sub1_events.append(ev)
+            if sum(1 for item in sub1_events if item.type == "token") == 2:
+                sub1_two_tokens.set()
+
+    sub1_task = asyncio.create_task(_collect_sub1())
+    sub2_task = None
+    early_gen = None
+    try:
+        await asyncio.wait_for(sub1_two_tokens.wait(), 5)
+
+        row = await test_db.salon_turns.find_one({"client_message_id": "reconn-1"})
+        running = run_module._RUNNING[row["turn_id"]]
+        assert not running.task.done()
+
+        sub2_events: list[AgentEvent] = []
+        sub2_caught_up = asyncio.Event()
+
+        async def _collect_sub2() -> None:
+            async for ev in run_turn(test_db, user, "tiệm mở cửa mấy giờ", client_message_id="reconn-1"):
+                sub2_events.append(ev)
+                if ev.type == "token":
+                    sub2_caught_up.set()
+
+        sub2_task = asyncio.create_task(_collect_sub2())
+        await asyncio.wait_for(sub2_caught_up.wait(), 5)
+
+        # Subscriber #2 nhận catch-up theo đúng thứ tự: turn_started -> tools -> single token("Dạ chào") (không lặp status).
+        assert sub2_events[0] == AgentEvent("turn_started")
+        assert [ev.type for ev in sub2_events] == [
+            "turn_started",
+            "tool_started",
+            "tool_finished",
+            "tool_started",
+            "tool_finished",
+            "token",
+        ]
+        assert sub2_events[-1] == AgentEvent("token", {"text": "Dạ chào"})
+
+        # Subscriber #2b ngắt kết nối sớm -> queue phải bị discard khỏi running.queues.
+        early_gen = run_turn(test_db, user, "tiệm mở cửa mấy giờ", client_message_id="reconn-1")
+        first_early = await anext(early_gen)
+        assert first_early == AgentEvent("turn_started")
+        assert len(running.queues) == 3
+        await early_gen.aclose()
+        early_gen = None
+        assert len(running.queues) == 2
+        assert running.subscribers == 2
+
+        mid_gate.set()
+        await asyncio.wait_for(asyncio.gather(sub1_task, sub2_task), 5)
+        assert running.queues == set()
+        assert running.subscribers == 0
+    finally:
+        mid_gate.set()
+        if early_gen is not None:
+            await early_gen.aclose()
+        for t in (sub1_task, sub2_task):
+            if t is not None and not t.done():
+                t.cancel()
+        await asyncio.gather(*(t for t in (sub1_task, sub2_task) if t is not None), return_exceptions=True)
+
+    assert sub1_events[-1].type == "complete"
+    assert sub2_events[-1] == sub1_events[-1]
+    assert "".join(ev.data["text"] for ev in sub1_events if ev.type == "token") == "Dạ chào chị Lan ạ."
+    assert "".join(ev.data["text"] for ev in sub2_events if ev.type == "token") == "Dạ chào chị Lan ạ."
+    assert [ev.type for ev in sub2_events] == [
+        "turn_started",
+        "tool_started",
+        "tool_finished",
+        "tool_started",
+        "tool_finished",
+        "token",
+        "token",
+        "token",
+        "complete",
+    ]
+
+    # Subscriber #3 reconnect đúng lúc running.task vừa xong trong khi đang chờ admitted.wait() -> trả complete, không treo.
+    race_model = orchestrator(monkeypatch, [AIMessage("Dạ xong rồi ạ.")])
+    paused_before_admit = asyncio.Event()
+    release_admit = asyncio.Event()
+    real_touch = run_module.ConversationThreadService.touch
+
+    async def slow_touch(self, *args, **kwargs):
+        paused_before_admit.set()
+        await release_admit.wait()
+        return await real_touch(self, *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(run_module.ConversationThreadService, "touch", slow_touch)
+        race_primary = asyncio.create_task(keyed(test_db, user, "alo", "race-finish"))
+        await asyncio.wait_for(paused_before_admit.wait(), 5)
+        race_row = await test_db.salon_turns.find_one({"client_message_id": "race-finish"})
+        race_running = run_module._RUNNING[race_row["turn_id"]]
+        orig_wait = race_running.admitted.wait
+
+        async def wait_until_task_finishes():
+            await orig_wait()
+            await race_running.task
+
+        race_running.admitted.wait = wait_until_task_finishes
+        sub3_task = asyncio.create_task(keyed(test_db, user, "alo", "race-finish"))
+        await wait_until(lambda: race_running.subscribers == 2)
+        release_admit.set()
+        race_primary_events, sub3_events = await asyncio.wait_for(asyncio.gather(race_primary, sub3_task), 3)
+
+    assert len(race_model.calls) == 1
+    assert completed(sub3_events) == completed(race_primary_events)
+    assert race_running.queues == set()
+
+    # Primary subscriber ngắt kết nối sớm -> queue của primary cũng bị discard khỏi running.queues.
+    orchestrator(monkeypatch, [Hang()])
+    primary_gen = run_turn(test_db, user, "chào", client_message_id="primary-early")
+    assert await anext(primary_gen) == AgentEvent("turn_started")
+    p_row = await test_db.salon_turns.find_one({"client_message_id": "primary-early"})
+    p_running = run_module._RUNNING[p_row["turn_id"]]
+    assert len(p_running.queues) == 1
+    await primary_gen.aclose()
+    assert p_running.queues == set()
+    assert p_running.subscribers == 0
+
+
+async def test_running_turn_attach_during_supersede_does_not_duplicate_turn_started(test_db, monkeypatch):
+    await default_hours(test_db)
+    user = await a_user(test_db)
+    model = orchestrator(monkeypatch, [Hang(), AIMessage("Dạ em nghe ạ.")])
+
+    first = asyncio.create_task(keyed(test_db, user, "Tin 1", "sup-1"))
+    await wait_until(lambda: len(model.calls) == 1)
+
+    supersede_entered = asyncio.Event()
+    release_supersede = asyncio.Event()
+    real_supersede = run_module._supersede
+
+    async def pause_supersede(turn_handle, running_turn, record):
+        supersede_entered.set()
+        await release_supersede.wait()
+        return await real_supersede(turn_handle, running_turn, record)
+
+    second_a = second_b = None
+    try:
+        with monkeypatch.context() as patch:
+            patch.setattr(run_module, "_supersede", pause_supersede)
+            second_a = asyncio.create_task(keyed(test_db, user, "Tin 2", "sup-2"))
+            await asyncio.wait_for(supersede_entered.wait(), 5)
+            second_row = await test_db.salon_turns.find_one({"client_message_id": "sup-2"})
+            second_running = run_module._RUNNING[second_row["turn_id"]]
+            assert second_running.admitted.is_set() and not second_running.started
+            second_b = asyncio.create_task(keyed(test_db, user, "Tin 2", "sup-2"))
+            await wait_until(lambda: len(second_running.queues) == 2)
+            release_supersede.set()
+            ev_a, ev_b = await asyncio.wait_for(asyncio.gather(second_a, second_b), 5)
+    finally:
+        release_supersede.set()
+        for t in (first, second_a, second_b):
+            if t is not None and not t.done():
+                t.cancel()
+        await asyncio.gather(*(t for t in (second_a, second_b) if t is not None), return_exceptions=True)
+
+    with pytest.raises(asyncio.CancelledError):
+        await first
+    assert [ev.type for ev in ev_a] == ["turn_started", "token", "complete"]
+    assert [ev.type for ev in ev_b] == ["turn_started", "token", "complete"]
+    assert completed(ev_a) == completed(ev_b)
+
+
+@pytest.mark.parametrize("case", ["exception_fallback", "code_answer"])
+async def test_graph_turn_safety_net_emits_stream_reset_on_code_answer_or_exception(test_db, monkeypatch, case):
+    await default_hours(test_db)
+    await block_15(test_db)
+    user = await a_user(test_db)
+    orchestrator(monkeypatch, [tool_call("appointment_task", BOOK_15), ASK_OTHER_TIME])
+    subagents(monkeypatch, need_info_15())
+
+    if case == "exception_fallback":
+        def _boom_finalize(*args, **kwargs):
+            async def _fail(state, runtime):
+                raise RuntimeError("boom after streamed tokens")
+
+            return _fail
+
+        monkeypatch.setattr(graph_module, "build_finalize_reply_node", _boom_finalize)
+    else:
+        from app.agents.salon.turn.types import TurnAnswer
+
+        async def _partial_tokens(turn_handle, graph_input, context):
+            yield AgentEvent("token", {"text": "Nháp dở"})
+
+        monkeypatch.setattr(run_module, "_orchestrate", _partial_tokens)
+        monkeypatch.setattr(
+            run_module,
+            "final_answer",
+            lambda turn_handle, state, opener: TurnAnswer("Câu mẫu", "code", "fallback"),
+        )
+
+    events = await turn(test_db, user, "đặt cho chị 3 giờ chiều mai")
+
+    types = [ev.type for ev in events]
+    assert "token" in types and "stream_reset" in types
+    assert types.index("token") < types.index("stream_reset") < types.index("complete")
+    if case == "exception_fallback":
+        assert completed(events)["answer"] == FIELD_QUESTION["time"].format(address="chị Lan")
+    else:
+        assert completed(events)["answer"] == "Câu mẫu"

@@ -49,6 +49,8 @@ async def test_send_message_runs_the_salon_turn(service, test_db, monkeypatch):
         AgentEvent("turn_started"),
         AgentEvent("tool_started", {"name": "find_free_slots", "label": label}),
         AgentEvent("tool_finished", {"name": "find_free_slots", "label": label, "ok": True}),
+        AgentEvent("status", {"label": "Đang đối chiếu dữ liệu…"}),
+        AgentEvent("token", {"text": "Dạ được ạ"}),
         AgentEvent("complete", {"answer": "Dạ được ạ", "proposal": None}),
     ]
 
@@ -63,7 +65,6 @@ async def test_send_message_runs_the_salon_turn(service, test_db, monkeypatch):
 
     assert received == [(test_db, str(user.id), "mai 3h được không")]
     assert service.sio.sent == [(event.type, event.data, "s1") for event in script]
-    assert "token" not in service.sio.events()
 
 
 async def test_every_event_goes_only_to_that_users_socket(service, test_db, monkeypatch):
@@ -638,7 +639,8 @@ class TestCompleteProposalContract:
         assert orchestrator.replies == [] and subagent.replies == []
         events = service.sio.events()
         assert events.count("turn_started") == 3 and events.count("complete") == 3
-        assert "token" not in events
+        assert "status" in events and "token" in events
+        assert "".join(d["text"] for e, d, _ in service.sio.sent if e == "token") == offer_text
         shown = [d for e, d, _ in service.sio.sent if e in ("tool_started", "tool_finished")]
         assert "hold_slot" in {d["name"] for d in shown}
         assert "propose_book" in {d["name"] for d in shown}
@@ -674,3 +676,72 @@ async def test_registered_native_payload_uses_client_scope_and_replays(test_db, 
     assert service.sio.sent[-1] == ("complete", done, "return")
     assert (await test_db.proposals.find_one({"_id": proposal.id}))["status"] == "superseded"
     assert len(model.calls) == 1 and await test_db.rate_limits.count_documents({"key": f"chat:user:{user.id}"}) == 1
+
+
+async def test_streaming_events_are_scoped_with_client_message_id(test_db, monkeypatch):
+    import httpx
+    from langchain_core.messages import AIMessage, AIMessageChunk
+    from langchain_core.outputs import ChatGenerationChunk
+
+    from app.agents.salon.memory import long_term
+    from app.agents.salon.orchestrator import agent as agent_module
+    from app.agents.salon.orchestrator import middleware as middleware_pkg
+    from tests.fakes import scripted, tool_call
+    from tests.salon.subagents import a_user, default_hours, result
+    from tests.salon.turn.test_run import AzureLike, emit_scripted_chunk, subagents
+
+    await default_hours(test_db)
+    user = await a_user(test_db)
+
+    class _RetryAfterPartialModel(AzureLike):
+        attempts: int = 0
+
+        async def _astream(self, messages, stop=None, run_manager=None, **kw):
+            m = await self._anext(messages)
+            if m.tool_calls or m.invalid_tool_calls:
+                yield await emit_scripted_chunk(m, run_manager)
+                return
+            self.attempts += 1
+            if self.attempts == 1:
+                chunk = ChatGenerationChunk(message=AIMessageChunk(content="Nháp "))
+                if run_manager:
+                    await run_manager.on_llm_new_token("Nháp ", chunk=chunk)
+                yield chunk
+                raise httpx.ReadTimeout("transient network glitch")
+            yield await emit_scripted_chunk(m, run_manager)
+
+    model = _RetryAfterPartialModel(
+        replies=[
+            tool_call("shop_info_task", {"request": "Opening hours"}),
+            AIMessage("unused on failing attempt"),
+            AIMessage("Dạ tiệm mở cửa tới 7 giờ tối ạ."),
+        ],
+        calls=[],
+        bind_kwargs=[],
+        tags=["orchestrate"],
+    )
+    monkeypatch.setattr(agent_module, "build_chat_model", lambda **kwargs: model)
+    monkeypatch.setattr(middleware_pkg, "build_chat_model", lambda **kw: scripted([AIMessage("The customer chatted.")] * 10, tags=("summary",)))
+    monkeypatch.setattr(long_term, "build_chat_model", lambda **kw: scripted([], tags=("memory",)))
+    subagents(monkeypatch, [tool_call("get_shop_hours", {}), result(status="ok")])
+
+    service = SocketIOService(test_db)
+    send = service.sio.handlers["/"]["send_message"]
+    service.sid_to_user["s1"] = str(user.id)
+    service.sio = Recorder()
+
+    await send("s1", {"client_message_id": "stream-1", "message": "Mấy giờ đóng cửa em?"})
+
+    sent_events = [event for event, _, _ in service.sio.sent]
+    assert "status" in sent_events
+    assert "token" in sent_events
+    assert "stream_reset" in sent_events
+    assert sent_events.index("token") < sent_events.index("stream_reset") < sent_events.index("complete")
+    for event, data, room in service.sio.sent:
+        assert room == "s1"
+        assert data["client_message_id"] == "stream-1", (event, data)
+    reset_idx = sent_events.index("stream_reset")
+    after_reset_tokens = "".join(
+        data["text"] for event, data, _ in service.sio.sent[reset_idx + 1:] if event == "token"
+    )
+    assert after_reset_tokens == "Dạ tiệm mở cửa tới 7 giờ tối ạ."
