@@ -659,4 +659,63 @@ describe("ChatScreen", () => {
       }
     }
   });
+
+  it("scrolls into view when user is at bottom and ConfirmButtons or message grows scrollHeight by > 120px", () => {
+    const view = renderChat();
+    const scrollIntoView = HTMLElement.prototype.scrollIntoView as ReturnType<typeof vi.fn>;
+
+    const logEl = document.querySelector("main.chat__log") as HTMLElement;
+    let scrollHeightValue = 1000;
+    Object.defineProperty(logEl, "scrollHeight", {
+      get: () => scrollHeightValue,
+      configurable: true,
+    });
+    Object.defineProperty(logEl, "clientHeight", { value: 500, configurable: true });
+    Object.defineProperty(logEl, "scrollTop", { value: 500, configurable: true });
+
+    // Establish initial baseline height (1000) while user is at the bottom (scrollTop=500).
+    stream.messages = [{ id: "m0", role: "user", text: "đặt lịch mai 3h" }];
+    view.rerender(<MemoryRouter><ChatScreen /></MemoryRouter>);
+    scrollIntoView.mockClear();
+
+    // ConfirmButtons mounts via open_thread / complete, growing scrollHeight by 350px (> 120px)
+    // before useEffect measures it.
+    scrollHeightValue = 1350;
+    stream.interrupt = booking;
+    view.rerender(<MemoryRouter><ChatScreen /></MemoryRouter>);
+    expect(scrollIntoView).toHaveBeenCalledWith({ behavior: "smooth" });
+  });
+
+  it("skips auto-scroll when user scrolled up before a > 120px message grows scrollHeight", () => {
+    const view = renderChat();
+    const scrollIntoView = HTMLElement.prototype.scrollIntoView as ReturnType<typeof vi.fn>;
+
+    const logEl = document.querySelector("main.chat__log") as HTMLElement;
+    let scrollHeightValue = 1000;
+    let scrollTopValue = 500;
+    Object.defineProperty(logEl, "scrollHeight", {
+      get: () => scrollHeightValue,
+      configurable: true,
+    });
+    Object.defineProperty(logEl, "clientHeight", { value: 500, configurable: true });
+    Object.defineProperty(logEl, "scrollTop", {
+      get: () => scrollTopValue,
+      configurable: true,
+    });
+
+    // Establish baseline height=1000 at bottom.
+    stream.messages = [{ id: "m0", role: "user", text: "đặt lịch mai 3h" }];
+    view.rerender(<MemoryRouter><ChatScreen /></MemoryRouter>);
+    scrollIntoView.mockClear();
+
+    // User manually scrolls up to scrollTop=200 (300px from bottom), then a multi-line reply grows scrollHeight to 1350.
+    scrollTopValue = 200;
+    scrollHeightValue = 1350;
+    stream.messages = [
+      ...stream.messages,
+      { id: "m1", role: "bot", text: "Dạ em đã kiểm tra lịch trống.\nCô muốn giữ khung giờ nào ạ?" },
+    ];
+    view.rerender(<MemoryRouter><ChatScreen /></MemoryRouter>);
+    expect(scrollIntoView).not.toHaveBeenCalled();
+  });
 });

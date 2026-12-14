@@ -40,6 +40,7 @@ export function ChatScreen() {
   const [draft, setDraft] = useState("");
   const logRef = useRef<HTMLElement>(null);
   const bottomRef = useRef<HTMLDivElement>(null);
+  const prevScrollRef = useRef<{ el: Element; height: number } | null>(null);
   const expiresAt = interrupt ? Date.parse(interrupt.value.expires_at) : NaN;
   const [now, setNow] = useState(Date.now);
   useEffect(() => {
@@ -80,10 +81,17 @@ export function ChatScreen() {
   useEffect(() => {
     const el = logRef.current;
     const scroller = el && el.scrollHeight > el.clientHeight ? el : document.documentElement;
-    if (
-      scroller.scrollHeight > 0 &&
-      scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight > 120
-    ) {
+    const prev = prevScrollRef.current;
+    // Measure against pre-growth height so >120px insertions (e.g. ConfirmButtons)
+    // do not look like the user scrolled up.
+    const referenceHeight =
+      prev && prev.el === scroller
+        ? Math.min(prev.height, scroller.scrollHeight)
+        : scroller.scrollHeight;
+    const scrolledUp =
+      referenceHeight > 0 && referenceHeight - scroller.scrollTop - scroller.clientHeight > 120;
+    prevScrollRef.current = { el: scroller, height: scroller.scrollHeight };
+    if (scrolledUp) {
       return;
     }
     // CSS reduced-motion không kiểm soát được behavior JS — hỏi trực tiếp.
@@ -91,7 +99,7 @@ export function ChatScreen() {
     bottomRef.current?.scrollIntoView({
       behavior: reduce || phase === "streaming" ? "auto" : "smooth",
     });
-  }, [messages, steps, phase, statusLabel, streamingText]);
+  }, [messages, steps, phase, statusLabel, streamingText, interrupt]);
 
   const sendDraft = useCallback(() => {
     if (composerLocked) return;
