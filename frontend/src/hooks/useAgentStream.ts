@@ -4,7 +4,7 @@ import type { Socket } from "../lib/socket";
 import { newMessageId } from "../lib/id";
 import { vnDay } from "../lib/viDate";
 
-export type Phase = "idle" | "thinking" | "tool";
+export type Phase = "idle" | "thinking" | "tool" | "streaming";
 export type ProposalAction = "approve" | "reject" | "change_time";
 
 const GENERIC_TOOL_LABEL = "Đang xử lý…";
@@ -15,6 +15,8 @@ export interface ChatMessage {
   text: string;
   /** Tin nhắn còn nằm trong hàng đợi, chưa gửi lên server. */
   pending?: boolean;
+  /** Hiện dần mượt từng cụm từ ở frontend cho câu mẫu/code không stream từ server. */
+  animateReveal?: boolean;
 }
 
 export interface ToolStep {
@@ -38,6 +40,14 @@ export interface BookingInterrupt {
 
 interface ScopedEvent {
   client_message_id?: string;
+}
+
+interface StatusEvent extends ScopedEvent {
+  label?: string;
+}
+
+interface TokenEvent extends ScopedEvent {
+  text?: string;
 }
 
 interface ToolEvent extends ScopedEvent {
@@ -85,6 +95,8 @@ export function useAgentStream() {
   const [messages, setMessages] = useState<ChatMessage[]>([]);
   const [steps, setSteps] = useState<ToolStep[]>([]);
   const [phase, setPhase] = useState<Phase>("idle");
+  const [streamingText, setStreamingText] = useState("");
+  const [statusLabel, setStatusLabel] = useState<string | null>(null);
   const [connected, setConnected] = useState(false);
   const [offline, setOffline] = useState(false);
   const [failed, setFailed] = useState(false);
@@ -96,18 +108,28 @@ export function useAgentStream() {
   const openGeneration = useRef(0);
   const processedTurns = useRef(new Set<string>());
   const queue = useRef<QueuedText[]>([]);
+  const phaseRef = useRef<Phase>("idle");
+  const hadLiveStreamRef = useRef(false);
 
-  const beginTurn = useCallback(() => {
-    setSteps([]);
-    setFailed(false);
-    setPhase("thinking");
+  const updatePhase = useCallback((next: Phase) => {
+    phaseRef.current = next;
+    setPhase(next);
   }, []);
+
+  const beginTurn = useCallback((kind: "message" | "button" = "message") => {
+    setSteps([]);
+    setStreamingText("");
+    hadLiveStreamRef.current = false;
+    setFailed(false);
+    setStatusLabel(kind === "button" ? "Đang xử lý…" : "Đang đọc tin nhắn…");
+    updatePhase("thinking");
+  }, [updatePhase]);
 
   const startRequest = useCallback((socket: Socket, request: Request, ordered: boolean) => {
     // Ghi vào ref trước khi emit để lần bấm thứ hai không chờ React render.
     openGeneration.current++;
     active.current = { request, ordered };
-    beginTurn();
+    beginTurn(request.event === "confirm_proposal" ? "button" : "message");
     socket.emit(request.event, request.payload);
   }, [beginTurn]);
 
@@ -164,7 +186,7 @@ export function useAgentStream() {
       // Retry giữ nguyên cả envelope vì server dùng scope và ID để replay.
       const request = active.current?.request;
       if (request) {
-        beginTurn();
+        beginTurn(request.event === "confirm_proposal" ? "button" : "message");
         socket.emit(request.event, request.payload);
       } else if (queue.current.length) {
         sendNext();
@@ -186,12 +208,23 @@ export function useAgentStream() {
     };
 
     const onTurnStarted = (data?: ScopedEvent) => {
-      if (isActive(data)) beginTurn();
+      if (isActive(data)) {
+        beginTurn(active.current?.request.event === "confirm_proposal" ? "button" : "message");
+      }
+    };
+
+    const onStatus = (data?: StatusEvent) => {
+      if (isActive(data) && phaseRef.current !== "streaming") {
+        setStatusLabel(data?.label || null);
+      }
     };
 
     const onToolStarted = (data: ToolEvent) => {
       if (!isActive(data)) return;
-      setPhase("tool");
+      updatePhase("tool");
+      setStatusLabel(null);
+      setStreamingText("");
+      hadLiveStreamRef.current = false;
       const label = data.label || GENERIC_TOOL_LABEL;
       setSteps((prev) => [...prev, { name: data.name, label, done: false, ok: true }]);
     };
@@ -213,6 +246,25 @@ export function useAgentStream() {
       });
     };
 
+    const onToken = (data?: TokenEvent) => {
+      const text = data?.text;
+      if (!isActive(data) || typeof text !== "string" || text.length === 0) return;
+      hadLiveStreamRef.current = true;
+      updatePhase("streaming");
+      setStatusLabel(null);
+      setStreamingText((prev) => prev + text);
+    };
+
+    const onStreamReset = (data?: ScopedEvent) => {
+      if (!isActive(data)) return;
+      hadLiveStreamRef.current = false;
+      setStreamingText("");
+      if (phaseRef.current === "streaming") {
+        setStatusLabel("Đang chuẩn bị câu trả lời…");
+        updatePhase("thinking");
+      }
+    };
+
     const onComplete = (data: CompleteEvent) => {
       const turn = active.current;
       if (!turn || !data?.turn_id || !data.thread_id
@@ -231,12 +283,21 @@ export function useAgentStream() {
       setInterrupt(data.interrupt);
       setInterruptStale(false);
 
+      const shouldAnimateReveal = !hadLiveStreamRef.current;
+      hadLiveStreamRef.current = false;
       if (data.answer) {
-        const answer = { id: data.turn_id, role: "bot" as const, text: data.answer };
+        const answer: ChatMessage = {
+          id: data.turn_id,
+          role: "bot",
+          text: data.answer,
+          ...(shouldAnimateReveal ? { animateReveal: true } : {}),
+        };
         setMessages((prev) => [...prev, answer]);
       }
+      setStreamingText("");
+      setStatusLabel(null);
       setSteps([]);
-      setPhase("idle");
+      updatePhase("idle");
       setFailed(false);
       sendNext();
     };
@@ -251,10 +312,13 @@ export function useAgentStream() {
         scope.current = { ...current, interrupt: null, needsReconciliation: true };
         setInterruptStale(true);
       }
+      hadLiveStreamRef.current = false;
+      setStreamingText("");
+      setStatusLabel(null);
       setSteps([]);
-      setPhase("idle");
+      updatePhase("idle");
       setFailed(true);
-      const answer = {
+      const answer: ChatMessage = {
         id: newMessageId(),
         role: "bot" as const,
         text: data?.message ?? "Máy đang bận chút xíu, anh chị nhắn lại giúp em nhé.",
@@ -267,8 +331,11 @@ export function useAgentStream() {
       ["connect", onConnect],
       ["disconnect", onDisconnect],
       ["turn_started", onTurnStarted as (data: unknown) => void],
+      ["status", onStatus as (data: unknown) => void],
       ["tool_started", onToolStarted as (data: unknown) => void],
       ["tool_finished", onToolFinished as (data: unknown) => void],
+      ["token", onToken as (data: unknown) => void],
+      ["stream_reset", onStreamReset as (data: unknown) => void],
       ["complete", onComplete as (data: unknown) => void],
       ["error", onError as (data: unknown) => void],
     ];
@@ -283,7 +350,7 @@ export function useAgentStream() {
       socketRef.current = null;
       releaseSocket();
     };
-  }, [beginTurn, sendNext]);
+  }, [beginTurn, sendNext, updatePhase]);
 
   const send = useCallback((text: string) => {
     const message = text.trim();
@@ -318,5 +385,18 @@ export function useAgentStream() {
     }, true);
   }, [startRequest]);
 
-  return { messages, steps, phase, connected, offline, failed, interrupt, interruptStale, send, confirm };
+  return {
+    messages,
+    steps,
+    phase,
+    streamingText,
+    statusLabel,
+    connected,
+    offline,
+    failed,
+    interrupt,
+    interruptStale,
+    send,
+    confirm,
+  };
 }

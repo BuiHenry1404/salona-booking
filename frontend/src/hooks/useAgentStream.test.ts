@@ -264,25 +264,29 @@ describe("useAgentStream", () => {
     ]);
   });
 
-  it("không có token: turn_started → thinking, complete → một bubble", () => {
+  it("không có token: turn_started → thinking, non-streamed complete → một bubble với animateReveal; có token → stream vào streamingText", () => {
     const { result } = renderHook(() => useAgentStream());
     act(() => result.current.send("mai 3h được không em"));
     act(() => socket.fire("turn_started"));
     expect(result.current.phase).toBe("thinking");
 
-    // Server không còn phát `token`: hook không nghe sự kiện đó nữa — lỡ có
-    // (server cũ) cũng không sinh bong bóng dở.
-    expect(socket.handlers.get("token")?.size ?? 0).toBe(0);
-    act(() => socket.fire("token", { text: "Dạ" }));
-    expect(result.current.messages.filter((m) => m.role === "bot")).toHaveLength(0);
-    expect(result.current.phase).toBe("thinking");
-
+    expect(socket.handlers.get("token")?.size).toBe(1);
     complete("Dạ mai 3 giờ chiều còn trống ạ");
 
-    const bot = result.current.messages.filter((m) => m.role === "bot");
-    expect(bot).toHaveLength(1);
-    expect(bot[0].text).toBe("Dạ mai 3 giờ chiều còn trống ạ");
+    const botAfterFirst = result.current.messages.filter((m) => m.role === "bot");
+    expect(botAfterFirst).toHaveLength(1);
+    expect(botAfterFirst[0]).toMatchObject({
+      role: "bot",
+      text: "Dạ mai 3 giờ chiều còn trống ạ",
+      animateReveal: true,
+    });
     expect(result.current.phase).toBe("idle");
+
+    act(() => result.current.send("còn giờ khác không em"));
+    act(() => socket.fire("token", { text: "Dạ " }));
+    expect(result.current.messages.filter((m) => m.role === "bot")).toHaveLength(1);
+    expect(result.current.phase).toBe("streaming");
+    expect(result.current.streamingText).toBe("Dạ ");
   });
 
   it("M. complete sau tool: clear steps, phase idle", () => {
@@ -370,8 +374,8 @@ describe("useAgentStream", () => {
     unmount();
 
     // Không gỡ thì mỗi lần vào lại màn hình chat sẽ có thêm một bộ handler.
-    const owned = ["connect", "disconnect", "turn_started", "tool_started",
-      "tool_finished", "complete", "error"];
+    const owned = ["connect", "disconnect", "turn_started", "status", "tool_started",
+      "tool_finished", "token", "stream_reset", "complete", "error"];
     for (const event of owned) expect(socket.handlers.get(event)?.size ?? 0).toBe(0);
     expect(released).toBe(1);
   });
@@ -906,5 +910,134 @@ describe("useAgentStream", () => {
     expect(socket.emitted).toHaveLength(1);
     expect(result.current.messages.some((m) => m.text === "Đồng ý")).toBe(false);
     expect(result.current.interrupt?.id).toBe("I1");
+  });
+
+  it("streams tokens into streamingText, ignores stale status during streaming via phaseRef, and commits without animateReveal on complete", () => {
+    const { result } = renderHook(() => useAgentStream());
+    act(() => result.current.send("xin chào"));
+    expect(result.current.phase).toBe("thinking");
+    expect(result.current.statusLabel).toBe("Đang đọc tin nhắn…");
+
+    act(() => socket.fire("status", { label: "Đang đối chiếu dữ liệu…" }));
+    expect(result.current.statusLabel).toBe("Đang đối chiếu dữ liệu…");
+
+    act(() => socket.fire("token", { text: "Dạ " }));
+    act(() => socket.fire("token", { text: "chào" }));
+    act(() => socket.fire("status", { label: "ignored" }));
+
+    expect(result.current.phase).toBe("streaming");
+    expect(result.current.streamingText).toBe("Dạ chào");
+    expect(result.current.statusLabel).toBeNull();
+
+    complete("Dạ chào");
+
+    const bot = result.current.messages.filter((m) => m.role === "bot");
+    expect(bot).toEqual([{ id: expect.any(String), role: "bot", text: "Dạ chào" }]);
+    expect(bot[0].animateReveal).toBeUndefined();
+    expect(result.current.streamingText).toBe("");
+    expect(result.current.statusLabel).toBeNull();
+    expect(result.current.phase).toBe("idle");
+  });
+
+  it("resets streamingText and hadLiveStream on stream_reset so fallback complete gets animateReveal=true", () => {
+    const { result } = renderHook(() => useAgentStream());
+    act(() => result.current.send("đặt lịch giúp cô"));
+    act(() => socket.fire("token", { text: "Dạ nửa chừng" }));
+    expect(result.current.phase).toBe("streaming");
+    expect(result.current.streamingText).toBe("Dạ nửa chừng");
+
+    act(() => socket.fire("stream_reset", {}));
+    expect(result.current.streamingText).toBe("");
+    expect(result.current.phase).toBe("thinking");
+    expect(result.current.statusLabel).toBe("Đang chuẩn bị câu trả lời…");
+
+    complete("Fallback");
+
+    expect(result.current.messages.at(-1)).toMatchObject({
+      role: "bot",
+      text: "Fallback",
+      animateReveal: true,
+    });
+    expect(result.current.streamingText).toBe("");
+    expect(result.current.statusLabel).toBeNull();
+    expect(result.current.phase).toBe("idle");
+  });
+
+  it("does not switch to thinking or set statusLabel when stream_reset arrives during tool phase", () => {
+    const { result } = renderHook(() => useAgentStream());
+    act(() => result.current.send("mai 3h còn trống không"));
+    act(() => socket.fire("tool_started", { name: "find_free_slots", label: "Đang xem lịch trống…" }));
+    expect(result.current.phase).toBe("tool");
+    expect(result.current.statusLabel).toBeNull();
+
+    act(() => socket.fire("stream_reset", {}));
+    expect(result.current.phase).toBe("tool");
+    expect(result.current.statusLabel).toBeNull();
+    expect(result.current.streamingText).toBe("");
+  });
+
+  it("sets statusLabel='Đang xử lý…' on button confirm and animateReveal=true on non-streamed button complete", () => {
+    const { result } = startApproval();
+    act(() => result.current.confirm("approve", "I1"));
+    expect(result.current.phase).toBe("thinking");
+    expect(result.current.statusLabel).toBe("Đang xử lý…");
+
+    act(() => socket.fire("turn_started", { client_message_id: messageId() }));
+    expect(result.current.statusLabel).toBe("Đang xử lý…");
+
+    complete("Dạ em đã đặt xong lịch cho anh chị rồi ạ.");
+    expect(result.current.messages.at(-1)).toMatchObject({
+      role: "bot",
+      text: "Dạ em đã đặt xong lịch cho anh chị rồi ạ.",
+      animateReveal: true,
+    });
+    expect(result.current.statusLabel).toBeNull();
+    expect(result.current.phase).toBe("idle");
+  });
+
+  it("clears streamingText defensively when tool_started arrives after preamble token", () => {
+    const { result } = renderHook(() => useAgentStream());
+    act(() => result.current.send("xem lịch giúp cô"));
+    act(() => socket.fire("token", { text: "Để em xem" }));
+    expect(result.current.streamingText).toBe("Để em xem");
+    expect(result.current.phase).toBe("streaming");
+
+    act(() => socket.fire("tool_started", { name: "find_free_slots", label: "Đang xem lịch trống…" }));
+    expect(result.current.streamingText).toBe("");
+    expect(result.current.phase).toBe("tool");
+    expect(result.current.statusLabel).toBeNull();
+
+    complete("Dạ mai còn 3 giờ chiều ạ.");
+    expect(result.current.messages.at(-1)).toMatchObject({
+      role: "bot",
+      text: "Dạ mai còn 3 giờ chiều ạ.",
+      animateReveal: true,
+    });
+  });
+
+  it("clears streamingText and statusLabel on error and ignores superseded stream events", () => {
+    const { result } = renderHook(() => useAgentStream());
+    act(() => result.current.send("câu hỏi một"));
+    const firstId = messageId();
+    act(() => result.current.send("câu hỏi hai"));
+    const secondId = messageId();
+
+    act(() => {
+      socket.fire("status", { label: "Cũ", client_message_id: firstId });
+      socket.fire("token", { text: "Cũ", client_message_id: firstId });
+    });
+    expect(result.current.streamingText).toBe("");
+    expect(result.current.statusLabel).toBe("Đang đọc tin nhắn…");
+
+    act(() => socket.fire("token", { text: "Dạ ", client_message_id: secondId }));
+    expect(result.current.streamingText).toBe("Dạ ");
+    act(() => socket.fire("stream_reset", { client_message_id: firstId }));
+    expect(result.current.streamingText).toBe("Dạ ");
+
+    act(() => socket.fire("error", { message: "Máy đang bận", client_message_id: secondId }));
+    expect(result.current.streamingText).toBe("");
+    expect(result.current.statusLabel).toBeNull();
+    expect(result.current.phase).toBe("idle");
+    expect(result.current.failed).toBe(true);
   });
 });
