@@ -22,11 +22,23 @@ export function ChatScreen() {
   // lúc import, `vi.stubEnv` trong test sẽ không tác dụng.
   const shopPhone = import.meta.env.VITE_SHOP_PHONE ?? "";
   const {
-    messages, steps, phase, connected, offline, failed, interrupt, interruptStale, send, confirm,
+    messages,
+    steps,
+    phase,
+    streamingText,
+    statusLabel,
+    connected,
+    offline,
+    failed,
+    interrupt,
+    interruptStale,
+    send,
+    confirm,
   } = useAgentStream();
   const { status, loading } = useShopStatus();
   const { fullName } = useAuth();
   const [draft, setDraft] = useState("");
+  const logRef = useRef<HTMLElement>(null);
   const bottomRef = useRef<HTMLDivElement>(null);
   const expiresAt = interrupt ? Date.parse(interrupt.value.expires_at) : NaN;
   const [now, setNow] = useState(Date.now);
@@ -66,10 +78,20 @@ export function ChatScreen() {
   }, [composerLocked, speech.listening, speech.stop]);
 
   useEffect(() => {
+    const el = logRef.current;
+    const scroller = el && el.scrollHeight > el.clientHeight ? el : document.documentElement;
+    if (
+      scroller.scrollHeight > 0 &&
+      scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight > 120
+    ) {
+      return;
+    }
     // CSS reduced-motion không kiểm soát được behavior JS — hỏi trực tiếp.
     const reduce = window.matchMedia?.("(prefers-reduced-motion: reduce)")?.matches;
-    bottomRef.current?.scrollIntoView({ behavior: reduce ? "auto" : "smooth" });
-  }, [messages, steps, phase]);
+    bottomRef.current?.scrollIntoView({
+      behavior: reduce || phase === "streaming" ? "auto" : "smooth",
+    });
+  }, [messages, steps, phase, statusLabel, streamingText]);
 
   const sendDraft = useCallback(() => {
     if (composerLocked) return;
@@ -113,7 +135,7 @@ export function ChatScreen() {
         </Link>
       </header>
 
-      <main className="chat__log">
+      <main className="chat__log" ref={logRef}>
         {messages.length === 0 && (
           // Empty state thuần UI — không push vào useAgentStream để thành
           // một "message": nó sẽ bị trộn lẫn logic dòng chở.
@@ -131,10 +153,27 @@ export function ChatScreen() {
             role={m.role}
             text={m.text}
             pending={m.pending}
+            animateReveal={m.animateReveal}
           />
         ))}
 
         <ToolProgress steps={steps} />
+
+        {(phase === "thinking" || (phase === "tool" && Boolean(statusLabel))) && (
+          <div className="thinking" role="status">
+            <BotAvatar />
+            <span className="thinking__text">{statusLabel ?? "Đang đọc tin nhắn…"}</span>
+            <span className="thinking__dots" aria-hidden="true">
+              <span className="dot" />
+              <span className="dot" />
+              <span className="dot" />
+            </span>
+          </div>
+        )}
+
+        {phase === "streaming" && Boolean(streamingText) && (
+          <MessageBubble role="bot" text={streamingText} streaming />
+        )}
 
         {interrupt && (
           <>
@@ -151,18 +190,6 @@ export function ChatScreen() {
               </p>
             )}
           </>
-        )}
-
-        {phase === "thinking" && (
-          // role="status" + chữ ẩn: người dùng trình đọc màn hình cũng biết
-          // máy đang chạy — ba chấm nhấp nháy không nói được điều gì với họ.
-          <div className="thinking" role="status">
-            <BotAvatar />
-            <span className="sr-only">Con đang đọc tin nhắn ạ</span>
-            <span className="dot" aria-hidden="true" />
-            <span className="dot" aria-hidden="true" />
-            <span className="dot" aria-hidden="true" />
-          </div>
         )}
 
         {offline && <p className="alert alert--warn">Mất mạng, đang thử lại…</p>}
