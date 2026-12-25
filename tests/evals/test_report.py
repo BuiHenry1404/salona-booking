@@ -453,8 +453,20 @@ def test_aggregate_trials_fails_on_partial_empty_or_duplicate_trials():
     assert partial.pass_pow_k == 0.5
     s1 = next(s for s in partial.per_scenario if s.scenario_id == "s1")
     assert not s1.all_passed
+    assert not s1.flaky
+    assert s1.incomplete
+    assert partial.flaky_scenarios == []
     assert s1.trials_run == 3 and s1.trials_passed == 2
-    assert "missing trial item" in format_trial_report(partial)
+    partial_rendered = format_trial_report(partial)
+    assert "[INCOMPLETE] s1: 2/3" in partial_rendered
+    assert "[FLAKY]" not in partial_rendered
+    assert "missing trial item" in partial_rendered
+
+    # All-empty experiment must clearly report the empty experiment
+    all_empty = aggregate_trials({"e1": []}, {"e1": []}, dataset="salon-booking")
+    assert not all_empty.all_passed
+    assert all_empty.empty_experiments == ["e1"]
+    assert "Empty experiments: e1" in format_trial_report(all_empty)
 
     # Empty trial: e3 returned zero items
     empty_trial_items = {
@@ -469,13 +481,20 @@ def test_aggregate_trials_fails_on_partial_empty_or_duplicate_trials():
     }
     empty_trial = aggregate_trials(empty_trial_items, empty_trial_scores, dataset="salon-booking")
     assert not empty_trial.all_passed
+    assert empty_trial.empty_experiments == ["e3"]
     assert empty_trial.pass_at_1 == round(2 / 3, 3)
     assert empty_trial.pass_pow_k == 0.0
     assert empty_trial.per_scenario[0].trials_run == 3
     assert empty_trial.per_scenario[0].trials_passed == 2
-    assert "missing trial item" in format_trial_report(empty_trial)
+    assert not empty_trial.per_scenario[0].flaky
+    assert empty_trial.per_scenario[0].incomplete
+    empty_trial_rendered = format_trial_report(empty_trial)
+    assert "Empty experiments: e3" in empty_trial_rendered
+    assert "[INCOMPLETE] s1: 2/3" in empty_trial_rendered
+    assert "[FLAKY]" not in empty_trial_rendered
+    assert "missing trial item" in empty_trial_rendered
 
-    # Duplicate scenario in same experiment must not pass either
+    # Duplicate scenario in same experiment must not pass and must explain why
     dup_items = {
         "e1": [
             SimpleNamespace(dataset_item_id="salon-booking--s1", trace_id="tr-1a"),
@@ -490,4 +509,132 @@ def test_aggregate_trials_fails_on_partial_empty_or_duplicate_trials():
     dup = aggregate_trials(dup_items, dup_scores, dataset="salon-booking")
     assert not dup.all_passed
     assert dup.pass_pow_k == 0.0
+    dup_s1 = dup.per_scenario[0]
+    assert not dup_s1.flaky
+    assert dup_s1.duplicate_experiments == ["e1"]
+    assert "duplicate scenario entries in experiment e1" in format_trial_report(dup)
+
+
+def test_run_langfuse_multi_trial_resets_clients_across_event_loops(monkeypatch):
+    import asyncio
+
+    import motor.motor_asyncio as motor_asyncio
+
+    import app.infrastructure.redis as redis_mod
+    import evals.runner as runner_mod
+    import scripts.eval_langfuse as cli
+    from evals.scenarios import load_scenarios
+
+    scenario = load_scenarios(suite="regression")[0]
+    created_clients = []
+    seen_loops = []
+    redis_state_on_entry = []
+    recorded_runs = []
+    stored_items = []
+
+    class FakeMotorClient:
+        def __init__(self, uri, tz_aware=True):
+            self.uri = uri
+            self.tz_aware = tz_aware
+            self.loop = asyncio.get_running_loop()
+            self.closed = False
+            created_clients.append(self)
+
+        def __getitem__(self, db_name):
+            return SimpleNamespace(client=self, name=db_name)
+
+        def close(self):
+            self.closed = True
+
+    monkeypatch.setattr(motor_asyncio, "AsyncIOMotorClient", FakeMotorClient)
+
+    async def fake_run_scenario(db, scen):
+        loop = asyncio.get_running_loop()
+        if db.client.loop is not loop or db.client.loop.is_closed():
+            raise RuntimeError("Event loop is closed")
+        seen_loops.append(loop)
+        redis_state_on_entry.append((redis_mod._client is None, redis_mod._attempted))
+        if len(seen_loops) == 1:
+            redis_mod._client = object()
+            redis_mod._attempted = True
+        else:
+            assert created_clients[0].closed is True
+        return SimpleNamespace(
+            to_output=lambda: {
+                "scenario": scen.id,
+                "today": "2026-12-25",
+                "passed": True,
+                "code_passed": True,
+                "trajectory_ok": True,
+                "total_llm_calls": 1,
+                "total_bot_cost_usd": 0.0,
+                "total_stream_chunks": 1,
+                "turns": [],
+                "scenario_checks": [],
+            }
+        )
+
+    monkeypatch.setattr(runner_mod, "run_scenario", fake_run_scenario)
+
+    class FakeLangfuse:
+        def get_dataset(self, name):
+            if not stored_items:
+                raise KeyError(name)
+            return SimpleNamespace(id="ds-reg", items=list(stored_items))
+
+        def create_dataset(self, **kw):
+            return None
+
+        def create_dataset_item(self, **kw):
+            stored_items.append(SimpleNamespace(**kw))
+
+        def flush(self):
+            return None
+
+        def run_experiment(self, **kw):
+            recorded_runs.append((kw["run_name"], dict(kw["metadata"])))
+            output = asyncio.run(kw["task"](item=kw["data"][0]))
+            evals = kw["evaluators"][0](output=output)
+            return SimpleNamespace(
+                experiment_id=f"exp-{len(recorded_runs)}",
+                item_results=[SimpleNamespace(evaluations=evals)],
+                format=lambda: "ok",
+            )
+
+    monkeypatch.setattr(cli, "_langfuse", lambda: FakeLangfuse())
+    cli._reset_trial_clients()
+    try:
+        rc = cli._run_langfuse(
+            [scenario],
+            [scenario],
+            suite="regression",
+            run_name="v2",
+            trials=2,
+        )
+        assert rc == 0
+        assert [r[0] for r in recorded_runs] == ["v2-t1", "v2-t2"]
+        assert [r[1] for r in recorded_runs] == [
+            {"trial_group": "v2", "trial_index": "1", "trials_total": "2", "suite": "regression"},
+            {"trial_group": "v2", "trial_index": "2", "trials_total": "2", "suite": "regression"},
+        ]
+        assert len(created_clients) == 2
+        assert created_clients[0] is not created_clients[1]
+        assert seen_loops[0] is not seen_loops[1]
+        assert seen_loops[0].is_closed() and seen_loops[1].is_closed()
+        assert redis_state_on_entry == [(True, False), (True, False)]
+        assert all(c.closed for c in created_clients)
+        assert cli._db is None and cli._db_loop is None
+
+        # Even without _reset_trial_clients(), _database() must replace a client
+        # bound to a closed/different event loop.
+        async def _get_db():
+            return cli._database()
+
+        db1 = asyncio.run(_get_db())
+        db2 = asyncio.run(_get_db())
+        assert db1.client is not db2.client
+        assert db1.client.closed is True
+        assert db1.client.loop is not db2.client.loop
+    finally:
+        cli._reset_trial_clients()
 

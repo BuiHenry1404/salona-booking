@@ -33,6 +33,7 @@ from evals.scenarios import (
 from scripts.seed_services import DATA_PATH
 
 _db: Any = None
+_db_loop: Any = None
 
 
 def _field(obj: Any, name: str, default: Any = None) -> Any:
@@ -79,12 +80,36 @@ def _use_eval_db(name: Optional[str]) -> str:
     return eval_db
 
 
+def _reset_trial_clients() -> None:
+    """Đóng Mongo client và reset Redis cache giữa các trial (mỗi lần
+    `Langfuse.run_experiment` tạo và đóng một event loop riêng)."""
+    global _db, _db_loop
+    if _db is not None:
+        _db.client.close()
+        _db = None
+    _db_loop = None
+    from app.infrastructure.redis import reset_redis_for_tests
+    reset_redis_for_tests()
+
+
 def _database():
-    """Motor client tạo lười, trong event loop đang chạy task."""
-    global _db
+    """Motor client tạo lười, gắn với event loop đang chạy task."""
+    global _db, _db_loop
+    try:
+        current_loop = asyncio.get_running_loop()
+    except RuntimeError:
+        current_loop = None
+    if _db is not None and (
+        _db_loop is not current_loop
+        or (_db_loop is not None and _db_loop.is_closed())
+    ):
+        _db.client.close()
+        _db = None
+        _db_loop = None
     if _db is None:
         from motor.motor_asyncio import AsyncIOMotorClient
         _db = AsyncIOMotorClient(str(settings.mongo_uri), tz_aware=True)[settings.mongo_db_name]
+        _db_loop = current_loop
     return _db
 
 
@@ -300,18 +325,21 @@ def _run_langfuse(
             "trials_total": str(trials),
             "suite": suite,
         }
-        result = client.run_experiment(
-            name=f"{dataset_name}-eval",
-            run_name=trial_run_name,
-            description=f"DB {settings.mongo_db_name}, model {settings.azure_openai_deployment}",
-            data=items,
-            task=task,
-            evaluators=[item_evaluator],
-            run_evaluators=[run_evaluator],
-            max_concurrency=1,        # mỗi kịch bản dọn cùng một DB eval: chạy tuần tự
-            metadata=metadata,
-        )
-        client.flush()
+        try:
+            result = client.run_experiment(
+                name=f"{dataset_name}-eval",
+                run_name=trial_run_name,
+                description=f"DB {settings.mongo_db_name}, model {settings.azure_openai_deployment}",
+                data=items,
+                task=task,
+                evaluators=[item_evaluator],
+                run_evaluators=[run_evaluator],
+                max_concurrency=1,        # mỗi kịch bản dọn cùng một DB eval: chạy tuần tự
+                metadata=metadata,
+            )
+            client.flush()
+        finally:
+            _reset_trial_clients()
         print(result.format())
         failed = [
             r for r in result.item_results

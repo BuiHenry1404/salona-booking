@@ -255,6 +255,9 @@ class ScenarioTrialSummary:
     all_passed: bool
     flaky: bool
     outcomes: list[TrialOutcome] = field(default_factory=list)
+    incomplete: bool = False
+    duplicate_experiments: list[str] = field(default_factory=list)
+    failure_notes: list[str] = field(default_factory=list)
 
 
 @dataclass
@@ -271,6 +274,7 @@ class TrialReport:
     per_scenario: list[ScenarioTrialSummary]
     flaky_scenarios: list[ScenarioTrialSummary]
     all_passed: bool
+    empty_experiments: list[str] = field(default_factory=list)
 
 
 def _reason_with_comment(axis: str, detail: str, comment: str) -> str:
@@ -291,6 +295,9 @@ def aggregate_trials(
     """Aggregate local code/trajectory and Langfuse Managed Judge scores across trials."""
     outcomes_by_scenario: dict[str, list[TrialOutcome]] = defaultdict(list)
     seen_by_exp: dict[str, set[str]] = {exp_id: set() for exp_id in items_by_exp}
+    counts_by_exp: dict[str, dict[str, int]] = {
+        exp_id: defaultdict(int) for exp_id in items_by_exp
+    }
     all_scenarios: set[str] = set()
     axis_passed_counts: dict[str, int] = {axis: 0 for axis in ALL_REPORT_AXES}
     numeric_values: dict[str, list[float]] = {axis: [] for axis in NUMERIC_JUDGE_AXES}
@@ -305,6 +312,7 @@ def aggregate_trials(
             raw_item_id = _item_dataset_item_id(item)
             sid = _scenario_id(raw_item_id, dataset)
             seen_by_exp[exp_id].add(sid)
+            counts_by_exp[exp_id][sid] += 1
             all_scenarios.add(sid)
             trace_id = str(_field(item, "trace_id") or "")
             trace_scores = by_trace.get(trace_id, {})
@@ -420,21 +428,36 @@ def aggregate_trials(
         outs = outcomes_by_scenario[sid]
         trials_passed = sum(1 for o in outs if o.passed)
         trials_run = len(outs)
+        missing_exps = [
+            exp_id for exp_id in items_by_exp if sid not in seen_by_exp[exp_id]
+        ]
+        duplicate_exps = [
+            exp_id for exp_id in items_by_exp if counts_by_exp[exp_id].get(sid, 0) > 1
+        ]
         distinct_exps = {o.experiment_id for o in outs}
         has_all_trials = (
             expected_trials > 0
+            and not missing_exps
+            and not duplicate_exps
             and trials_run == expected_trials
             and len(distinct_exps) == expected_trials
         )
         scenario_ok = has_all_trials and trials_passed == trials_run
+        failure_notes = [
+            f"duplicate scenario entries in experiment {exp_id}"
+            for exp_id in duplicate_exps
+        ]
         per_scenario.append(
             ScenarioTrialSummary(
                 scenario_id=sid,
                 trials_run=trials_run,
                 trials_passed=trials_passed,
                 all_passed=scenario_ok,
-                flaky=0 < trials_passed < trials_run,
+                flaky=has_all_trials and 0 < trials_passed < trials_run,
                 outcomes=outs,
+                incomplete=bool(missing_exps),
+                duplicate_experiments=duplicate_exps,
+                failure_notes=failure_notes,
             )
         )
 
@@ -472,6 +495,7 @@ def aggregate_trials(
         per_scenario=per_scenario,
         flaky_scenarios=flaky_scenarios,
         all_passed=all_passed,
+        empty_experiments=empty_exps,
     )
 
 
@@ -662,6 +686,9 @@ def format_trial_report(report: TrialReport) -> str:
             extra = f" (avg {mean:.3f})"
         lines.append(f"  - {axis}: {report.axis_pass_rates[axis]:.3f}{extra}")
 
+    if report.empty_experiments:
+        lines.append(f"Empty experiments: {', '.join(report.empty_experiments)}")
+
     if report.missing_judge_items:
         lines.append(f"Missing Managed Judge scores ({len(report.missing_judge_items)}):")
         for entry in report.missing_judge_items:
@@ -678,11 +705,15 @@ def format_trial_report(report: TrialReport) -> str:
         for summary in report.per_scenario:
             if summary.all_passed:
                 tag = "PASS"
+            elif summary.incomplete:
+                tag = "INCOMPLETE"
             elif summary.flaky:
                 tag = "FLAKY"
             else:
                 tag = "FAIL"
             lines.append(f"  [{tag}] {summary.scenario_id}: {summary.trials_passed}/{summary.trials_run}")
+            for note in summary.failure_notes:
+                lines.append(f"    - {note}")
             for outcome in summary.outcomes:
                 if outcome.failure_reasons:
                     lines.append(
