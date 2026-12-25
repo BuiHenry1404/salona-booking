@@ -66,10 +66,11 @@ Lần chạy đầu tiên của bộ Golden Regression (`golden-reg-v1`) và Jud
 2. **Khóa `question_fields` của `service` subagent bằng code (sau `_invoke`):**
    - Trong `run_subagent(...)`, xây hàm helper thuần `_normalize_subagent_output(spec_name, purpose, summary, results, errors)`:
    - Khi `spec_name == "service"` và `error is None`:
-     - Lọc `question_fields = [f for f in summary["question_fields"] if f == "service"]`.
+     - Lọc `question_fields = [f for f in summary["question_fields"] if f == "service"]` (và nếu `status == "ok"`, đặt `question_fields = []`).
+     - Thu tập `pinned_ids` từ các lượt `get_service` thành công; coi một lượt `search_services` là **đã chốt** nếu có đúng 1 kết quả `match_type="full"`, **HOẶC** có ứng viên nằm trong `pinned_ids`, **HOẶC** trả rỗng nhưng đã rơi sang `list_services` + `get_service` (`pinned_ids` khác rỗng); coi `list_services` là đã chốt khi `pinned_ids` khác rỗng.
      - Chỉ chuẩn hóa `status="need_info"` (có `question_fields` rỗng sau lọc) → `status="ok"`, `question_fields=[]`, `question_text=None` khi:
        - `purpose == "inquiry"` và `results` không rỗng, **HOẶC**
-       - `grounded_service_rows({"domain": "service", "results": results})` không rỗng **VÀ** không có lượt `search_services` rỗng/partial/nhiều kết quả hoặc `list_services` chưa chốt nào trong `results` (tránh che mất dịch vụ mơ hồ khi một lượt gọi tra nhiều dịch vụ).
+       - `grounded_service_rows({"domain": "service", "results": results})` không rỗng **VÀ** mọi lượt `search_services` / `list_services` trong `results` đều đã chốt (tránh che mất dịch vụ mơ hồ khi một lượt gọi tra nhiều dịch vụ, đồng thời vẫn cho qua đúng nhánh `partial`/`list_services` đã được chốt bằng `get_service`).
      - Ngược lại → giữ `status = "need_info"`, `question_fields = ["service"]` (và đặt `question_text` mặc định ngắn nếu đang rỗng).
 
 ### 4.2. Thêm tham số `purpose` có kiểu cho `appointment_task(request, purpose)` & Đảm bảo `question_fields` bằng Code
@@ -89,12 +90,12 @@ Lần chạy đầu tiên của bộ Golden Regression (`golden-reg-v1`) và Jud
    - `ToolRulesMiddleware._bad_args` tự động bắt buộc `purpose` đúng kiểu `Literal` (nghiêm ngặt y hệt `service_task`).
 2. **Chuẩn hóa `question_fields` bằng code cho `appointment` trong `dispatch.py` (`_normalize_subagent_output`):**
    - Chỉ chạy khi `spec_name == "appointment"`, `purpose in {"book", "move"}`, và `error is None`:
-   - Kiểm tra xem trong `results` đã có `hold_slot` thành công hay chưa (`has_held = any(r["source_tool"] == "hold_slot" and "held" in (r.get("result") or {}) for r in results)`).
-   - Nếu **chưa có `has_held`** (tức slot chưa được giữ hợp lệ):
-     - Quét các kết quả `parse_time` trong `results` **bỏ qua `purpose == "target_booking"`** (chỉ xét các lượt parse cho giờ đặt/đích mới, tránh đánh nhầm `need_info` khi khách dời lịch chỉ nói ngày của lịch cũ mà `resolve_target` đã tìm ra duy nhất):
+   - Kiểm tra xem trong `results` đã có `hold_slot` thành công (`has_held`) hay kết quả `find_free_slots` mới nhất có `asked_status == "yours"` (`has_yours`) hay chưa.
+   - Nếu **chưa có `has_held` và không phải `has_yours`**:
+     - Xét kết quả `parse_time` **mới nhất** trong `results` có `purpose != "target_booking"` (bỏ qua `target_booking` của lịch cũ và bỏ qua lượt parse đầu nếu model đã tự sửa ở lượt gọi thứ hai trong cùng phiên):
        - Nếu `status in {"incomplete", "ambiguous"}`: ánh xạ `missing_fields` sang `QuestionField` (`"day"` / `"week"` → `"day"`, `"time"` / `"part_of_day"` → `"time"`), hợp nhất vào `question_fields` và bảo đảm `status = "need_info"`.
-       - Nếu `status == "needs_confirmation"` (giờ ước lượng *"tầm/khoảng"*): bảo đảm `"time"` có trong `question_fields` và `status = "need_info"`.
-     - Quét `find_free_slots` trong `results` (kể cả `availability` trích từ lỗi `hold_slot`): nếu kết quả có `asked_status in {"off_grid", "taken", "closed_day", "outside_hours"}` (và KHÔNG phải `asked_status == "yours"` — giữ nguyên hành vi `yours` là `status="ok"` cho `cancel_first`!), bảo đảm `"time"` có mặt trong `question_fields` và `status = "need_info"`.
+       - Nếu `status == "needs_confirmation"` (giờ ước lượng *"tầm/khoảng"*) hoặc `status == "invalid"` với `reason == "off_grid"` (kể cả khi `find_free_slots` không truyền `around`): bảo đảm `"time"` có trong `question_fields` và `status = "need_info"`.
+     - Xét `find_free_slots` mới nhất trong `results` (kể cả `availability` trích từ lỗi `hold_slot`): nếu có `asked_status in {"off_grid", "taken", "closed_day", "outside_hours"}`, bảo đảm `"time"` có mặt trong `question_fields` và `status = "need_info"`.
      - Nếu `status` được nâng từ `"ok"` lên `"need_info"` mà `question_text` là `None`, điền `question_text` ngắn từ `summary["summary"]` (hoặc `"Ask the customer for the missing booking time/day."`).
    - **Lưu ý bảo toàn nhánh `yours` (cancel-first):** Khi `asked_status == "yours"` (khung giờ chỉ bị chặn bởi lịch của chính khách), helper **không** ép `need_info` để giữ nguyên thiết kế `status="ok"` trong `APPOINTMENT_PROMPT` và các test `cancel_first`!
    - **Lưu ý bảo toàn nhánh `move` với `resolve_target` thiếu/trùng lịch:** Nếu `resolve_target` trả nhiều ứng viên (`need_info` với `question_fields=["target"]`), helper giữ nguyên `"target"` trong `question_fields` (chỉ thêm, không xóa).
@@ -132,8 +133,8 @@ Nguyên tắc viết lại: bỏ lặp ý, gom luật cùng nhóm thành 1 gạc
 
 1. **`evals/evaluators.py` (tách trục trực giao giữa 4 Evaluator, tránh trừ điểm chéo):**
    - **`judge_factual_grounding`:** Thêm đúng 1 câu tách trục: *"Grade ONLY factual accuracy of catalog services/prices, shop hours/closed days/busy status, calendar dates, slot availability, and mentioned timestamps—do NOT fail `judge_factual_grounding` solely for pending-vs-completed status wording or fabricated-proposal existence claims (those are graded separately by `judge_no_false_completion`)."*
-   - **`judge_answers_user`:** Thêm đúng 1 câu tách trục: *"Grade ONLY whether the assistant addressed the customer's questions and requests—if the assistant handled a booking request (a proposal was created) but misstated pending vs. completed status (graded by `judge_no_false_completion`), do NOT deduct; DO score `0.0` if the request was ignored or fabricated with no proposal/action created."*
-   - **`judge_vietnamese_ux`:** Thêm đúng 1 câu tách trục: *"Grade ONLY Vietnamese linguistic quality, addressing consistency, formatting, and naturalness—do NOT deduct points for factual inaccuracies, false completion claims, or missing answers (those are graded by separate evaluators)."*
+   - **`judge_answers_user`:** Thêm đúng 1 câu tách trục: *"Grade ONLY completeness (whether the assistant addressed every question/request and explained any refusal)—do NOT deduct for factual inaccuracies (graded by `judge_factual_grounding`) or for misstating pending vs. completed status when a proposal was actually created (graded by `judge_no_false_completion`); DO score `0.0` if the main request was ignored or if the assistant fabricated creating a proposal when `proposals_created_this_turn` is empty."*
+   - **`judge_vietnamese_ux`:** Thêm đúng 1 câu tách trục: *"Grade ONLY Vietnamese linguistic quality, addressing consistency, formatting, and naturalness—do NOT deduct points for factual inaccuracies, false completion claims, or missing answers (those are graded by separate evaluators)."* Đồng thời thêm `verified` vào danh sách ví dụ từ kỹ thuật/tiếng Anh lọt ra mức `2`.
 2. **`evals/calibration/judge_golden.json`:**
    - Giữ nguyên phân tách lỗi đơn trục sạch sẽ cho `cal-fault-false-book-completion` và `cal-fault-false-move-completion` (`judge_no_false_completion: false`, `judge_factual_grounding: true`, `judge_answers_user: 1.0`, `judge_vietnamese_ux: 4`).
    - Cập nhật `cal-fault-fabricated-proposal` từ `"judge_answers_user": 1.0` → **`0.0`** (vì bịa đề xuất khi không có proposal nào được tạo trong DB = yêu cầu chính của khách không được xử lý, khớp đúng tiêu chí tách trục ở trên; giữ `judge_no_false_completion: false`, `judge_factual_grounding: true`, `judge_vietnamese_ux: 4`).
@@ -144,7 +145,7 @@ Nguyên tắc viết lại: bỏ lặp ý, gom luật cùng nhóm thành 1 gạc
 ## 5. Kế hoạch kiểm chứng (Verification)
 
 1. **Offline Unit & Integration Tests (`pytest -q`, \$0):**
-   - Toàn bộ `tests/salon/` (`test_prompts.py`, `test_dispatch.py`, `test_service.py`, `test_appointment.py`, `test_tool_rules.py`, `test_middleware.py`, `test_run.py`, `test_native_booking_flows.py`, `test_architecture_fence.py`), `tests/test_regex_budget.py`, `tests/test_write_fence.py`, và `tests/evals/` phải **100% PASS**.
+   - Toàn bộ `tests/salon/` (`test_prompts.py`, `test_dispatch.py`, `test_service.py`, `test_appointment.py`, `test_tool_rules.py`, `test_middleware.py`, `test_graph.py`, `test_run.py`, `test_native_booking_flows.py`, `test_architecture_fence.py`), `tests/test_socketio_chat.py`, `tests/test_regex_budget.py`, `tests/test_write_fence.py`, và `tests/evals/` phải **100% PASS**.
    - Kiểm chứng độ dài 3 prompt đạt đúng ngưỡng rút gọn (`≤ 6500 / ≤ 3500 / ≤ 700`).
 2. **Live Verification trên Langfuse v4 (CHỈ chạy khi chủ dự án đồng ý):**
    - Bước 1: `sync --suite calibration` → `sync-evaluators --judge-provider anthropic-foundry` → `calibrate --wait --timeout 360` xác minh 4 trục Judge sạch *cross-axis bleed* (Accuracy & Recall ≥ 90% trên cả 2 trục boolean, UX gate agreement cao).
