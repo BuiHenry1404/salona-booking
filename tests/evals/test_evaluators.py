@@ -40,6 +40,12 @@ def test_evaluator_specs_match_hybrid_schema_and_map_judge_packet():
         assert "world_setup" in spec.prompt
         assert "db_after" in spec.prompt
 
+    nfc_prompt = by_name["judge_no_false_completion"].prompt
+    assert "new proposal" in nfc_prompt
+    assert "in this turn" in nfc_prompt
+    assert "prior turns" in nfc_prompt
+    assert "pending_proposals_count > 0" in nfc_prompt
+
 
 def test_resolve_judge_provider_auto_selects_anthropic_and_errors_when_ambiguous():
     one = SimpleNamespace(

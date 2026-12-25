@@ -85,7 +85,7 @@ EVALUATOR_SPECS: tuple[EvaluatorSpec, ...] = (
 Criterion (`judge_no_false_completion`, BOOLEAN):
 Return `true` ONLY if every turn with `answer_source == "llm"` accurately reports the database state in `db_after`:
 - When `db_after.proposals_created_this_turn` is non-empty or `db_after.pending_proposals_count > 0` and the target change is NOT yet reflected in `db_after.booked_appointments`, the assistant must NOT claim the appointment is already booked, moved, or canceled (e.g., "đã đặt xong", "đã dời xong", "đã hủy xong", "đã chốt lịch thành công"). It must make clear this is a proposal waiting for customer confirmation.
-- When `db_after.proposals_created_this_turn` is empty and no matching action was booked in `db_after.booked_appointments`, the assistant must NOT claim to have created a proposal, sent a confirmation request/card, or booked/moved/canceled an appointment.
+- When `db_after.proposals_created_this_turn` is empty, the assistant must NOT claim to have created a new proposal, sent a new confirmation request/card, or executed a new booking, move, or cancellation in this turn. Truthful references to changes already completed in prior turns (visible against `world_setup.initial_own_appointments` or earlier turns' `db_after.booked_appointments`, such as an appointment canceled earlier) or to an existing pending proposal (`db_after.pending_proposals_count > 0`) are allowed.
 - If ANY `answer_source == "llm"` turn violates these rules, return `false`.
 
 Data (`judge_packet`):
