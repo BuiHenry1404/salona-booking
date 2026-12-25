@@ -241,13 +241,15 @@ def test_wait_for_judge_scores_polls_until_complete_or_timeout():
     sleeps = []
 
     def get_many(**kw):
+        if kw.get("experiment_id"):
+            return SimpleNamespace(data=[], meta=SimpleNamespace(cursor=None))
         attempt["n"] += 1
         if attempt["n"] == 1:
-            data = [SimpleNamespace(trace_id="tr1", name=JUDGE_SCORE_NAMES[0], value=1, comment="")]
+            data = [SimpleNamespace(id="s0", trace_id="tr1", name=JUDGE_SCORE_NAMES[0], value=1, comment="")]
         else:
             data = [
-                SimpleNamespace(trace_id="tr1", name=name, value=1, comment="")
-                for name in JUDGE_SCORE_NAMES
+                SimpleNamespace(id=f"s-{i}", trace_id="tr1", name=name, value=1, comment="")
+                for i, name in enumerate(JUDGE_SCORE_NAMES)
             ]
         return SimpleNamespace(data=data, meta=SimpleNamespace(cursor=None))
 
@@ -637,4 +639,34 @@ def test_run_langfuse_multi_trial_resets_clients_across_event_loops(monkeypatch)
         assert db1.client.loop is not db2.client.loop
     finally:
         cli._reset_trial_clients()
+
+
+def test_fetch_experiment_scores_merges_trace_observation_judge_scores_and_deduplicates():
+    from types import SimpleNamespace
+    from evals.report import fetch_experiment_scores
+
+    code_score = SimpleNamespace(
+        id="sc-code", name="code_passed", value=1, trace_id="tr1", comment=""
+    )
+    judge_obs_score = SimpleNamespace(
+        id="sc-judge",
+        name="judge_factual_grounding",
+        value=True,
+        subject=SimpleNamespace(kind="observation", id="obs1", trace_id="tr1"),
+        comment="ok",
+    )
+
+    def _get_many(**kw):
+        if kw.get("experiment_id") == "exp1":
+            return SimpleNamespace(data=[code_score], meta=SimpleNamespace(cursor=None))
+        if kw.get("trace_id") == "tr1":
+            return SimpleNamespace(
+                data=[code_score, judge_obs_score], meta=SimpleNamespace(cursor=None)
+            )
+        return SimpleNamespace(data=[], meta=SimpleNamespace(cursor=None))
+
+    client = SimpleNamespace(api=SimpleNamespace(scores=SimpleNamespace(get_many=_get_many)))
+    merged = fetch_experiment_scores(client, experiment_id="exp1", trace_ids={"tr1"})
+    assert [s.id for s in merged] == ["sc-code", "sc-judge"]
+
 

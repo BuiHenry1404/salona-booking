@@ -66,6 +66,7 @@ def _langfuse():
         public_key=settings.langfuse_public_key.get_secret_value(),
         secret_key=settings.langfuse_secret_key.get_secret_value(),
         base_url=settings.langfuse_host or "https://cloud.langfuse.com",
+        timeout=30,
     )
 
 
@@ -407,7 +408,11 @@ def _cmd_report(
         )
     else:
         scores_by_exp = {
-            str(_field(exp, "id")): fetch_experiment_scores(client, experiment_id=str(_field(exp, "id")))
+            str(_field(exp, "id")): fetch_experiment_scores(
+                client,
+                experiment_id=str(_field(exp, "id")),
+                trace_ids=expected_items_by_exp.get(str(_field(exp, "id"))) or None,
+            )
             for exp in experiments
         }
 

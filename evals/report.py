@@ -6,7 +6,7 @@ from __future__ import annotations
 import re
 import time
 from collections import defaultdict
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from typing import Any, Optional
@@ -183,13 +183,48 @@ def fetch_experiment_items(
     )
 
 
-def fetch_experiment_scores(client: Any, *, experiment_id: str) -> list[Any]:
-    """Paginate `api.scores.get_many` with `details,subject` for a single experiment."""
-    return _paginate(
-        client.api.scores.get_many,
-        experiment_id=experiment_id,
-        fields="details,subject",
+def fetch_experiment_scores(
+    client: Any,
+    *,
+    experiment_id: str,
+    trace_ids: Optional[Iterable[str]] = None,
+) -> list[Any]:
+    """Paginate `api.scores.get_many` for an experiment and its trace observations.
+
+    Langfuse v4 Managed Evaluators attach scores to `subject=Observation(trace_id=...)`
+    with `experiment_id=None`, whereas SDK `item_evaluator` scores carry `experiment_id`.
+    When `trace_ids` is supplied, both queries are merged and deduplicated by score id.
+    """
+    merged: list[Any] = []
+    seen_ids: set[str] = set()
+
+    def _extend(rows: Sequence[Any]) -> None:
+        for row in rows:
+            sid = _field(row, "id")
+            if sid is not None:
+                key = str(sid)
+                if key in seen_ids:
+                    continue
+                seen_ids.add(key)
+            merged.append(row)
+
+    _extend(
+        _paginate(
+            client.api.scores.get_many,
+            experiment_id=experiment_id,
+            fields="details,subject",
+        )
     )
+    if trace_ids:
+        for tid in sorted({str(t) for t in trace_ids if t}):
+            _extend(
+                _paginate(
+                    client.api.scores.get_many,
+                    trace_id=tid,
+                    fields="details,subject",
+                )
+            )
+    return merged
 
 
 def _has_all_judge_scores(
@@ -222,9 +257,11 @@ def wait_for_judge_scores(
         all_ready = True
         for exp in experiments:
             exp_id = str(_field(exp, "id"))
-            fetched = fetch_experiment_scores(client, experiment_id=exp_id)
-            scores_by_exp[exp_id] = fetched
             expected_traces = expected_items_by_exp.get(exp_id, set())
+            fetched = fetch_experiment_scores(
+                client, experiment_id=exp_id, trace_ids=expected_traces or None
+            )
+            scores_by_exp[exp_id] = fetched
             if expected_traces and not _has_all_judge_scores(fetched, expected_traces):
                 all_ready = False
         if all_ready:
