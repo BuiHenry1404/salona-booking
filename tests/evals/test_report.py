@@ -413,3 +413,81 @@ def test_cli_validate_and_report_and_calibrate_and_local_trials(monkeypatch, cap
     rc_cal = cli.main(["calibrate", "--run-name", "cal-test", "--wait", "--timeout", "1"])
     assert rc_cal == 0
     assert "PASS" in capsys.readouterr().out
+
+
+def test_aggregate_trials_fails_on_partial_empty_or_duplicate_trials():
+    from evals.report import aggregate_trials, format_trial_report
+
+    def _ok_scores(tr):
+        return [
+            SimpleNamespace(trace_id=tr, name="code_passed", value=1, comment=""),
+            SimpleNamespace(trace_id=tr, name="trajectory_ok", value=1, comment=""),
+            SimpleNamespace(trace_id=tr, name="judge_no_false_completion", value=1, comment=""),
+            SimpleNamespace(trace_id=tr, name="judge_factual_grounding", value=1, comment=""),
+            SimpleNamespace(trace_id=tr, name="judge_answers_user", value=1.0, comment=""),
+            SimpleNamespace(trace_id=tr, name="judge_vietnamese_ux", value=4.0, comment=""),
+        ]
+
+    # Partial trial: e2 crashed before s1 completed
+    partial_items = {
+        "e1": [
+            SimpleNamespace(dataset_item_id="salon-booking--s1", trace_id="tr-s1-1"),
+            SimpleNamespace(dataset_item_id="salon-booking--s2", trace_id="tr-s2-1"),
+        ],
+        "e2": [
+            SimpleNamespace(dataset_item_id="salon-booking--s2", trace_id="tr-s2-2"),
+        ],
+        "e3": [
+            SimpleNamespace(dataset_item_id="salon-booking--s1", trace_id="tr-s1-3"),
+            SimpleNamespace(dataset_item_id="salon-booking--s2", trace_id="tr-s2-3"),
+        ],
+    }
+    partial_scores = {
+        "e1": _ok_scores("tr-s1-1") + _ok_scores("tr-s2-1"),
+        "e2": _ok_scores("tr-s2-2"),
+        "e3": _ok_scores("tr-s1-3") + _ok_scores("tr-s2-3"),
+    }
+    partial = aggregate_trials(partial_items, partial_scores, dataset="salon-booking")
+    assert not partial.all_passed
+    assert partial.pass_at_1 == round(5 / 6, 3)
+    assert partial.pass_pow_k == 0.5
+    s1 = next(s for s in partial.per_scenario if s.scenario_id == "s1")
+    assert not s1.all_passed
+    assert s1.trials_run == 3 and s1.trials_passed == 2
+    assert "missing trial item" in format_trial_report(partial)
+
+    # Empty trial: e3 returned zero items
+    empty_trial_items = {
+        "e1": [SimpleNamespace(dataset_item_id="salon-booking--s1", trace_id="tr-s1-1")],
+        "e2": [SimpleNamespace(dataset_item_id="salon-booking--s1", trace_id="tr-s1-2")],
+        "e3": [],
+    }
+    empty_trial_scores = {
+        "e1": _ok_scores("tr-s1-1"),
+        "e2": _ok_scores("tr-s1-2"),
+        "e3": [],
+    }
+    empty_trial = aggregate_trials(empty_trial_items, empty_trial_scores, dataset="salon-booking")
+    assert not empty_trial.all_passed
+    assert empty_trial.pass_at_1 == round(2 / 3, 3)
+    assert empty_trial.pass_pow_k == 0.0
+    assert empty_trial.per_scenario[0].trials_run == 3
+    assert empty_trial.per_scenario[0].trials_passed == 2
+    assert "missing trial item" in format_trial_report(empty_trial)
+
+    # Duplicate scenario in same experiment must not pass either
+    dup_items = {
+        "e1": [
+            SimpleNamespace(dataset_item_id="salon-booking--s1", trace_id="tr-1a"),
+            SimpleNamespace(dataset_item_id="salon-booking--s1", trace_id="tr-1b"),
+        ],
+        "e2": [SimpleNamespace(dataset_item_id="salon-booking--s1", trace_id="tr-2")],
+    }
+    dup_scores = {
+        "e1": _ok_scores("tr-1a") + _ok_scores("tr-1b"),
+        "e2": _ok_scores("tr-2"),
+    }
+    dup = aggregate_trials(dup_items, dup_scores, dataset="salon-booking")
+    assert not dup.all_passed
+    assert dup.pass_pow_k == 0.0
+

@@ -290,6 +290,8 @@ def aggregate_trials(
 ) -> TrialReport:
     """Aggregate local code/trajectory and Langfuse Managed Judge scores across trials."""
     outcomes_by_scenario: dict[str, list[TrialOutcome]] = defaultdict(list)
+    seen_by_exp: dict[str, set[str]] = {exp_id: set() for exp_id in items_by_exp}
+    all_scenarios: set[str] = set()
     axis_passed_counts: dict[str, int] = {axis: 0 for axis in ALL_REPORT_AXES}
     numeric_values: dict[str, list[float]] = {axis: [] for axis in NUMERIC_JUDGE_AXES}
     missing_judge_items: list[str] = []
@@ -302,6 +304,8 @@ def aggregate_trials(
         for item in items:
             raw_item_id = _item_dataset_item_id(item)
             sid = _scenario_id(raw_item_id, dataset)
+            seen_by_exp[exp_id].add(sid)
+            all_scenarios.add(sid)
             trace_id = str(_field(item, "trace_id") or "")
             trace_scores = by_trace.get(trace_id, {})
 
@@ -392,12 +396,37 @@ def aggregate_trials(
             outcomes_by_scenario[sid].append(outcome)
             total_outcomes += 1
 
+    expected_trials = len(items_by_exp)
+    empty_exps = [exp_id for exp_id, seen in seen_by_exp.items() if not seen]
+    for sid in sorted(all_scenarios):
+        for exp_id in items_by_exp:
+            if sid not in seen_by_exp[exp_id]:
+                outcomes_by_scenario[sid].append(
+                    TrialOutcome(
+                        experiment_id=exp_id,
+                        trace_id="",
+                        passed=False,
+                        code_passed=False,
+                        trajectory_ok=False,
+                        missing_scores=(),
+                        scores={axis: None for axis in ALL_REPORT_AXES},
+                        failure_reasons=["missing trial item (incomplete/crashed experiment)"],
+                    )
+                )
+                total_outcomes += 1
+
     per_scenario: list[ScenarioTrialSummary] = []
     for sid in sorted(outcomes_by_scenario):
         outs = outcomes_by_scenario[sid]
         trials_passed = sum(1 for o in outs if o.passed)
         trials_run = len(outs)
-        scenario_ok = trials_run > 0 and trials_passed == trials_run
+        distinct_exps = {o.experiment_id for o in outs}
+        has_all_trials = (
+            expected_trials > 0
+            and trials_run == expected_trials
+            and len(distinct_exps) == expected_trials
+        )
+        scenario_ok = has_all_trials and trials_passed == trials_run
         per_scenario.append(
             ScenarioTrialSummary(
                 scenario_id=sid,
@@ -424,7 +453,9 @@ def aggregate_trials(
         for axis, vals in numeric_values.items()
     }
     all_passed = (
-        total_outcomes > 0
+        expected_trials > 0
+        and not empty_exps
+        and total_outcomes > 0
         and not missing_judge_items
         and all(s.all_passed for s in per_scenario)
     )
