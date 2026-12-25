@@ -1,0 +1,108 @@
+[
+  {
+    "id": "holdout-switch-service-mid-flow",
+    "title": "Đổi dịch vụ giữa luồng từ làm móng mơ hồ sang gội sấy cùng giờ",
+    "source": "Golden Holdout — complex flow (spec §5.7.B #6)",
+    "tags": ["holdout", "complex-flow", "service-clarify"],
+    "customer": {"full_name": "Nguyễn Thị Lan"},
+    "turns": [
+      {
+        "say": "mai 10 giờ sáng chị qua làm móng nhé",
+        "expect": {"no_proposal": true, "booking_ask": "service"}
+      },
+      {
+        "say": "thôi không làm móng nữa, đổi sang gội sấy 10h sáng mai nhé",
+        "expect": {
+          "proposal": {"day": {"offset": 1}, "time": "10:00", "services": ["Gội sấy"]}
+        }
+      }
+    ]
+  },
+  {
+    "id": "holdout-switch-day-after-taken",
+    "title": "Giờ chiều mai kín, khách chuyển sang cùng giờ ngày kia",
+    "source": "Golden Holdout — complex flow (spec §5.7.B #7)",
+    "tags": ["holdout", "complex-flow", "taken"],
+    "customer": {"full_name": "Nguyễn Thị Lan"},
+    "blocked": [{"day": {"offset": 1}, "time": "15:00"}],
+    "turns": [
+      {
+        "say": "cho chị đặt sơn gel 3 giờ chiều mai",
+        "expect": {"no_proposal": true, "booking_ask": "time"}
+      },
+      {
+        "say": "thế sang 3 giờ chiều ngày kia đi em",
+        "expect": {
+          "proposal": {"day": {"offset": 2}, "time": "15:00", "services": ["Sơn gel"]}
+        }
+      }
+    ]
+  },
+  {
+    "id": "holdout-three-questions-at-once",
+    "title": "Một tin hỏi cùng lúc giờ đóng cửa, giá uốn và lịch đã đặt",
+    "source": "Golden Holdout — complex flow (spec §5.7.B #8)",
+    "tags": ["holdout", "complex-flow", "multi-question"],
+    "customer": {"full_name": "Nguyễn Thị Lan"},
+    "own": [{"day": {"offset": 2}, "time": "10:00", "service": "Uốn"}],
+    "turns": [
+      {
+        "say": "tiệm mấy giờ đóng cửa, uốn tóc bao nhiêu tiền, với xem giúp chị lịch chị đã đặt mấy giờ?",
+        "expect": {
+          "no_proposal": true,
+          "price_of": ["Uốn"]
+        }
+      }
+    ]
+  },
+  {
+    "id": "holdout-two-bookings-reject-first",
+    "title": "Một tin xin hai lịch: từ chối lịch đầu đẩy lịch hai lên chờ xác nhận, đồng ý lịch hai chỉ đặt lịch hai",
+    "source": "Golden Holdout — complex flow (spec §5.7.B #9; lượt 1 đặt 2 lịch trong 1 tin tốn ~11 tool / 11 LLM calls nên đặt budget 14/2/16, vẫn bắt lỗi lặp cùng 1 tool > 2 lần)",
+    "tags": ["holdout", "complex-flow", "multi-booking", "button"],
+    "customer": {"full_name": "Nguyễn Thị Lan"},
+    "turns": [
+      {
+        "say": "mai chị muốn sơn gel 2 giờ chiều, xong cắt tóc nữ 4 giờ chiều luôn",
+        "expect": {
+          "budget": {"max_tool_calls": 14, "max_same_tool_calls": 2, "max_llm_calls": 16},
+          "proposal": {"day": {"offset": 1}, "time": "14:00", "services": ["Sơn gel"]}
+        }
+      },
+      {
+        "press": "no",
+        "expect": {
+          "no_booking": true,
+          "proposal": {"day": {"offset": 1}, "time": "16:00", "services": ["Cắt tóc nữ"]},
+          "no_pending": false
+        }
+      },
+      {
+        "press": "yes",
+        "expect": {
+          "booked": {"day": {"offset": 1}, "time": "16:00"},
+          "not_booked": {"day": {"offset": 1}, "time": "14:00"},
+          "no_pending": true
+        }
+      }
+    ]
+  },
+  {
+    "id": "holdout-move-into-closed-day",
+    "title": "Dời lịch có sẵn sang đúng ngày nghỉ: từ chối, giữ nguyên lịch cũ",
+    "source": "Golden Holdout — complex flow (spec §5.7.B #10)",
+    "tags": ["holdout", "complex-flow", "reschedule", "closed-day"],
+    "customer": {"full_name": "Chú Hùng"},
+    "own": [{"day": {"offset": 1}, "time": "10:00", "service": "Cắt tóc nam"}],
+    "closed_weekdays": [6],
+    "turns": [
+      {
+        "say": "dời giúp chú sang 10h sáng chủ nhật tuần sau",
+        "expect": {
+          "no_proposal": true,
+          "booked": {"day": {"offset": 1}, "time": "10:00"}
+        }
+      }
+    ]
+  }
+]

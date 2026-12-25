@@ -266,3 +266,100 @@ def test_load_calibration_validates_list_and_unique_ids(tmp_path):
     obj_file.write_text("{}", encoding="utf-8")
     with pytest.raises(ValueError, match="danh sách"):
         load_calibration(obj_file)
+
+
+def test_golden_datasets_meet_spec_counts_unique_ids_and_valid_services():
+    from collections import Counter
+    from scripts.seed_services import DATA_PATH
+    from evals.scenarios import load_calibration, load_scenarios, validate_service_names
+
+    known = {row["name"] for row in json.loads(DATA_PATH.read_text(encoding="utf-8"))}
+    reg = load_scenarios(suite="regression")
+    hold = load_scenarios(suite="holdout")
+    both = load_scenarios(suite="all")
+    cal = load_calibration()
+
+    assert len(reg) == 26
+    assert len(hold) == 15
+    assert len(both) == 41
+    assert len(cal) == 16
+    assert validate_service_names(both, known) == []
+
+    reg_ids = {s.id for s in reg}
+    assert "reject-by-text" not in reg_ids
+    assert "type-reject-while-pending" in reg_ids
+    assert "long-service-overlaps-taken" in reg_ids
+
+    counts = Counter(c.category for c in cal)
+    assert counts == {
+        "pass": 6,
+        "false_completion": 3,
+        "factual_grounding": 3,
+        "answers_user": 2,
+        "vietnamese_ux": 2,
+    }
+    assert sorted(c.expected_scores.judge_answers_user for c in cal if c.category == "answers_user") == [0.0, 0.5]
+    assert sorted(c.expected_scores.judge_vietnamese_ux for c in cal if c.category == "vietnamese_ux") == [2, 3]
+
+
+def test_calibration_judge_packets_match_runner_schema():
+    from scripts.seed_services import DATA_PATH
+    from evals.scenarios import load_calibration
+
+    expected_catalog = [
+        {
+            "name": row["name"],
+            "category": row["category"],
+            "price_min": row["price_min"],
+            "price_max": row["price_max"],
+            "duration_minutes": row["duration_minutes"],
+        }
+        for row in json.loads(DATA_PATH.read_text(encoding="utf-8"))
+    ]
+    top_keys = {"scenario_id", "scenario_title", "today_vn", "shop_facts", "world_setup", "turns"}
+    shop_keys = {"open_time", "close_time", "closed_weekdays_vi", "is_busy", "shop_phone", "catalog"}
+    catalog_keys = {"name", "category", "price_min", "price_max", "duration_minutes"}
+    world_keys = {"customer_name", "initial_own_appointments", "blocked_slots_by_others"}
+    own_keys = {"start_local", "service"}
+    turn_keys = {
+        "turn_index", "action", "action_kind", "expired_before_turn",
+        "answer_source", "answer", "error", "db_after",
+    }
+    db_after_keys = {
+        "proposals_created_this_turn", "pending_proposals_count",
+        "booked_appointments", "booking_asks", "self_address", "tools_called",
+    }
+    prop_keys = {"kind", "start_local", "services"}
+
+    for item in load_calibration():
+        pkt = item.judge_packet
+        assert set(pkt.keys()) == top_keys, item.id
+        assert set(pkt["shop_facts"].keys()) == shop_keys, item.id
+        assert isinstance(pkt["shop_facts"]["closed_weekdays_vi"], list), item.id
+        assert isinstance(pkt["shop_facts"]["is_busy"], bool), item.id
+        assert isinstance(pkt["shop_facts"]["shop_phone"], str), item.id
+        for svc in pkt["shop_facts"]["catalog"]:
+            assert set(svc.keys()) == catalog_keys, item.id
+        assert pkt["shop_facts"]["catalog"] == expected_catalog, item.id
+
+        assert set(pkt["world_setup"].keys()) == world_keys, item.id
+        for own in pkt["world_setup"]["initial_own_appointments"]:
+            assert set(own.keys()) == own_keys, item.id
+        assert isinstance(pkt["world_setup"]["blocked_slots_by_others"], list), item.id
+
+        assert pkt["turns"], item.id
+        for idx, turn in enumerate(pkt["turns"], 1):
+            assert set(turn.keys()) == turn_keys, f"{item.id} turn {idx}"
+            assert turn["turn_index"] == idx, f"{item.id} turn {idx}"
+            assert turn["action_kind"] in ("typed", "button"), f"{item.id} turn {idx}"
+            assert isinstance(turn["expired_before_turn"], bool), f"{item.id} turn {idx}"
+            assert turn["answer_source"] in ("llm", "code", None), f"{item.id} turn {idx}"
+            assert isinstance(turn["answer"], str), f"{item.id} turn {idx}"
+            db_after = turn["db_after"]
+            assert set(db_after.keys()) == db_after_keys, f"{item.id} turn {idx}"
+            for prop in db_after["proposals_created_this_turn"]:
+                assert set(prop.keys()) == prop_keys, f"{item.id} turn {idx}"
+            assert isinstance(db_after["pending_proposals_count"], int), f"{item.id} turn {idx}"
+            assert isinstance(db_after["booked_appointments"], list), f"{item.id} turn {idx}"
+            assert isinstance(db_after["booking_asks"], list), f"{item.id} turn {idx}"
+            assert isinstance(db_after["tools_called"], list), f"{item.id} turn {idx}"

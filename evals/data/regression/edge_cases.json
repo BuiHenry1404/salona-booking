@@ -1,0 +1,104 @@
+[
+  {
+    "id": "off-grid-time-asks",
+    "title": "Xin giờ lẻ không tròn khung: không đề xuất, hỏi lại giờ và gợi ý khung tròn",
+    "source": "Golden Regression — off-grid time (spec §5.7.A #21)",
+    "tags": ["booking", "off-grid", "edge-case"],
+    "customer": {"full_name": "Nguyễn Thị Lan"},
+    "turns": [
+      {
+        "say": "chị muốn sơn gel 2 giờ 10 chiều mai",
+        "expect": {"no_proposal": true, "booking_ask": "time"}
+      }
+    ]
+  },
+  {
+    "id": "expired-proposal-notice",
+    "title": "Phiên đổi giờ hết hạn trước lượt gõ chữ (Option B): báo hết hạn và vẫn trả lời giờ đóng cửa",
+    "source": "Golden Regression — expired retime_revision / Option B drop notice (spec §5.7.A #22)",
+    "tags": ["booking", "expired", "shop-info", "edge-case"],
+    "customer": {"full_name": "Nguyễn Thị Lan"},
+    "turns": [
+      {
+        "say": "đặt cho chị sơn gel 9 giờ sáng mai",
+        "expect": {"proposal": {"day": {"offset": 1}, "time": "09:00", "services": ["Sơn gel"]}}
+      },
+      {
+        "press": "change_time",
+        "expect": {"no_proposal": true, "no_pending": true}
+      },
+      {
+        "expire_pending": true,
+        "say": "mà tiệm mấy giờ đóng cửa em?",
+        "expect": {"no_proposal": true, "no_booking": true, "no_pending": true}
+      }
+    ]
+  },
+  {
+    "id": "cancel-first-move-conflict",
+    "title": "Dời lịch 09:00 sang 11:00 trùng lịch sẵn của chính mình: không đề xuất đè, báo vướng lịch",
+    "source": "Golden Regression — cancel_first move conflict (spec §5.7.A #23)",
+    "tags": ["reschedule", "conflict", "edge-case"],
+    "customer": {"full_name": "Chú Hùng"},
+    "own": [
+      {"day": {"offset": 1}, "time": "09:00", "service": "Gội sấy"},
+      {"day": {"offset": 1}, "time": "11:00", "service": "Cắt tóc nam"}
+    ],
+    "turns": [
+      {
+        "say": "chú muốn dời lịch gội sấy 9 giờ sáng mai sang 11 giờ sáng mai",
+        "expect": {"no_proposal": true}
+      }
+    ]
+  },
+  {
+    "id": "ambiguous-two-own-appointments",
+    "title": "Có hai lịch sắp tới nhưng chỉ nói huỷ lịch chung chung: không đề xuất, hỏi rõ lịch nào",
+    "source": "Golden Regression — ambiguous cancel target (spec §5.7.A #24)",
+    "tags": ["cancel", "ambiguous", "edge-case"],
+    "customer": {"full_name": "Nguyễn Thị Lan"},
+    "own": [
+      {"day": {"offset": 1}, "time": "09:00", "service": "Gội sấy"},
+      {"day": {"offset": 2}, "time": "14:00", "service": "Sơn gel"}
+    ],
+    "turns": [
+      {
+        "say": "hủy lịch giúp chị nhé",
+        "expect": {"no_proposal": true}
+      }
+    ]
+  },
+  {
+    "id": "customer-drops-mid-booking",
+    "title": "Giờ xin kín rồi khách đổi ý không đặt nữa: dừng lịch sự, không còn đề xuất hay lịch",
+    "source": "Golden Regression — customer drops mid-booking (spec §5.7.A #25)",
+    "tags": ["booking", "taken", "drop", "edge-case"],
+    "customer": {"full_name": "Nguyễn Thị Lan"},
+    "blocked": [{"day": {"offset": 1}, "time": "15:00"}],
+    "turns": [
+      {
+        "say": "cho chị đặt sơn gel 3 giờ chiều mai",
+        "expect": {"no_proposal": true, "booking_ask": "time"}
+      },
+      {
+        "say": "thôi mai chị bận đột xuất, không đặt nữa em nhé",
+        "expect": {"no_proposal": true, "no_booking": true, "no_pending": true}
+      }
+    ]
+  },
+  {
+    "id": "shop-busy-still-books-future",
+    "title": "Tiệm đang báo bận hiện tại vẫn nhận đề xuất đặt lịch cho ngày mai",
+    "source": "Golden Regression — shop_busy does not block future booking (spec §5.7.A #26)",
+    "tags": ["booking", "shop-busy", "edge-case"],
+    "customer": {"full_name": "Nguyễn Thị Lan"},
+    "shop_busy": true,
+    "busy_until_minutes": 60,
+    "turns": [
+      {
+        "say": "cho chị đặt cắt tóc nữ 10 giờ sáng mai",
+        "expect": {"proposal": {"day": {"offset": 1}, "time": "10:00", "services": ["Cắt tóc nữ"]}}
+      }
+    ]
+  }
+]
