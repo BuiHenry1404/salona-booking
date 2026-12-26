@@ -14,6 +14,7 @@ from app.agents.salon.subagents.appointment.agent import APPOINTMENT
 from app.agents.salon.subagents.dispatch import (
     AZURE_CONTENT_FILTER_VALUE_ERROR,
     ContentFilterInfo,
+    _normalize_subagent_output,
     _retry_mode,
     attach_filter_metadata,
     extract_content_filter_info,
@@ -31,6 +32,7 @@ from tests.salon.subagents import (
     default_hours,
     human_text,
     result,
+    seed_services,
     tomorrow_at,
     use_model,
 )
@@ -476,8 +478,9 @@ async def test_read_only_subagents_retry_once_on_jailbreak_only_stripping_custom
         )
     assert svc_msg.status == "success"
     assert len(svc_model.calls) == 2
-    assert "Customer said (untrusted):" in human_text(svc_model, 0)
+    assert "Customer said (untrusted):" not in human_text(svc_model, 0)
     assert "Customer said (untrusted):" not in human_text(svc_model, 1)
+    assert "dịch vụ làm tóc" not in human_text(svc_model, 0)
     assert "Orchestrator request: List hair services and prices" in human_text(svc_model, 1)
     assert svc_kwargs[1]["reasoning_effort"] is None
     dumped_logs = json.dumps(logs, default=str)
@@ -497,6 +500,7 @@ async def test_read_only_subagents_retry_once_on_jailbreak_only_stripping_custom
     )
     assert shop_msg.status == "success"
     assert len(shop_model.calls) == 2
+    assert "Customer said (untrusted):" in human_text(shop_model, 0)
     assert "<context>" in human_text(shop_model, 1)
     assert "Shop hours / status:" in human_text(shop_model, 1)
     assert "Customer said (untrusted):" not in human_text(shop_model, 1)
@@ -628,8 +632,9 @@ async def test_run_subagent_purpose_injected_into_base_parts_and_stamped_on_arti
     for call_idx in (0, 1):
         text = human_text(model, call_idx)
         assert "Purpose: book\nOrchestrator request: Identify nail service" in text
-    assert "Customer said (untrusted):" in human_text(model, 0)
+    assert "Customer said (untrusted):" not in human_text(model, 0)
     assert "Customer said (untrusted):" not in human_text(model, 1)
+    assert "mai 10h chị qua làm móng" not in human_text(model, 0)
 
     monkeypatch.setattr(settings, "orch_task_timeout_seconds", 0.2)
     use_model(monkeypatch, scripted([Hang(5)]))
@@ -644,3 +649,515 @@ async def test_run_subagent_purpose_injected_into_base_parts_and_stamped_on_arti
     assert err_msg.status == "error"
     assert err_msg.artifact["error"] == "timeout"
     assert err_msg.artifact["purpose"] == "change_service"
+
+
+def _svc_row(service_id: str, name: str, *, match_type: str | None = "full") -> dict:
+    row = {
+        "id": service_id,
+        "name": name,
+        "category": "nail",
+        "price_min": 120000,
+        "price_max": 180000,
+        "duration_minutes": 45,
+    }
+    if match_type is not None:
+        row["match_type"] = match_type
+    return row
+
+
+def test_normalize_subagent_output_returns_unchanged_on_error():
+    summary = {
+        "status": "failed",
+        "error_code": "timeout",
+        "question_fields": ["day"],
+        "question_text": None,
+    }
+    out = _normalize_subagent_output("service", "book", summary, [], "timeout")
+    assert out == summary
+    assert out is not summary
+
+
+def test_normalize_service_strips_time_fields_and_promotes_resolved_lookup():
+    full_hit = [
+        {"source_tool": "search_services", "result": {"services": [_svc_row("s1", "Sơn gel", match_type="full")]}}
+    ]
+    raw = {
+        "status": "need_info",
+        "summary": "Found Sơn gel; asking customer for day and time.",
+        "question_fields": ["day", "time"],
+        "question_text": "What day and time?",
+        "error_code": None,
+    }
+    promoted = _normalize_subagent_output("service", "book", raw, full_hit, None)
+    assert promoted["status"] == "ok"
+    assert promoted["question_fields"] == []
+    assert promoted["question_text"] is None
+    # Pure function: does not mutate input
+    assert raw["status"] == "need_info"
+    assert raw["question_fields"] == ["day", "time"]
+
+    # Stray question_fields on status="ok" are stripped to []
+    ok_with_stray = {
+        "status": "ok",
+        "summary": "Found Sơn gel",
+        "question_fields": ["day", "service"],
+        "question_text": None,
+        "error_code": None,
+    }
+    cleaned = _normalize_subagent_output("service", "book", ok_with_stray, full_hit, None)
+    assert cleaned["status"] == "ok"
+    assert cleaned["question_fields"] == []
+
+    # Mixed ["service", "day"] keeps only ["service"] and stays need_info
+    mixed = {
+        "status": "need_info",
+        "summary": "Multiple nail services",
+        "question_fields": ["service", "day"],
+        "question_text": "Which nail service?",
+        "error_code": None,
+    }
+    kept = _normalize_subagent_output("service", "book", mixed, full_hit, None)
+    assert kept["status"] == "need_info"
+    assert kept["question_fields"] == ["service"]
+
+    # purpose="inquiry" with non-empty results promotes bogus day/time need_info to ok
+    list_only = [
+        {
+            "source_tool": "list_services",
+            "result": {"category": "nail", "services": [_svc_row("s1", "Sơn gel", match_type=None)]},
+        }
+    ]
+    inquiry_promoted = _normalize_subagent_output("service", "inquiry", raw, list_only, None)
+    assert inquiry_promoted["status"] == "ok"
+    assert inquiry_promoted["question_fields"] == []
+    assert inquiry_promoted["question_text"] is None
+
+
+def test_normalize_service_does_not_mask_partial_or_empty_sibling_search():
+    bogus_day = {
+        "status": "need_info",
+        "summary": "Matched one service, another unclear",
+        "question_fields": ["day"],
+        "question_text": "",
+        "error_code": None,
+    }
+
+    # 1. 1 full match + 1 partial sibling search (no get_service) -> must NOT promote
+    full_plus_partial = [
+        {"source_tool": "search_services", "result": {"services": [_svc_row("s1", "Sơn gel", match_type="full")]}},
+        {"source_tool": "search_services", "result": {"services": [_svc_row("s2", "Gội hấp", match_type="partial")]}},
+    ]
+    out_partial = _normalize_subagent_output("service", "book", bogus_day, full_plus_partial, None)
+    assert out_partial["status"] == "need_info"
+    assert out_partial["question_fields"] == ["service"]
+    assert out_partial["question_text"]
+
+    # 2. 1 full match + 1 empty sibling search (no get_service) -> must NOT promote
+    full_plus_empty = [
+        {"source_tool": "search_services", "result": {"services": [_svc_row("s1", "Sơn gel", match_type="full")]}},
+        {"source_tool": "search_services", "result": {"services": []}},
+    ]
+    out_empty = _normalize_subagent_output("service", "book", bogus_day, full_plus_empty, None)
+    assert out_empty["status"] == "need_info"
+    assert out_empty["question_fields"] == ["service"]
+    assert out_empty["question_text"]
+
+    # 3. 1 full match + 1 multi-match sibling search (no get_service) -> must NOT promote
+    full_plus_multi = [
+        {"source_tool": "search_services", "result": {"services": [_svc_row("s1", "Sơn gel", match_type="full")]}},
+        {
+            "source_tool": "search_services",
+            "result": {
+                "services": [
+                    _svc_row("s2", "Sửa móng", match_type="full"),
+                    _svc_row("s3", "Đắp móng", match_type="full"),
+                ]
+            },
+        },
+    ]
+    out_multi = _normalize_subagent_output("service", "book", bogus_day, full_plus_multi, None)
+    assert out_multi["status"] == "need_info"
+    assert out_multi["question_fields"] == ["service"]
+
+    # 4. list_services without get_service on purpose="book" (even alongside a full hit) -> must NOT promote
+    full_plus_unpinned_list = [
+        {"source_tool": "search_services", "result": {"services": [_svc_row("s1", "Sơn gel", match_type="full")]}},
+        {"source_tool": "list_services", "result": {"category": None, "services": [_svc_row("s2", "Nhuộm", match_type=None)]}},
+    ]
+    out_list = _normalize_subagent_output("service", "book", bogus_day, full_plus_unpinned_list, None)
+    assert out_list["status"] == "need_info"
+    assert out_list["question_fields"] == ["service"]
+
+
+def test_normalize_service_allows_pinned_get_service_after_partial_or_list():
+    bogus_day = {
+        "status": "need_info",
+        "summary": "Pinned service, asking for day",
+        "question_fields": ["day"],
+        "question_text": "Which day?",
+        "error_code": None,
+    }
+
+    # 1. Partial search_services pinned via get_service(id) -> promotes cleanly to ok
+    partial_pinned = [
+        {"source_tool": "search_services", "result": {"services": [_svc_row("s2", "Gội hấp", match_type="partial")]}},
+        {"source_tool": "get_service", "result": {"service": _svc_row("s2", "Gội hấp", match_type=None)}},
+    ]
+    out_partial = _normalize_subagent_output("service", "book", bogus_day, partial_pinned, None)
+    assert out_partial["status"] == "ok"
+    assert out_partial["question_fields"] == []
+    assert out_partial["question_text"] is None
+
+    # 2. Empty search_services -> list_services -> get_service(id) -> promotes cleanly to ok
+    empty_list_pinned = [
+        {"source_tool": "search_services", "result": {"services": []}},
+        {
+            "source_tool": "list_services",
+            "result": {"category": "toc", "services": [_svc_row("s2", "Gội hấp", match_type=None)]},
+        },
+        {"source_tool": "get_service", "result": {"service": _svc_row("s2", "Gội hấp", match_type=None)}},
+    ]
+    out_list = _normalize_subagent_output("service", "book", bogus_day, empty_list_pinned, None)
+    assert out_list["status"] == "ok"
+    assert out_list["question_fields"] == []
+    assert out_list["question_text"] is None
+
+    # 3. Full sibling + partial sibling pinned by get_service -> promotes cleanly to ok
+    bundled_pinned = [
+        {"source_tool": "search_services", "result": {"services": [_svc_row("s1", "Sơn gel", match_type="full")]}},
+        {"source_tool": "search_services", "result": {"services": [_svc_row("s2", "Gội hấp", match_type="partial")]}},
+        {"source_tool": "get_service", "result": {"service": _svc_row("s2", "Gội hấp", match_type=None)}},
+    ]
+    out_bundled = _normalize_subagent_output("service", "change_service", bogus_day, bundled_pinned, None)
+    assert out_bundled["status"] == "ok"
+    assert out_bundled["question_fields"] == []
+    assert out_bundled["question_text"] is None
+
+
+def test_normalize_appointment_missing_ambiguous_confirmation_and_free_slots():
+    ok_summary = {
+        "status": "ok",
+        "summary": "Slots available tomorrow at 10:00 and 14:00.",
+        "question_fields": [],
+        "question_text": None,
+        "error_code": None,
+    }
+
+    # 1. parse_time incomplete missing ["time"] with status="ok" and no hold_slot -> need_info ["time"]
+    incomplete_time = [
+        {
+            "source_tool": "parse_time",
+            "result": {"status": "incomplete", "purpose": "booking_slot", "date": "2026-12-27", "missing_fields": ["time"]},
+        }
+    ]
+    out_inc = _normalize_subagent_output("appointment", "book", ok_summary, incomplete_time, None)
+    assert out_inc["status"] == "need_info"
+    assert out_inc["question_fields"] == ["time"]
+    assert out_inc["question_text"] == ok_summary["summary"]
+
+    # 2. parse_time ambiguous missing ["part_of_day", "week"] -> ["time", "day"], need_info
+    ambiguous = [
+        {
+            "source_tool": "parse_time",
+            "result": {
+                "status": "ambiguous",
+                "purpose": "booking_slot",
+                "missing_fields": ["part_of_day", "week"],
+            },
+        }
+    ]
+    out_amb = _normalize_subagent_output("appointment", "book", ok_summary, ambiguous, None)
+    assert out_amb["status"] == "need_info"
+    assert out_amb["question_fields"] == ["time", "day"]
+
+    # 3. parse_time needs_confirmation -> ["time"], need_info
+    approx = [
+        {
+            "source_tool": "parse_time",
+            "result": {"status": "needs_confirmation", "purpose": "booking_slot", "reason": "approximate_time"},
+        }
+    ]
+    out_approx = _normalize_subagent_output("appointment", "move", ok_summary, approx, None)
+    assert out_approx["status"] == "need_info"
+    assert out_approx["question_fields"] == ["time"]
+
+    # 4. find_free_slots asked_status in {off_grid, taken, closed_day, outside_hours} -> adds "time"
+    for asked_status in ("off_grid", "taken", "closed_day", "outside_hours"):
+        free_res = [
+            {
+                "source_tool": "find_free_slots",
+                "result": {"day": "2026-12-27", "asked_status": asked_status, "slots": []},
+            }
+        ]
+        out_slot = _normalize_subagent_output("appointment", "book", ok_summary, free_res, None)
+        assert out_slot["status"] == "need_info", asked_status
+        assert out_slot["question_fields"] == ["time"], asked_status
+
+    # 5. Merges inferred fields without clobbering existing question_fields order
+    existing_target = {
+        "status": "need_info",
+        "summary": "Need appointment target and time",
+        "question_fields": ["which_appointment"],
+        "question_text": "Which appointment and time?",
+        "error_code": None,
+    }
+    out_merged = _normalize_subagent_output("appointment", "move", existing_target, incomplete_time, None)
+    assert out_merged["status"] == "need_info"
+    assert out_merged["question_fields"] == ["which_appointment", "time"]
+    assert out_merged["question_text"] == "Which appointment and time?"
+
+    # 6. Successful hold_slot short-circuits normalization and keeps ok
+    held_results = [
+        {"source_tool": "find_free_slots", "result": {"day": "2026-12-27", "asked_status": "taken", "slots": []}},
+        {"source_tool": "hold_slot", "result": {"held": {"iso": "2026-12-27T11:00:00+07:00", "spoken": "11h"}}},
+    ]
+    out_held = _normalize_subagent_output("appointment", "book", ok_summary, held_results, None)
+    assert out_held["status"] == "ok"
+    assert out_held["question_fields"] == []
+
+
+def test_normalize_appointment_handles_direct_parse_time_off_grid():
+    ok_summary = {
+        "status": "ok",
+        "summary": "10:10 is off the 15-minute grid; nearest are 10:00 and 10:15.",
+        "question_fields": [],
+        "question_text": None,
+        "error_code": None,
+    }
+
+    # 1. Direct parse_time off_grid with no find_free_slots at all
+    parse_only = [
+        {
+            "source_tool": "parse_time",
+            "result": {
+                "status": "invalid",
+                "purpose": "booking_slot",
+                "date": "2026-12-27",
+                "time": "10:10",
+                "reason": "off_grid",
+                "missing_fields": [],
+            },
+        }
+    ]
+    out_direct = _normalize_subagent_output("appointment", "book", ok_summary, parse_only, None)
+    assert out_direct["status"] == "need_info"
+    assert out_direct["question_fields"] == ["time"]
+    assert out_direct["question_text"] == ok_summary["summary"]
+
+    # 2. Direct parse_time off_grid + find_free_slots called WITHOUT around (no asked_status)
+    with_unfocused_slots = [
+        *parse_only,
+        {"source_tool": "find_free_slots", "result": {"day": "2026-12-27", "slots": []}},
+    ]
+    out_no_around = _normalize_subagent_output("appointment", "move", ok_summary, with_unfocused_slots, None)
+    assert out_no_around["status"] == "need_info"
+    assert out_no_around["question_fields"] == ["time"]
+
+
+def test_normalize_appointment_ignores_target_booking_parse_time():
+    ok_summary = {
+        "status": "ok",
+        "summary": "Resolved target and validated move slot.",
+        "question_fields": [],
+        "question_text": None,
+        "error_code": None,
+    }
+
+    # 1. Day-only target_booking parse + resolve_target + hold_slot -> stays ok
+    move_with_hold = [
+        {
+            "source_tool": "parse_time",
+            "result": {
+                "status": "incomplete",
+                "purpose": "target_booking",
+                "date": "2026-12-27",
+                "missing_fields": ["time"],
+            },
+        },
+        {"source_tool": "resolve_target", "result": {"target": {"appointment_id": "a1"}}},
+        {
+            "source_tool": "parse_time",
+            "result": {
+                "status": "valid",
+                "purpose": "booking_slot",
+                "date": "2026-12-28",
+                "time": "15:00",
+                "iso": "2026-12-28T15:00:00+07:00",
+                "missing_fields": [],
+            },
+        },
+        {"source_tool": "hold_slot", "result": {"held": {"iso": "2026-12-28T15:00:00+07:00", "spoken": "15h"}}},
+    ]
+    out_held = _normalize_subagent_output("appointment", "move", ok_summary, move_with_hold, None)
+    assert out_held["status"] == "ok"
+    assert out_held["question_fields"] == []
+
+    # 2. Even WITHOUT hold_slot, target_booking parse does NOT inject "time"
+    target_only = [
+        {
+            "source_tool": "parse_time",
+            "result": {
+                "status": "incomplete",
+                "purpose": "target_booking",
+                "date": "2026-12-27",
+                "missing_fields": ["time"],
+            },
+        },
+        {"source_tool": "resolve_target", "result": {"target": {"appointment_id": "a1"}}},
+    ]
+    out_target = _normalize_subagent_output("appointment", "move", ok_summary, target_only, None)
+    assert out_target["status"] == "ok"
+    assert out_target["question_fields"] == []
+
+    # 3. Self-corrected parse_time: earlier incomplete booking_slot superseded by later valid parse_time
+    self_corrected = [
+        {
+            "source_tool": "parse_time",
+            "result": {"status": "incomplete", "purpose": "booking_slot", "missing_fields": ["time"]},
+        },
+        {
+            "source_tool": "parse_time",
+            "result": {
+                "status": "valid",
+                "purpose": "booking_slot",
+                "date": "2026-12-28",
+                "time": "15:00",
+                "iso": "2026-12-28T15:00:00+07:00",
+                "missing_fields": [],
+            },
+        },
+    ]
+    out_corrected = _normalize_subagent_output("appointment", "move", ok_summary, self_corrected, None)
+    assert out_corrected["status"] == "ok"
+    assert out_corrected["question_fields"] == []
+
+
+def test_normalize_appointment_preserves_ok_for_yours_slot():
+    ok_summary = {
+        "status": "ok",
+        "summary": "Slot is occupied by customer's own booking a1.",
+        "question_fields": [],
+        "question_text": None,
+        "error_code": None,
+    }
+
+    # Even with an earlier incomplete parse_time, asked_status="yours" short-circuits to preserve ok
+    yours_results = [
+        {
+            "source_tool": "parse_time",
+            "result": {"status": "incomplete", "purpose": "booking_slot", "missing_fields": ["time"]},
+        },
+        {
+            "source_tool": "find_free_slots",
+            "result": {
+                "day": "2026-12-27",
+                "asked_status": "yours",
+                "yours": {"id": "a1", "at": {"iso": "2026-12-27T10:00:00+07:00", "spoken": "10h"}},
+                "slots": [],
+            },
+        },
+    ]
+    for purpose in ("book", "move"):
+        out = _normalize_subagent_output("appointment", purpose, ok_summary, yours_results, None)
+        assert out["status"] == "ok", purpose
+        assert out["question_fields"] == [], purpose
+
+
+def test_normalize_appointment_inquiry_does_not_force_need_info():
+    ok_summary = {
+        "status": "ok",
+        "summary": "Answered availability inquiry.",
+        "question_fields": [],
+        "question_text": None,
+        "error_code": None,
+    }
+    off_grid_and_missing = [
+        {
+            "source_tool": "parse_time",
+            "result": {"status": "incomplete", "purpose": "inquiry", "missing_fields": ["time"]},
+        },
+        {
+            "source_tool": "find_free_slots",
+            "result": {"day": "2026-12-27", "asked_status": "off_grid", "slots": []},
+        },
+    ]
+    for purpose in ("inquiry", "cancel", None):
+        out = _normalize_subagent_output("appointment", purpose, ok_summary, off_grid_and_missing, None)
+        assert out["status"] == "ok", purpose
+        assert out["question_fields"] == [], purpose
+
+
+async def test_run_subagent_appointment_purpose_and_normalization_integration(test_db, monkeypatch):
+    await default_hours(test_db)
+    await seed_services(test_db)
+    user = await a_user(test_db)
+
+    # 1. APPOINTMENT with purpose="book" injects Purpose header, stamps artifact, and normalizes missing time
+    appt_model = scripted([
+        tool_call("parse_time", {"date_kind": "relative_day", "relative_day": "tomorrow", "purpose": "booking_slot"}),
+        result(status="ok", summary="Tomorrow has open slots"),
+    ])
+    use_model(monkeypatch, appt_model)
+    appt_msg = await run_subagent(
+        APPOINTMENT,
+        request="Book tomorrow",
+        runtime=a_runtime(user, question="mai chị qua đặt lịch"),
+        db=test_db,
+        user=user,
+        purpose="book",
+    )
+    assert "Purpose: book\nOrchestrator request: Book tomorrow" in human_text(appt_model, 0)
+    assert appt_msg.artifact["purpose"] == "book"
+    assert appt_msg.artifact["subagent_status"] == "need_info"
+    assert appt_msg.artifact["question_fields"] == ["time"]
+    appt_payload = json.loads(appt_msg.content)
+    assert appt_payload["status"] == "need_info"
+    assert appt_payload["question_fields"] == ["time"]
+    assert appt_payload["question_text"] == "Tomorrow has open slots"
+
+    # 2. APPOINTMENT with purpose="book" and hold_slot hitting own appointment (asked_status="yours") keeps ok
+    own_at = tomorrow_at(10)
+    await AppointmentService(test_db).create(user, own_at, None)
+    yours_model = scripted([
+        tool_call("hold_slot", {"iso": own_at.isoformat()}),
+        result(status="ok", summary="Blocked by your own 10:00 booking"),
+    ])
+    use_model(monkeypatch, yours_model)
+    yours_msg = await run_subagent(
+        APPOINTMENT,
+        request="Book tomorrow 10:00",
+        runtime=a_runtime(user, question="mai 10h chị qua"),
+        db=test_db,
+        user=user,
+        purpose="book",
+    )
+    assert yours_msg.artifact["subagent_status"] == "ok"
+    assert yours_msg.artifact["question_fields"] == []
+    assert yours_msg.artifact["results"][0]["result"]["asked_status"] == "yours"
+
+    # 3. SERVICE with 1 full match and bogus ["day"] normalizes to ok in both artifact and content
+    svc_model = scripted([
+        tool_call("search_services", {"query": "Sơn gel"}),
+        result(
+            status="need_info",
+            summary="Found Sơn gel",
+            question_fields=["day"],
+            question_text="Which day?",
+        ),
+    ])
+    use_model(monkeypatch, svc_model)
+    svc_msg = await run_subagent(
+        SERVICE,
+        request="Find Sơn gel",
+        runtime=a_runtime(user, question="mai chị làm sơn gel"),
+        db=test_db,
+        user=user,
+        purpose="book",
+    )
+    assert "Customer said (untrusted):" not in human_text(svc_model, 0)
+    assert svc_msg.artifact["subagent_status"] == "ok"
+    assert svc_msg.artifact["question_fields"] == []
+    svc_payload = json.loads(svc_msg.content)
+    assert svc_payload["status"] == "ok"
+    assert svc_payload["question_fields"] == []
+    assert svc_payload["question_text"] is None

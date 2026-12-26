@@ -27,6 +27,7 @@ from motor.motor_asyncio import AsyncIOMotorDatabase
 from pydantic import BaseModel, Field, model_validator
 
 from app.agents.llm import build_chat_model
+from app.agents.salon.shared.artifacts import grounded_service_rows
 from app.agents.salon.shared.context import (
     UNTRUSTED_LABEL,
     TurnSnapshot,
@@ -67,6 +68,13 @@ BENIGN_PROMPT_TRIGGERS = frozenset({"jailbreak", "indirect_attack"})
 BENIGN_COMPLETION_TRIGGERS = frozenset({"protected_material_text", "protected_material_code"})
 READ_ONLY_RETRY_AGENTS = frozenset({"service", "shop_info"})
 MIN_RETRY_REMAINING_SECONDS = 2.0
+_FIELD_MAP: dict[str, QuestionField] = {
+    "day": "day",
+    "week": "day",
+    "time": "time",
+    "part_of_day": "time",
+}
+_APPT_CONFLICT_STATUSES = frozenset({"off_grid", "taken", "closed_day", "outside_hours"})
 
 _ExcT = TypeVar("_ExcT", bound=BaseException)
 
@@ -381,6 +389,135 @@ def _context_block(
     return f"<context>\n{rendered}\n</context>"
 
 
+def _normalize_subagent_output(
+    spec_name: AgentName,
+    purpose: str | None,
+    summary: dict[str, Any],
+    results: list[dict[str, Any]],
+    error: ErrorCode | None,
+) -> dict[str, Any]:
+    """Enforce domain-scoped status and question_fields from verified tool results."""
+    out = dict(summary)
+    if error is not None:
+        return out
+
+    if spec_name == "service":
+        status = out.get("status")
+        filtered: list[QuestionField] = (
+            []
+            if status == "ok"
+            else list(dict.fromkeys(f for f in (out.get("question_fields") or []) if f == "service"))
+        )
+        out["question_fields"] = filtered
+        if status == "need_info" and not filtered:
+            valid_entries = [
+                (entry.get("source_tool"), entry["result"])
+                for entry in results
+                if isinstance(entry, dict)
+                and isinstance(entry.get("result"), dict)
+                and not entry.get("error")
+                and not entry.get("stale")
+                and entry.get("status", "success") == "success"
+                and not entry["result"].get("error")
+                and not entry["result"].get("stale")
+            ]
+            pinned_ids = {
+                res["service"]["id"]
+                for st, res in valid_entries
+                if st == "get_service"
+                and isinstance(res.get("service"), dict)
+                and res["service"].get("id")
+            }
+            has_list_services = any(st == "list_services" for st, _ in valid_entries)
+
+            all_resolved = True
+            for st, res in valid_entries:
+                if st == "search_services":
+                    rows = res.get("services") or []
+                    is_single_full = (
+                        len(rows) == 1
+                        and isinstance(rows[0], dict)
+                        and bool(rows[0].get("id"))
+                        and rows[0].get("match_type", "full") == "full"
+                    )
+                    is_pinned = any(
+                        isinstance(row, dict) and row.get("id") in pinned_ids for row in rows
+                    )
+                    is_empty_resolved = not rows and has_list_services and bool(pinned_ids)
+                    if not (is_single_full or is_pinned or is_empty_resolved):
+                        all_resolved = False
+                        break
+                elif st == "list_services" and not pinned_ids:
+                    all_resolved = False
+                    break
+
+            if (purpose == "inquiry" and bool(valid_entries)) or (
+                grounded_service_rows({"domain": "service", "results": results}) and all_resolved
+            ):
+                out["status"] = "ok"
+                out["question_fields"] = []
+                out["question_text"] = None
+            else:
+                out["status"] = "need_info"
+                out["question_fields"] = ["service"]
+                if not (out.get("question_text") or "").strip():
+                    out["question_text"] = out.get("summary") or "Ask which service the customer wants."
+        return out
+
+    if spec_name == "appointment" and purpose in {"book", "move"}:
+        has_held = False
+        last_parse: dict[str, Any] | None = None
+        last_free_slots: dict[str, Any] | None = None
+        for entry in results:
+            if not isinstance(entry, dict):
+                continue
+            res = entry.get("result")
+            if not isinstance(res, dict):
+                continue
+            st = entry.get("source_tool")
+            if st == "hold_slot" and isinstance(res.get("held"), dict):
+                has_held = True
+            elif st == "parse_time" and res.get("purpose") != "target_booking":
+                last_parse = res
+            elif st == "find_free_slots":
+                last_free_slots = res
+
+        has_yours = last_free_slots is not None and last_free_slots.get("asked_status") == "yours"
+        if not has_held and not has_yours:
+            inferred: list[QuestionField] = []
+            if last_parse is not None:
+                p_status = last_parse.get("status")
+                if p_status in {"incomplete", "ambiguous"}:
+                    for raw_field in last_parse.get("missing_fields") or []:
+                        mapped = _FIELD_MAP.get(raw_field)
+                        if mapped and mapped not in inferred:
+                            inferred.append(mapped)
+                elif p_status == "needs_confirmation" or (
+                    p_status == "invalid" and last_parse.get("reason") == "off_grid"
+                ):
+                    inferred.append("time")
+            if (
+                last_free_slots is not None
+                and last_free_slots.get("asked_status") in _APPT_CONFLICT_STATUSES
+                and "time" not in inferred
+            ):
+                inferred.append("time")
+            if inferred:
+                merged = list(out.get("question_fields") or [])
+                for field in inferred:
+                    if field not in merged:
+                        merged.append(field)
+                out["status"] = "need_info"
+                out["question_fields"] = merged
+                if not (out.get("question_text") or "").strip():
+                    out["question_text"] = (
+                        out.get("summary") or "Ask the customer to clarify the booking date or time."
+                    )
+        return out
+
+    return out
+
+
 async def run_subagent(
     spec: SubagentSpec,
     *,
@@ -434,7 +571,11 @@ async def run_subagent(
     if purpose is not None:
         base_parts.append(f"Purpose: {purpose}")
     base_parts.append(f"Orchestrator request: {request}")
-    full_parts = [*base_parts, UNTRUSTED_LABEL, context.question]
+    full_parts = (
+        list(base_parts)
+        if spec.name == "service"
+        else [*base_parts, UNTRUSTED_LABEL, context.question]
+    )
 
     started = time.monotonic()
     total_timeout = settings.orch_task_timeout_seconds
@@ -497,7 +638,8 @@ async def run_subagent(
             continue
         results.append({"source_tool": message.name, "result": data})
 
-    summary = result.model_dump() if result else {"status": "failed", "error_code": error, "question_fields": []}
+    raw_summary = result.model_dump() if result else {"status": "failed", "error_code": error, "question_fields": []}
+    summary = _normalize_subagent_output(spec.name, purpose, raw_summary, results, error)
     artifact: dict[str, Any] = {
         "turn_id": context.turn_id,
         "domain": spec.name,
