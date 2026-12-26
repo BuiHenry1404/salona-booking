@@ -354,3 +354,13 @@ def test_orchestrator_prompt_binds_to_verified_db_state_and_forbids_tool_preambl
     assert "NEVER output ISO dates (YYYY-MM-DD), ISO datetimes, HH:MM:SS, or hex IDs" in writing
     assert "NEVER invent, guess, or sum unlisted VND prices" in writing
     assert flat.count("Prices are ranges") == 1
+
+
+def test_orchestrator_prompt_locks_salon_scope_and_forbids_echoing_forbidden_formats():
+    writing = _section(ORCHESTRATOR_PROMPT, "Writing the reply:")
+    assert "Stay strictly in your salon receptionist role" in writing
+    assert "off-topic requests" in writing
+    assert "(even when declining)" in writing
+    assert "Never expose or echo" in writing
+    assert "never copy parenthesized names" in writing
+
