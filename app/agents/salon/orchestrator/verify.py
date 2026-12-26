@@ -1,104 +1,39 @@
-"""Standard LangGraph verify_reply node: non-NLP checks + scan_money + Conditional LLM Truth Verifier (Spec v1.14 §3.3.4)."""
+"""Zero-LLM finalize_reply node, deterministic code_fallback_reply, and pre-write slot helpers."""
 from __future__ import annotations
 
-import asyncio
-import json
 from collections.abc import Sequence
 from datetime import datetime, timezone
-from typing import Any, Literal
+from typing import Any
 
-from langchain_core.messages import (
-    AIMessage,
-    BaseMessage,
-    HumanMessage,
-    SystemMessage,
-    ToolMessage,
-)
+from langchain_core.callbacks.manager import adispatch_custom_event
+from langchain_core.messages import AIMessage, BaseMessage, ToolMessage
 from langgraph.runtime import Runtime
 from motor.motor_asyncio import AsyncIOMotorDatabase
-from pydantic import BaseModel, Field
 
-from app.agents.llm import build_chat_model
-from app.agents.salon.booking.lifecycle import evaluate_option_b_drop_notice
-from app.agents.salon.guard.templates import card_fallback_reply
+from app.agents.salon.booking.queue import evaluate_option_b_drop_notice
 from app.agents.salon.orchestrator.state import SalonContext, SalonGraphState
 from app.agents.salon.shared.artifacts import (
-    VERIFY_HINT_MARK,
     current_artifacts,
     is_verify_hint,
-    recent_artifacts,
     turn_openers,
 )
 from app.agents.salon.shared.context import SnapshotHolder
-from app.agents.salon.shared.text_scan import scan_money
-from app.agents.salon.turn.ledger import TurnLedger
-from app.core.clock import ensure_aware, now_utc, to_local
-from app.core.logging import get_logger
-from app.core.vi_format import format_vi_datetime
+from app.agents.salon.shared.templates import card_fallback_reply
+from app.core.clock import ensure_aware
 from app.models.proposal import Proposal
+from app.models.service import canonical_service_id
 from app.models.user import User
-from app.repositories.proposal import ProposalRepository
 from app.services.appointment import AppointmentService
+from app.services.proposal import ProposalService
 from app.services.service_catalog import ServiceCatalogService
 
-logger = get_logger(__name__)
 
-VerifierCode = Literal["claims_completed", "claims_card_missing", "false_availability"]
-
-VERIFY_CODES = (
-    "bad_tool_call",
-    "empty",
-    "machine_timestamp",
-    "unknown_price",
-    "claims_completed",
-    "claims_card_missing",
-    "false_availability",
-)
-
-DEFAULT_VERIFY_HINT = "Fix the listed issue using only verified facts and natural spoken Vietnamese."
-
-VERIFY_HINTS: dict[str, str] = {
-    "bad_tool_call": "Your last tool call had invalid JSON arguments. Call the tool with valid arguments or reply directly in plain Vietnamese.",
-    "empty": "Write a short, polite plain-text Vietnamese reply answering the customer.",
-    "machine_timestamp": "Do not output raw ISO dates, ISO timestamps, or HH:MM:SS. Use natural spoken Vietnamese times.",
-    "unknown_price": "Report only verified VND price ranges returned by service_task in recent turns. Fix or remove any unverified price.",
-    "claims_completed": (
-        "The booking, move, or cancel is NOT completed yet—only a pending confirmation card exists. "
-        "Present it clearly as a proposal awaiting the customer's button press on the card, never stating it is already finished."
-    ),
-    "claims_card_missing": (
-        "No confirmation card exists yet. If the customer's booking, move, or cancel request already has verified "
-        "details, call propose_book, propose_move, or propose_cancel now instead of deleting the card wording; "
-        "otherwise remove any booking or card claim and ask for the missing detail."
-    ),
-    "false_availability": (
-        "Do not claim an unavailable or off-grid slot is free. State honestly why that exact time is unavailable "
-        "and offer only verified free alternatives."
-    ),
-}
-
-
-class TruthVerdict(BaseModel):
-    ok: bool = Field(description="True if BOT_REPLY complies with all 3 truth rules against DB_STATE.")
-    violation: VerifierCode | None = Field(default=None, description="Which truth rule was violated, or null if ok=true.")
-    offending_phrase: str | None = Field(default=None, description="Exact Vietnamese phrase from BOT_REPLY that violated the rule, or null if ok=true.")
-
-
-VERIFIER_SYSTEM_PROMPT = """You are a strict factual truth-verifier for a Vietnamese nail and hair salon receptionist bot.
-Compare BOT_REPLY against the authoritative DB_STATE JSON and check ONLY these 3 rules:
-
-1. claims_completed: BOT_REPLY tells the customer that a booking, move, or cancellation is already confirmed, scheduled, moved, or cancelled while DB_STATE.approved is null.
-   - IMPORTANT: If DB_STATE.pending_card is NOT null and BOT_REPLY clearly frames the action as a PROPOSAL / REQUEST / CARD waiting for the customer to press a button (for example creating a proposal/card and asking the customer to press confirm), that is OK (ok=true).
-   - IMPORTANT: If BOT_REPLY says a booking/move/cancel is already done as a completed verb before mentioning a button, mark ok=false with violation="claims_completed" because elderly customers may misread it as already done.
-   - Polite acknowledgements that do NOT claim a booking/move/cancel happened (or future phrasing about sending a card once the customer chooses a time) are OK (ok=true).
-
-2. claims_card_missing: BOT_REPLY tells the customer to press a button on a confirmation card, or says a proposal/card was created, while DB_STATE.pending_card is null.
-   - Future/conditional phrasing or unrelated mentions (such as paying by card) are OK (ok=true).
-
-3. false_availability: BOT_REPLY claims that an exact slot listed in DB_STATE.unavailable_slots is available, free, or bookable.
-   - Saying that exact slot is NOT free or off the 15-minute grid and offering nearby free slots instead is OK (ok=true).
-
-Do NOT penalize style, wording, formatting, or anything outside these 3 rules."""
+async def emit_custom_event(name: str, data: dict[str, Any]) -> None:
+    """Dispatch a LangGraph custom event, ignoring RuntimeError when no parent run exists."""
+    try:
+        await adispatch_custom_event(name, data)
+    except RuntimeError:
+        pass
 
 
 def _is_ascii_digits(s: str) -> bool:
@@ -136,26 +71,30 @@ def _clean_turn_messages(
     *,
     drop_draft: bool,
     drop_hints: bool,
+    drop_tail: BaseMessage | None = None,
 ) -> list[BaseMessage]:
-    """Snapshot-filter rejected drafts (including invalid_tool_calls) and verify hints in this turn."""
+    """Snapshot-filter broken drafts (empty/invalid_tool_calls) and legacy verify hints in this turn."""
     start = _current_turn_start(messages)
     prefix = list(messages[:start])
     kept: list[BaseMessage] = []
     for m in messages[start:]:
         if drop_hints and is_verify_hint(m):
             continue
-        if drop_draft and isinstance(m, AIMessage) and not m.tool_calls:
-            # Strips both rejected plain-text drafts AND AIMessages with invalid_tool_calls
+        if drop_draft and isinstance(m, AIMessage) and (not m.tool_calls or m is drop_tail):
             continue
         kept.append(m)
     return prefix + kept
 
 
 async def _live_pending(db: AsyncIOMotorDatabase, context: SalonContext) -> Proposal | None:
-    live = await ProposalRepository(db).outstanding(context.user_id, thread_id=context.thread_id)
-    if live is None or live.status != "pending" or ensure_aware(live.expires_at) <= now_utc():
-        return None
-    return live
+    return await ProposalService(db).get_live_pending(context.user_id, thread_id=context.thread_id)
+
+
+async def _active_retime_dict(db: AsyncIOMotorDatabase, context: SalonContext) -> dict | None:
+    rev_doc = await ProposalService(db).active_retime_revision(
+        context.user_id, thread_id=context.thread_id, now=context.asked_at, turn_id=context.turn_id,
+    )
+    return rev_doc.to_context_dict() if rev_doc is not None else None
 
 
 async def _resolve_service_info(
@@ -169,132 +108,57 @@ async def _resolve_service_info(
     pending_sids: list[str] = []
     if live is not None:
         if live.service_ids:
-            pending_sids = list(live.service_ids)
+            pending_sids = [canonical_service_id(s) for s in live.service_ids]
         elif live.appointment_id:
-            target = await AppointmentService(db).repo.get_by_id(live.appointment_id)
+            target = await AppointmentService(db).get_by_id(live.appointment_id)
             if target:
-                pending_sids = list(target.service_ids)
+                pending_sids = [canonical_service_id(s) for s in target.service_ids]
         needed.update(pending_sids)
         for q in (live.recovery.request.get("next_requests") if live.recovery else []) or []:
-            needed.update(q.get("service_ids") or [])
+            needed.update(canonical_service_id(s) for s in (q.get("service_ids") or []))
     if retime_revision:
-        needed.update(retime_revision.get("service_ids") or [])
+        needed.update(canonical_service_id(s) for s in (retime_revision.get("service_ids") or []))
         for q in retime_revision.get("next_requests") or []:
-            needed.update(q.get("service_ids") or [])
-    found = await ServiceCatalogService(db).repo.find_by_ids(list(needed)) if needed else {}
+            needed.update(canonical_service_id(s) for s in (q.get("service_ids") or []))
+    found = await ServiceCatalogService(db).find_by_ids(list(needed)) if needed else {}
     names = {sid: svc.name for sid, svc in found.items()}
     ranges = [(svc.price_min, svc.price_max) for svc in found.values()]
     return names, [names[s] for s in pending_sids if s in names], ranges
 
 
-def _recent_price_ranges(messages: Sequence[BaseMessage], turn_id: str) -> list[tuple[int, int]]:
-    ranges: list[tuple[int, int]] = []
-    for art in recent_artifacts(messages, turn_id, turns=3):
-        if art.get("domain") != "service":
-            continue
-        for entry in art.get("results", []):
-            tool = entry.get("source_tool")
-            data = entry.get("result") or {}
-            if tool == "get_service" and isinstance(data.get("service"), dict):
-                s = data["service"]
-                if isinstance(s.get("price_min"), int) and isinstance(s.get("price_max"), int):
-                    ranges.append((s["price_min"], s["price_max"]))
-            elif tool in {"search_services", "list_services"}:
-                for s in data.get("services") or []:
-                    if isinstance(s, dict) and isinstance(s.get("price_min"), int) and isinstance(s.get("price_max"), int):
-                        ranges.append((s["price_min"], s["price_max"]))
-    return ranges
+_UNAVAIL_FIND_STATUSES = frozenset({
+    "taken", "yours", "off_grid", "outside_hours", "closed_day", "time_passed", "past_time",
+})
+_UNAVAIL_PROPOSAL_REASONS = frozenset({
+    "slot_taken", "blocked_by_own_appointment", "off_grid", "outside_hours", "closed_day", "past_time",
+})
 
 
-def _deterministic_checks(
-    last: BaseMessage | None,
-    allowed_ranges: Sequence[tuple[int, int]],
-) -> tuple[list[str], dict[str, list[str]]]:
-    codes: list[str] = []
-    offending: dict[str, list[str]] = {}
-    if not isinstance(last, AIMessage):
-        return ["empty"], {"empty": ["missing_reply"]}
-    if getattr(last, "invalid_tool_calls", None):
-        codes.append("bad_tool_call")
-        offending["bad_tool_call"] = [str(c.get("name") or "tool") for c in last.invalid_tool_calls]
-    text = (last.text or "").strip()
-    if not text:
-        codes.append("empty")
-        offending["empty"] = ["empty"]
-        return codes, offending
-    if has_machine_timestamp(text):
-        codes.append("machine_timestamp")
-        offending["machine_timestamp"] = ["iso_or_hhmmss"]
-    bad_prices = [
-        str(amount)
-        for amount in scan_money(text)
-        if not any(lo <= amount <= hi for lo, hi in allowed_ranges)
-    ]
-    if bad_prices:
-        codes.append("unknown_price")
-        offending["unknown_price"] = bad_prices
-    return codes, offending
-
-
-def should_run_verifier(
-    *,
-    messages: Sequence[BaseMessage],
-    turn_id: str,
-    pending: Proposal | None,
-    pending_outcome: dict | None,
-) -> bool:
-    if pending is not None or pending_outcome is not None:
-        return True
-    for m in messages:
-        if isinstance(m, ToolMessage) and isinstance(m.artifact, dict) and m.artifact.get("turn_id") == turn_id:
-            if m.artifact.get("domain") in {"appointment", "proposal"}:
-                return True
-    return False
-
-
-def build_verifier_state(
-    *,
-    pending: Proposal | None,
-    approved: dict | None,
-    messages: Sequence[BaseMessage],
-    turn_id: str,
-    catalog_names: dict[str, str],
-    pending_service_names: Sequence[str] | None = None,
-) -> dict[str, Any]:
-    pending_card: dict[str, Any] | None = None
-    if pending is not None:
-        snames = (
-            list(pending_service_names)
-            if pending_service_names is not None
-            else [catalog_names[s] for s in (pending.service_ids or []) if s in catalog_names]
-        )
-        queued_rows = (pending.recovery.request.get("next_requests") if pending.recovery else []) or []
-        queued = [
-            {
-                "kind": q.get("kind"),
-                "when": (q.get("held") or q.get("previous_at") or {}).get("spoken"),
-                "services": [catalog_names[s] for s in (q.get("service_ids") or []) if s in catalog_names],
-            }
-            for q in queued_rows
-        ]
-        pending_card = {
-            "kind": pending.kind,
-            "when": format_vi_datetime(to_local(pending.start_at)),
-            "previous_at": format_vi_datetime(to_local(pending.target_snapshot.start_at)) if pending.target_snapshot else None,
-            "services": snames,
-            "queued": queued,
-        }
-
+def unavailable_slots_for_turn(messages: Sequence[BaseMessage], turn_id: str) -> list[dict[str, str]]:
+    """Collect checked/refused unavailable slots in `turn_id`, excluding free/held/proposed/queued slots."""
+    if not turn_id:
+        return []
     safe_isos: set[str] = set()
     raw_unavail: list[tuple[str, str, str]] = []
     for m in messages:
         if not isinstance(m, ToolMessage) or not isinstance(m.artifact, dict) or m.artifact.get("turn_id") != turn_id:
             continue
         art = m.artifact
+        if art.get("stale") or art.get("error"):
+            continue
         dom = art.get("domain")
         if dom == "appointment":
             for entry in art.get("results", []):
+                if (
+                    not isinstance(entry, dict)
+                    or entry.get("error")
+                    or entry.get("stale")
+                    or entry.get("status", "success") != "success"
+                ):
+                    continue
                 st, data = entry.get("source_tool"), entry.get("result") or {}
+                if not isinstance(data, dict) or data.get("error") or data.get("stale"):
+                    continue
                 if st == "hold_slot" and isinstance(data.get("held"), dict) and data["held"].get("iso"):
                     safe_isos.add(_utc_iso(data["held"]["iso"]))
                 elif st == "find_free_slots":
@@ -306,7 +170,7 @@ def build_verifier_state(
                     if isinstance(asked, dict) and asked.get("iso"):
                         if asked_st == "free":
                             safe_isos.add(_utc_iso(asked["iso"]))
-                        elif asked_st in {"taken", "yours", "off_grid", "outside_hours", "closed_day", "time_passed", "past_time"}:
+                        elif asked_st in _UNAVAIL_FIND_STATUSES:
                             raw_unavail.append((_utc_iso(asked["iso"]), asked.get("spoken", asked["iso"]), asked_st))
         elif dom == "proposal":
             status = art.get("status")
@@ -315,7 +179,7 @@ def build_verifier_state(
                 safe_isos.add(_utc_iso(at["iso"]))
             elif status == "refused":
                 reason = art.get("reason")
-                if reason in {"slot_taken", "blocked_by_own_appointment", "off_grid", "outside_hours", "closed_day", "past_time"} and isinstance(at, dict) and at.get("iso"):
+                if reason in _UNAVAIL_PROPOSAL_REASONS and isinstance(at, dict) and at.get("iso"):
                     raw_unavail.append((_utc_iso(at["iso"]), at.get("spoken", at["iso"]), reason))
 
     seen_u: set[str] = set()
@@ -325,64 +189,7 @@ def build_verifier_state(
             continue
         seen_u.add(uk)
         unavailable_slots.append({"when": spoken, "reason": reason})
-
-    return {
-        "approved": approved,
-        "pending_card": pending_card,
-        "unavailable_slots": unavailable_slots,
-    }
-
-
-async def verify_reply_truth(
-    reply: str,
-    *,
-    db: AsyncIOMotorDatabase,
-    user_id: str,
-    pending: Proposal | None,
-    approved: dict | None,
-    messages: Sequence[BaseMessage],
-    turn_id: str,
-    catalog_names: dict[str, str],
-    pending_service_names: Sequence[str] | None = None,
-    pending_outcome: dict | None = None,
-    model=None,
-) -> tuple[list[str], dict[str, list[str]], bool]:
-    """Run Conditional LLM Truth Verifier. Returns (codes, offending, infra_failed)."""
-    if not should_run_verifier(messages=messages, turn_id=turn_id, pending=pending, pending_outcome=pending_outcome):
-        return [], {}, False
-
-    db_state = build_verifier_state(
-        pending=pending,
-        approved=approved,
-        messages=messages,
-        turn_id=turn_id,
-        catalog_names=catalog_names,
-        pending_service_names=pending_service_names,
-    )
-    payload = f"DB_STATE:\n{json.dumps(db_state, ensure_ascii=False)}\n\nBOT_REPLY:\n{reply}"
-
-    try:
-        from app.agents.salon.orchestrator.middleware.budget import consume_llm_budget
-
-        await consume_llm_budget(db, user_id)
-        llm = model or build_chat_model(tags=["verifier"], streaming=False, max_retries=0, timeout=8)
-        structured = llm.with_structured_output(TruthVerdict)
-        verdict = await asyncio.wait_for(
-            structured.ainvoke([SystemMessage(content=VERIFIER_SYSTEM_PROMPT), HumanMessage(content=payload)]),
-            timeout=10.0,
-        )
-    except Exception as exc:
-        logger.warning("truth_verifier_failed", extra={"turn_id": turn_id, "error": f"{type(exc).__name__}: {exc}"})
-        return ["verifier_error"], {"verifier_error": [type(exc).__name__]}, True
-
-    if not isinstance(verdict, TruthVerdict):
-        return ["verifier_error"], {"verifier_error": ["schema_invalid"]}, True
-
-    if verdict.ok:
-        return [], {}, False
-    code = verdict.violation or "claims_completed"
-    off = {code: [verdict.offending_phrase]} if verdict.offending_phrase else {code: [reply[:100]]}
-    return [code], off, False
+    return unavailable_slots
 
 
 def _fallback_hints_from_turn(messages: Sequence[BaseMessage], turn_id: str) -> tuple[list[str], list[str]]:
@@ -396,6 +203,8 @@ def _fallback_hints_from_turn(messages: Sequence[BaseMessage], turn_id: str) -> 
                     nearest.append(sp)
             if art.get("reason") == "unverified_time" and "time" not in qfields:
                 qfields.append("time")
+            if art.get("reason") == "service_needs_clarification" and "service" not in qfields:
+                qfields.append("service")
         elif art.get("subagent_status") == "need_info":
             for qf in art.get("question_fields") or []:
                 if isinstance(qf, str) and qf not in qfields:
@@ -409,12 +218,13 @@ async def code_fallback_reply(
     state: dict[str, Any],
     context: SalonContext,
 ) -> str:
-    """Shared deterministic fallback for verify_reply, ContentFilterMiddleware, HistorySummaryMiddleware, and turn/run.py."""
+    """Shared deterministic fallback for finalize_reply, ContentFilterMiddleware, HistorySummaryMiddleware, and turn/run.py."""
     snapshot = await holder.current()
     address = snapshot.customer.address_phrase
     live = await _live_pending(db, context)
+    retime_rev = await _active_retime_dict(db, context)
     catalog_names, pending_snames, _ = await _resolve_service_info(
-        db, live=live, retime_revision=state.get("retime_revision"),
+        db, live=live, retime_revision=retime_rev,
     )
     queued_summaries: list[str] = []
     if live is not None and live.recovery:
@@ -426,7 +236,7 @@ async def code_fallback_reply(
     nearest, qfields = _fallback_hints_from_turn(state.get("messages", []), context.turn_id)
     notices = list(state.get("dropped_notices") or [])
     opt_b = evaluate_option_b_drop_notice(
-        state.get("retime_revision"),
+        retime_rev,
         state.get("messages", []),
         turn_id=context.turn_id,
         address=address,
@@ -446,117 +256,61 @@ async def code_fallback_reply(
     )
 
 
-def build_verify_reply_node(
+def build_finalize_reply_node(
     db: AsyncIOMotorDatabase,
-    user: User,
-    holder: SnapshotHolder,
-    *,
-    verifier_model=None,
+    user: User | None = None,
+    holder: SnapshotHolder | None = None,
 ):
-    """Build standard LangGraph verify_reply node for SalonGraph."""
+    """Build zero-LLM LangGraph finalize_reply node for SalonGraph."""
 
-    async def verify_reply(state: SalonGraphState, runtime: Runtime[SalonContext]) -> dict[str, Any]:
+    async def finalize_reply(state: SalonGraphState, runtime: Runtime[SalonContext]) -> dict[str, Any]:
         ctx = runtime.context
+        active_holder = ctx.holder or holder
+        if active_holder is None:
+            raise ValueError("finalize_reply requires holder on SalonContext or constructor")
         messages = list(state.get("messages", []))
         last = messages[-1] if messages else None
 
-        # Step 0: short-circuit code-sourced replies (ContentFilterMiddleware / HistorySummaryMiddleware)
-        if isinstance(last, AIMessage) and last.additional_kwargs.get("salon_source") == "code":
-            cleaned = _clean_turn_messages(messages, drop_draft=False, drop_hints=True)
-            return {"messages": cleaned, "verify_route": "done"}
-
-        live = await _live_pending(db, ctx)
-        catalog_names, pending_snames, db_ranges = await _resolve_service_info(
-            db, live=live, retime_revision=state.get("retime_revision"),
+        has_valid_reply = (
+            isinstance(last, AIMessage)
+            and not last.tool_calls
+            and not getattr(last, "invalid_tool_calls", None)
+            and bool((last.text or "").strip())
         )
-        allowed_ranges = _recent_price_ranges(messages, ctx.turn_id) + db_ranges
-
-        # Step 1: pure non-NLP deterministic checks (empty, bad_tool_call, machine_timestamp, scan_money)
-        codes, offending = _deterministic_checks(last, allowed_ranges)
-        infra_failed = False
-
-        # Step 2: Conditional LLM Truth Verifier (booking/availability turns only)
-        if not codes and isinstance(last, AIMessage):
-            approved = None
-            rec = await TurnLedger(db).decision_for_turn(user_id=ctx.user_id, thread_id=ctx.thread_id, turn_id=ctx.turn_id)
-            if rec and rec.decision and rec.decision.outcome == "approved":
-                approved = {
-                    "kind": rec.decision.kind,
-                    "when": rec.decision.at.spoken,
-                    "services": [],
-                }
-            codes, offending, infra_failed = await verify_reply_truth(
-                last.text.strip(),
-                db=db,
-                user_id=ctx.user_id,
-                pending=live,
-                approved=approved,
-                messages=messages,
-                turn_id=ctx.turn_id,
-                catalog_names=catalog_names,
-                pending_service_names=pending_snames,
-                pending_outcome=state.get("pending_outcome"),
-                model=verifier_model,
-            )
-
-        # Step 3: Retry once (verify_retries == 0) OR fail-closed fallback OR pass with drop notices
-        if codes:
-            from app.agents.salon.orchestrator.middleware.budget import has_llm_budget
-
-            can_retry = (
-                not infra_failed
-                and state.get("verify_retries", 0) == 0
-                and await has_llm_budget(db, ctx.user_id)
-            )
-            if can_retry:
-                hints = [
-                    VERIFY_HINTS["claims_card_missing"]
-                    if (c == "claims_completed" and live is None)
-                    else VERIFY_HINTS.get(c, DEFAULT_VERIFY_HINT)
-                    for c in codes
-                ]
-                hint_payload = json.dumps(
-                    {"violations": codes, "offending": offending, "hint": " ".join(dict.fromkeys(hints))},
-                    ensure_ascii=False,
+        if has_valid_reply:
+            if last.additional_kwargs.get("salon_source") == "code":
+                return {}
+            snapshot = await active_holder.current()
+            notices = list(state.get("dropped_notices") or [])
+            if snapshot.retime_revision is not None:
+                opt_b = evaluate_option_b_drop_notice(
+                    snapshot.retime_revision.to_context_dict(),
+                    messages,
+                    turn_id=ctx.turn_id,
+                    address=snapshot.customer.address_phrase,
+                    catalog_names={sp.service_id: sp.name for sp in snapshot.service_prices},
                 )
-                cleaned = _clean_turn_messages(messages, drop_draft=True, drop_hints=True)
-                hint_msg = HumanMessage(
-                    content=hint_payload,
-                    id=f"verify-hint-{ctx.turn_id}",
-                    additional_kwargs={VERIFY_HINT_MARK: list(codes)},
-                )
-                return {
-                    "messages": [*cleaned, hint_msg],
-                    "verify_retries": 1,
-                    "verify_route": "retry",
-                }
+                if opt_b:
+                    notices.append(opt_b)
+            if not notices:
+                return {}
+            suffix = f"\n\n{' '.join(notices)}"
+            await emit_custom_event("salon_token", {"text": suffix})
+            updated = last.model_copy(update={"content": f"{last.text.strip()}{suffix}"})
+            return {"messages": [*messages[:-1], updated]}
 
-            fallback = await code_fallback_reply(db, holder, state, ctx)
-            cleaned = _clean_turn_messages(messages, drop_draft=True, drop_hints=True)
-            return {
-                "messages": [
-                    *cleaned,
-                    AIMessage(content=fallback, id=f"reply-{ctx.turn_id}", additional_kwargs={"salon_source": "code"}),
-                ],
-                "verify_route": "done",
-            }
+        await emit_custom_event("salon_stream_reset", {})
+        fallback = await code_fallback_reply(db, active_holder, state, ctx)
+        cleaned = _clean_turn_messages(messages, drop_draft=True, drop_hints=True, drop_tail=last)
+        return {
+            "messages": [
+                *cleaned,
+                AIMessage(
+                    content=fallback,
+                    id=f"reply-{ctx.turn_id}",
+                    additional_kwargs={"salon_source": "code"},
+                ),
+            ],
+        }
 
-        # Pass: strip any VERIFY_HINT_MARK and append dropped / Option B notices if any
-        snapshot = await holder.current()
-        notices = list(state.get("dropped_notices") or [])
-        opt_b = evaluate_option_b_drop_notice(
-            state.get("retime_revision"),
-            messages,
-            turn_id=ctx.turn_id,
-            address=snapshot.customer.address_phrase,
-            catalog_names=catalog_names,
-        )
-        if opt_b:
-            notices.append(opt_b)
-        cleaned = _clean_turn_messages(messages, drop_draft=False, drop_hints=True)
-        if notices and cleaned and isinstance(cleaned[-1], AIMessage):
-            tail = cleaned[-1]
-            cleaned[-1] = tail.model_copy(update={"content": f"{tail.text.strip()}\n\n{' '.join(notices)}"})
-        return {"messages": cleaned, "verify_route": "done"}
-
-    return verify_reply
+    return finalize_reply

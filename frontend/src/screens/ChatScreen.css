@@ -47,14 +47,24 @@
 
 .thinking {
   display: flex;
-  gap: 6px;
+  gap: var(--s1);
   padding: var(--s2) 0;
-  /* Ảnh Salona đứng cạnh ba chấm: chấm nằm đúng tầm mắt giữa ảnh, và thẳng
-     hàng với bong bóng bot sắp hiện ra ngay dưới. */
+  /* Ảnh Salona đứng cạnh trạng thái: chữ và ba chấm nằm đúng tầm mắt giữa ảnh,
+     và thẳng hàng với bong bóng bot sắp hiện ra ngay dưới. */
   align-items: center;
 }
 .thinking .avatar {
-  margin-right: var(--s1);
+  margin-right: 4px;
+}
+.thinking__text {
+  font-size: 19px;
+  color: var(--color-fg-muted);
+}
+.thinking__dots {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
 }
 .dot {
   width: 10px;
@@ -63,16 +73,14 @@
   background: var(--color-fg-muted);
   animation: dot-bounce 1.2s infinite;
 }
-/* nth-of-type chứ không nth-child: ảnh đại diện <img> chen vào đầu hàng sẽ
-   làm lệch số thứ tự nth-child, còn of-type chỉ đếm các <span>. */
+.dot:nth-of-type(1) {
+  animation-delay: 0s;
+}
 .dot:nth-of-type(2) {
   animation-delay: 0.2s;
 }
 .dot:nth-of-type(3) {
   animation-delay: 0.4s;
-}
-.dot:nth-of-type(4) {
-  animation-delay: 0.6s;
 }
 @keyframes dot-bounce {
   0%,
@@ -86,7 +94,7 @@
 }
 /* Chấm nhấp nháy đứng yên khi người dùng giảm chuyển động — rule toàn cục
    trong tokens.css đã vô hiệu mọi animation; giữ ở đây chỉ để ghi rõ chủ ý,
-   dòng chữ sr-only vẫn nói trạng thái khi chấm đứng im. */
+   dòng chữ trạng thái vẫn hiển thị rõ khi chấm đứng im. */
 @media (prefers-reduced-motion: reduce) {
   .dot {
     animation: none;

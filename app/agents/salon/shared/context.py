@@ -2,24 +2,27 @@
 from __future__ import annotations
 
 import asyncio
+from copy import deepcopy
 from datetime import date, datetime, timedelta
-from typing import Literal, Optional
+from typing import Literal
 
 from motor.motor_asyncio import AsyncIOMotorDatabase
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from app.agents.salon.shared.schemas import (
+    LivePendingView,
     Moment,
     PendingView,
+    ServicePriceView,
     TurnFact,
 )
 from app.agents.salon.shared.text_scan import spoken_price
-from app.core.clock import to_local
-from app.core.errors import UnknownServiceError
+from app.core.clock import ensure_aware, to_local
 from app.core.text import single_line
 from app.core.vi_format import derive_address, format_vi_datetime, format_vi_hhmm
 from app.models.appointment import NOTE_MAX, Appointment
-from app.models.proposal import Proposal
+from app.models.proposal import Proposal, RetimeRevisionDoc
+from app.models.service import canonical_service_id
 from app.models.shop import ShopHours, ShopStatusView
 from app.models.user import FULL_NAME_MAX, STAFF_NOTE_MAX, User
 from app.services.appointment import AppointmentService
@@ -82,7 +85,7 @@ class CustomerView(BaseModel):
     id: str
     display_name: str
     address_phrase: str
-    staff_note: Optional[str] = None
+    staff_note: str | None = None
 
 
 class AppointmentView(BaseModel):
@@ -91,7 +94,7 @@ class AppointmentView(BaseModel):
     service_names: list[str]
     # Id dịch vụ của lịch — dời lịch THÊM dịch vụ truyền cả id cũ lẫn id mới (spec §6.2).
     service_ids: list[str] = []
-    note: Optional[str] = None
+    note: str | None = None
 
 
 class TurnSnapshot(BaseModel):
@@ -102,7 +105,10 @@ class TurnSnapshot(BaseModel):
     shop_hours: ShopHours
     shop_status: ShopStatusView
     upcoming: list[AppointmentView]
-    pending: Optional[PendingView] = None
+    pending: PendingView | None = None
+    live_pending: LivePendingView | None = None
+    service_prices: list[ServicePriceView] = Field(default_factory=list)
+    retime_revision: RetimeRevisionDoc | None = None
 
 
 Audience = Literal["orchestrator", "appointment", "shop_info", "service"]
@@ -141,25 +147,6 @@ def _calendar_14d(today: date, closed_days: list[int]) -> list[tuple[date, str]]
     return items
 
 
-async def _service_names(catalog: ServiceCatalogService, ids: list[str]) -> dict[str, str]:
-    """Tên dịch vụ theo `id`, tra một lần cho cả danh sách. `get_many` ném
-    `UnknownServiceError` cho id lạ (lịch cũ có thể tham chiếu dịch vụ đã bị
-    xoá khỏi danh mục) — khối bối cảnh fail-soft: tra lại từng cái, bỏ qua id
-    không còn trong danh mục thay vì làm hỏng cả lượt."""
-    if not ids:
-        return {}
-    try:
-        services = await catalog.get_many(ids)
-        return {service.id: service.name for service in services}
-    except UnknownServiceError:
-        names: dict[str, str] = {}
-        for service_id in ids:
-            service = await catalog.get(service_id)
-            if service is not None:
-                names[service_id] = service.name
-        return names
-
-
 def _local_moment(dt: datetime) -> Moment:
     """`Moment.iso` ở giờ Việt Nam (+07:00), KHÔNG phải UTC Mongo trả về —
     đứng cạnh dòng `Today:` (cũng giờ VN) trong cùng một khối thì model đọc
@@ -171,13 +158,17 @@ def _appointment_view(appt: Appointment, names_by_id: dict[str, str]) -> Appoint
     return AppointmentView(
         id=str(appt.id),
         at=_local_moment(appt.start_at),
-        service_names=[names_by_id[sid] for sid in appt.service_ids if sid in names_by_id],
+        service_names=[
+            names_by_id[canonical]
+            for sid in appt.service_ids
+            if (canonical := canonical_service_id(sid)) in names_by_id
+        ],
         service_ids=list(appt.service_ids),
         note=single_line(appt.note, NOTE_MAX),
     )
 
 
-def _pending_view(proposal, *, now: datetime) -> Optional[PendingView]:
+def _pending_view(proposal, *, now: datetime) -> PendingView | None:
     """Chỉ đề xuất CÒN HẠN mới vào khối bối cảnh — hết hạn phải kiểm bằng
     code lúc đọc (CONTEXT.md bẫy 4), không dựa TTL Mongo.
 
@@ -193,6 +184,11 @@ def _pending_view(proposal, *, now: datetime) -> Optional[PendingView]:
 
 
 def pending_view(proposal: Proposal) -> PendingView:
+    queued = (
+        deepcopy(proposal.recovery.request.get("next_requests") or [])
+        if proposal.recovery is not None
+        else []
+    )
     return PendingView(
         id=str(proposal.id),
         kind=proposal.kind,
@@ -201,11 +197,35 @@ def pending_view(proposal: Proposal) -> PendingView:
         target_id=proposal.appointment_id,
         service_ids=list(proposal.service_ids or []),
         unclear_count=proposal.unclear_count,
+        next_requests=queued,
     )
 
 
+async def _resolve_target_appt(
+    appointments: AppointmentService,
+    upcoming_by_id: dict[str, Appointment],
+    target_cache: dict[str, Appointment | None],
+    target_id: str | None,
+    user_id: str,
+) -> Appointment | None:
+    """Resolve an appointment owned by `user_id`, checking in-memory upcoming appointments first."""
+    if not target_id:
+        return None
+    if target_id in upcoming_by_id:
+        return upcoming_by_id[target_id]
+    if target_id not in target_cache:
+        appt = await appointments.get_by_id(target_id)
+        target_cache[target_id] = appt if (appt is not None and appt.user_id == user_id) else None
+    return target_cache[target_id]
+
+
 async def load_snapshot(
-    db: AsyncIOMotorDatabase, user: User, *, asked_at: datetime, thread_id: str,
+    db: AsyncIOMotorDatabase,
+    user: User,
+    *,
+    asked_at: datetime,
+    thread_id: str,
+    turn_id: str | None = None,
 ) -> TurnSnapshot:
     """Load current business data for the authorized thread."""
     now_local = to_local(asked_at)
@@ -218,18 +238,100 @@ async def load_snapshot(
 
     user_id = str(user.id)
     (
-        shop_hours, shop_status, upcoming_appts, proposal,
+        shop_hours, shop_status, upcoming_appts, proposal, live_prop, retime_rev,
     ) = await asyncio.gather(
         shop.get_hours(),
         shop.get_status(),
         appointments.upcoming_for(user),
         proposals.latest(user, thread_id=thread_id),
+        proposals.peek_live_pending(user, thread_id=thread_id, now=asked_at),
+        proposals.active_retime_revision(user, thread_id=thread_id, now=asked_at, turn_id=turn_id),
     )
 
     upcoming_appts = upcoming_appts[:_MAX_UPCOMING]
-    all_ids = sorted({sid for appt in upcoming_appts for sid in appt.service_ids})
-    names_by_id = await _service_names(catalog, all_ids)
+    upcoming_by_id = {str(appt.id): appt for appt in upcoming_appts}
+    target_cache: dict[str, Appointment | None] = {}
+
+    upcoming_ids = [canonical_service_id(sid) for appt in upcoming_appts for sid in appt.service_ids]
+    ground_ids: list[str] = []
+    live_sids: list[str] = []
+    live_next_raw: list[dict] = []
+    live_next_sids: list[list[str]] = []
+    previous_at: Moment | None = None
+
+    if live_prop is not None:
+        live_sids = [canonical_service_id(s) for s in (live_prop.service_ids or [])]
+        if not live_sids and live_prop.appointment_id:
+            target = await _resolve_target_appt(
+                appointments, upcoming_by_id, target_cache, live_prop.appointment_id, user_id,
+            )
+            if target is not None:
+                live_sids = [canonical_service_id(s) for s in target.service_ids]
+        if live_prop.kind == "move":
+            if live_prop.target_snapshot is not None:
+                previous_at = _local_moment(live_prop.target_snapshot.start_at)
+            elif live_prop.appointment_id:
+                target = await _resolve_target_appt(
+                    appointments, upcoming_by_id, target_cache, live_prop.appointment_id, user_id,
+                )
+                if target is not None:
+                    previous_at = _local_moment(target.start_at)
+        ground_ids.extend(live_sids)
+        live_next_raw = (
+            deepcopy(live_prop.recovery.request.get("next_requests") or [])
+            if live_prop.recovery is not None
+            else []
+        )
+        for q in live_next_raw:
+            q_sids = [canonical_service_id(s) for s in (q.get("service_ids") or [])]
+            if not q_sids and q.get("target_id"):
+                q_target = await _resolve_target_appt(
+                    appointments, upcoming_by_id, target_cache, q.get("target_id"), user_id,
+                )
+                if q_target is not None:
+                    q_sids = [canonical_service_id(s) for s in q_target.service_ids]
+            live_next_sids.append(q_sids)
+            ground_ids.extend(q_sids)
+
+    if retime_rev is not None:
+        ground_ids.extend(canonical_service_id(s) for s in (retime_rev.service_ids or []))
+        for q in retime_rev.next_requests or []:
+            ground_ids.extend(canonical_service_id(s) for s in (q.get("service_ids") or []))
+
+    all_ids = sorted(set(upcoming_ids) | set(ground_ids))
+    found_catalog = await catalog.find_by_ids(all_ids) if all_ids else {}
+    names_by_id = {sid: svc.name for sid, svc in found_catalog.items()}
     upcoming = [_appointment_view(appt, names_by_id) for appt in upcoming_appts]
+
+    live_pending: LivePendingView | None = None
+    if live_prop is not None:
+        for q, q_sids in zip(live_next_raw, live_next_sids):
+            q_names = [names_by_id[s] for s in q_sids if s in names_by_id]
+            if q_names:
+                q["service_names"] = q_names
+        live_pending = LivePendingView(
+            id=str(live_prop.id),
+            kind=live_prop.kind,
+            at=_local_moment(live_prop.start_at),
+            expires_at=live_prop.expires_at,
+            created_this_turn=ensure_aware(live_prop.created_at) >= ensure_aware(asked_at),
+            target_id=live_prop.appointment_id,
+            previous_at=previous_at,
+            service_ids=live_sids,
+            service_names=[names_by_id[s] for s in live_sids if s in names_by_id],
+            next_requests=live_next_raw,
+        )
+
+    service_prices = [
+        ServicePriceView(
+            service_id=sid,
+            name=svc.name,
+            price_min=svc.price_min,
+            price_max=svc.price_max,
+        )
+        for sid in dict.fromkeys(ground_ids)
+        if (svc := found_catalog.get(sid)) is not None
+    ]
 
     customer = CustomerView(
         id=user_id,
@@ -247,6 +349,9 @@ async def load_snapshot(
         shop_status=shop_status,
         upcoming=upcoming,
         pending=_pending_view(proposal, now=asked_at),
+        live_pending=live_pending,
+        service_prices=service_prices,
+        retime_revision=retime_rev,
     )
 
 
@@ -259,6 +364,13 @@ def _render_today(now: datetime) -> str:
     local = to_local(now)
     weekday = _WEEKDAYS_VI[local.weekday()]
     return f"Today: {local.date().isoformat()} ({weekday}) {local.strftime('%H:%M')}"
+
+
+def render_spoken_today(now: datetime) -> str:
+    """Render natural spoken Vietnamese Today line for Orchestrator Zone A."""
+    local = to_local(now)
+    weekday = _WEEKDAYS_VI[local.weekday()]
+    return f"Today: {weekday} {local.day}/{local.month}/{local.year}, {local.strftime('%H:%M')}"
 
 
 def _render_address(snapshot: TurnSnapshot) -> str:
@@ -288,10 +400,11 @@ def _render_calendar(snapshot: TurnSnapshot) -> str:
     return f"Calendar (14 days): {items}"
 
 
-def _render_upcoming(snapshot: TurnSnapshot) -> str:
+def render_upcoming(snapshot: TurnSnapshot, *, header: str = "Upcoming") -> str:
+    """Format upcoming appointments list with a configurable section header."""
     if not snapshot.upcoming:
-        return "Upcoming: none"
-    lines = ["Upcoming:"]
+        return f"{header}: none"
+    lines = [f"{header}:"]
     for appt in snapshot.upcoming:
         services = ", ".join(appt.service_names) if appt.service_names else "unspecified"
         note = f"; note: {appt.note}" if appt.note else ""
@@ -300,6 +413,10 @@ def _render_upcoming(snapshot: TurnSnapshot) -> str:
         lines.append(f"- {appt.id}: {appt.at.spoken} ({appt.at.iso}) — {services} "
                      f"services=[{ids}]{note}")
     return "\n".join(lines)
+
+
+def _render_upcoming(snapshot: TurnSnapshot) -> str:
+    return render_upcoming(snapshot, header="Upcoming")
 
 
 def _render_pending(snapshot: TurnSnapshot) -> str:
@@ -331,17 +448,28 @@ def _render_fact(fact: TurnFact) -> str:
     return f"agent_status {fact.agent} {fact.status}"
 
 
-def _render_facts(turn_facts: list[TurnFact]) -> str:
+def render_facts(turn_facts: list[TurnFact], *, header: str = "Facts this turn") -> str:
+    """Format turn facts list with a configurable section header."""
     if not turn_facts:
-        return "Facts this turn: none"
-    lines = ["Facts this turn:"] + [f"- {_render_fact(fact)}" for fact in turn_facts]
+        return f"{header}: none"
+    lines = [f"{header}:"] + [f"- {_render_fact(fact)}" for fact in turn_facts]
     return "\n".join(lines)
 
 
-def _render_memory(memory_text: Optional[str]) -> Optional[str]:
+def _render_facts(turn_facts: list[TurnFact]) -> str:
+    return render_facts(turn_facts, header="Facts this turn")
+
+
+def _render_memory(memory_text: str | None) -> str | None:
     if not memory_text:
         return None
     return f"{MEMORY_LABEL}\n{memory_text}"
+
+
+render_address = _render_address
+render_shop = _render_shop
+render_calendar = _render_calendar
+render_memory_block = _render_memory
 
 
 # Phần mỗi audience thấy — chủ dự án duyệt 08/11 (context engineering, task
@@ -359,7 +487,7 @@ _AUDIENCE_BLOCKS = {
 
 def render_context(
     snapshot: TurnSnapshot, *, audience: Audience, turn_facts: list[TurnFact],
-    memory_text: Optional[str], now: datetime,
+    memory_text: str | None, now: datetime,
 ) -> str:
     """Khối bối cảnh của một lượt — luôn đứng NGAY SAU system prompt, dòng
     đầu nêu ngày hôm nay (bẫy 8-9: không nằm trong phần prompt được cache,
@@ -394,13 +522,20 @@ class SnapshotHolder:
     `mark_stale()` rồi `current()` lần sau đọc lại."""
 
     def __init__(
-        self, db: AsyncIOMotorDatabase, user: User, *, asked_at: datetime, thread_id: str,
+        self,
+        db: AsyncIOMotorDatabase,
+        user: User,
+        *,
+        asked_at: datetime,
+        thread_id: str,
+        turn_id: str | None = None,
     ) -> None:
         self._db = db
         self._user = user
         self._asked_at = asked_at
         self._thread_id = thread_id
-        self._snapshot: Optional[TurnSnapshot] = None
+        self._turn_id = turn_id
+        self._snapshot: TurnSnapshot | None = None
         # Tăng mỗi lần `mark_stale()` (Task 13): một lần đọc bắt đầu TRƯỚC khi
         # DB đổi (vd hai tool cùng vòng, một cái vừa duyệt đề xuất) không được
         # thành bối cảnh của cả lượt — đọc lại tới khi không ai báo cũ giữa chừng.
@@ -410,7 +545,11 @@ class SnapshotHolder:
         while self._snapshot is None:
             generation = self._generation
             snapshot = await load_snapshot(
-                self._db, self._user, asked_at=self._asked_at, thread_id=self._thread_id,
+                self._db,
+                self._user,
+                asked_at=self._asked_at,
+                thread_id=self._thread_id,
+                turn_id=self._turn_id,
             )
             if generation == self._generation:
                 self._snapshot = snapshot

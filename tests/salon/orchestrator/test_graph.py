@@ -11,14 +11,16 @@ from langgraph.types import Command
 from pymongo import MongoClient
 
 from app.agents import checkpoint
-from app.agents.salon.orchestrator import agent, middleware, verify
+from app.agents.salon.orchestrator import agent, middleware
+from app.agents.salon.orchestrator import graph as graph_module
 from app.agents.salon.orchestrator.state import SalonContext
-from app.agents.salon.orchestrator.verify import TruthVerdict
-from app.agents.salon.shared.artifacts import VERIFY_HINT_MARK
 from app.agents.salon.shared.context import SnapshotHolder
-from app.agents.salon.turn.ledger import TurnLedger
+from app.agents.salon.shared.ledger import TurnLedger
 from app.core.clock import now_utc, to_local
+from app.models.proposal import RetimeRevisionDoc
 from app.repositories.proposal import ProposalRepository
+from app.services.proposal import ProposalService
+from app.services.proposal_validator import ProposalValidator
 from tests.conftest import TEST_DB_NAME, TEST_MONGO_URI
 from tests.fakes import Hang, scripted, tool_call
 from tests.salon.orchestrator.test_middleware import THREAD_ID, _pending, recorder
@@ -44,6 +46,99 @@ def _model_filter():
     )
 
 
+def _queued_req(
+    intent_id: str,
+    hour: int | None,
+    service_ids: list[str] = (),
+    *,
+    kind: str = "book",
+    target=None,
+    asked_at=None,
+) -> dict:
+    at = tomorrow_at(hour) if hour is not None else None
+    base_day = at if at is not None else (target.start_at if target is not None else tomorrow_at(10))
+    now = asked_at or now_utc()
+    return {
+        "intent_id": intent_id,
+        "kind": kind,
+        "service_ids": list(service_ids),
+        "service_wanted": kind == "book" and bool(service_ids),
+        "day": {"iso": to_local(base_day).date().isoformat(), "spoken": "ngày mai"},
+        "held": moment(at) if at is not None else None,
+        "target_id": str(target.id) if target is not None else None,
+        "previous_at": moment(target.start_at) if target is not None else None,
+        "asks": [],
+        "opened_turn_id": "seed",
+        "progress_turn_id": "seed",
+        "expires_at": (now + timedelta(minutes=30)).isoformat(),
+    }
+
+
+async def _seed_queued_proposal(db, user, primary: dict, queued: list[dict], *, asked_at, thread_id: str = THREAD_ID):
+    validated = await ProposalValidator(db).validate(user, primary, asked_at=asked_at)
+    assert validated["status"] == "valid", validated
+    recovery = {
+        "request": {**primary, "next_requests": list(queued)},
+        "commit_turn_id": "seed",
+        "dropped_reported": False,
+    }
+    return await ProposalService(db).create_from_intent(
+        user,
+        thread_id=thread_id,
+        intent=primary,
+        validated=validated,
+        recovery=recovery,
+        asked_at=asked_at,
+    )
+
+
+async def _seed_retime_proposal(
+    db,
+    user,
+    *,
+    kind: str = "book",
+    day: str,
+    day_spoken: str,
+    service_ids: list[str] = (),
+    target_id: str | None = None,
+    previous_at: dict | None = None,
+    next_requests: list[dict] = (),
+    source_proposal_id: str = "p-ttl",
+    expires_at,
+    created_at=None,
+    thread_id: str = THREAD_ID,
+):
+    now = created_at or now_utc() - timedelta(minutes=2)
+    rev = RetimeRevisionDoc(
+        kind=kind,
+        day=day,
+        day_spoken=day_spoken,
+        service_ids=list(service_ids),
+        target_id=target_id,
+        previous_at=previous_at,
+        next_requests=list(next_requests),
+        source_proposal_id=source_proposal_id,
+        expires_at=expires_at,
+    )
+    return await ProposalRepository(db).insert(
+        {
+            "intent_id": f"retime-{source_proposal_id}",
+            "assembly_key": f"k-retime-{source_proposal_id}",
+            "kind": kind,
+            "start_at": tomorrow_at(15),
+            "duration_minutes": 45,
+            "service_ids": list(service_ids),
+            "appointment_id": target_id,
+            "status": "superseded",
+            "expires_at": now + timedelta(minutes=10),
+            "retime_revision": rev.model_dump(),
+        },
+        user_id=str(user.id),
+        thread_id=thread_id,
+        now=now,
+    )
+
+
 @pytest.fixture
 async def harness(test_db, monkeypatch):
     from app.agents.salon.orchestrator.graph import build_salon_graph
@@ -54,17 +149,12 @@ async def harness(test_db, monkeypatch):
     ledger = TurnLedger(test_db)
     monkeypatch.setattr(agent, "build_chat_model", lambda **kwargs: model)
     monkeypatch.setattr(middleware, "build_chat_model", lambda **kwargs: scripted([]))
-    monkeypatch.setattr(
-        verify,
-        "build_chat_model",
-        lambda **kwargs: scripted([TruthVerdict(ok=True)] * 20, tags=("verifier",)),
-    )
 
     async def build(turn_id, question="", *, kind="typed"):
         at = now_utc() + timedelta(seconds=1)
         ctx = SalonContext(str(user.id), turn_id, THREAD_ID, at, question, None)
         await ledger.start(turn_id=turn_id, user_id=ctx.user_id, thread_id=THREAD_ID, asked_at=at, kind=kind)
-        holder = SnapshotHolder(test_db, user, asked_at=at, thread_id=THREAD_ID)
+        holder = SnapshotHolder(test_db, user, asked_at=at, thread_id=THREAD_ID, turn_id=turn_id)
         graph = build_salon_graph(test_db, user, holder)
         return graph, ctx
 
@@ -98,7 +188,7 @@ async def test_resume_after_restart(test_db, harness):
         graph, ctx = await build("accept", kind="button")
         state = await graph.ainvoke(resume(current, "approve"), CONFIG, context=ctx)
         assert state["turn_id"] == ctx.turn_id
-        assert state["booking_control_result"]["status"] == "approved"
+        assert state["decision_status"] == "decided"
         assert state["proposal_interrupt_payload"] is None
         assert (await graph.aget_state(CONFIG)).next == ()
     assert model.calls == []
@@ -120,7 +210,7 @@ async def test_expired_button_vs_message(test_db, harness, action):
     if text:
         assert [m.text for m in state["messages"] if isinstance(m, HumanMessage)] == [text]
     else:
-        assert state["booking_control_result"]["status"] == "stale"
+        assert state["decision_status"] == "stale"
     assert (await test_db.proposals.find_one({"_id": proposal.id}))["status"] == "expired"
     assert await test_db.appointments.count_documents({}) == 0
 
@@ -202,7 +292,8 @@ async def test_cancel_change_time_rejected(test_db, harness):
     graph, ctx = await build("invalid", kind="button")
     before = await test_db.proposals.find_one({"_id": proposal.id})
     state = await graph.ainvoke(resume(current, "change_time"), CONFIG, context=ctx)
-    assert state["booking_control_result"] == {"status": "rejected", "code": "invalid_action_for_proposal"}
+    assert state["decision_status"] == "invalid_action"
+    assert "chỉ có thể xác nhận hoặc từ chối" in state["messages"][-1].text
     assert (await test_db.proposals.find_one({"_id": proposal.id})) == before
     assert (await test_db.appointments.find_one({"_id": target.id}))["status"] == "booked"
     assert model.calls == []
@@ -214,9 +305,9 @@ async def test_change_time_creates_retime_revision(test_db, harness):
     gate = await prepare(build)
     graph, ctx = await build("change-time", kind="button")
     state = await graph.ainvoke(resume(gate, "change_time"), CONFIG, context=ctx)
-    assert state["booking_intent"] is None
-    rev = state["retime_revision"]
-    assert rev is not None and rev["kind"] == "book" and rev["source_proposal_id"] == str(row.id)
+    assert "booking_intent" not in state and "retime_revision" not in state
+    rev = await ProposalService(test_db).active_retime_revision(user, thread_id=THREAD_ID, now=ctx.asked_at)
+    assert rev is not None and rev.kind == "book" and rev.source_proposal_id == str(row.id)
     assert "khung giờ nào" in state["messages"][-1].text
     assert (await test_db.proposals.find_one({"_id": row.id}))["status"] == "superseded"
     assert (await graph.aget_state(CONFIG)).next == () and model.calls == []
@@ -227,36 +318,39 @@ async def test_turn_start_keeps_outer_results():
 
     from app.agents.salon.orchestrator.middleware.turn_start import TurnStartMiddleware
 
-    dangling = tool_call("service_task", {"request": "search"})
+    dangling = tool_call("service_task", {"request": "search", "purpose": "inquiry"})
     dangling.id = "dangling"
     ctx = SalonContext("u", "recovered", THREAD_ID, now_utc(), "Chào", None)
-    state = {"messages": [AIMessage("Chào"), dangling], "turn_id": ctx.turn_id,
-             "booking_control_result": {"status": "approved"}, "booking_committed_turn_id": ctx.turn_id,
-             "verify_retries": 0, "booking_commit_result": {"status": "committed", "proposal_id": "p"}}
+    state = {
+        "messages": [AIMessage("Chào"), dangling],
+        "turn_id": ctx.turn_id,
+        "decision_status": "decided",
+        "dropped_notices": [],
+    }
     patch = await TurnStartMiddleware().abefore_agent(state, Runtime(context=ctx))
     assert list(patch) == ["messages"] and [m.id for m in patch["messages"]] == ["dangling"]
 
 
-async def test_nested_tool_rounds_plus_rewrite_at_budget(test_db, harness, monkeypatch):
+async def test_nested_tool_rounds_at_budget(test_db, harness, monkeypatch):
     from app.core.config import settings
 
     _, model, build = harness
-    monkeypatch.setattr(settings, "salon_model_calls_per_turn", 4)
+    monkeypatch.setattr(settings, "salon_model_calls_per_turn", 3)
     use_model(monkeypatch, scripted([tool_call("get_shop_hours", {}), result(status="ok")]))
     model.replies.extend([
         tool_call("shop_info_task", {"request": "Check hours"}),
         tool_call("remember_address", {"form": "cô"}),
-        AIMessage("Dạ tiệm mở từ 2026-11-30 lúc 08:00:00 ạ."),
         AIMessage("Dạ tiệm mở từ 8 giờ sáng ạ."),
     ])
     graph, ctx = await build("rounds", "Mấy giờ mở cửa?")
     child, = (g for n, g in graph.get_subgraphs() if n == "orchestrator")
     count = sum(1 for g in (graph, child) for n in g.nodes if n not in {"__start__", "__end__"})
     limit = agent.recursion_limit(graph)
-    assert limit == count * 5
+    assert limit == count * 4
     events = [e async for e in graph.astream_events({}, {**CONFIG, "recursion_limit": limit}, context=ctx, version="v2")]
     state = (await graph.aget_state(CONFIG)).values
-    assert len(model.calls) == 4 and state["verify_retries"] == 1 and state["verify_route"] == "done"
+    assert len(model.calls) == 3
+    assert "verify_retries" not in state and "verify_route" not in state
     assert "8 giờ" in state["messages"][-1].text
     for name in ("shop_info_task", "get_shop_hours"):
         assert [e["event"] for e in events if e["name"] == name and e["event"] in {
@@ -272,7 +366,6 @@ async def test_runner_emits_one_complete_with_native_pause_and_resumes_it(test_d
     model = recorder([AIMessage("Dạ em chào chị ạ.")])
     monkeypatch.setattr(agent, "build_chat_model", lambda **kwargs: model)
     monkeypatch.setattr(middleware, "build_chat_model", lambda **kwargs: scripted([]))
-    monkeypatch.setattr(verify, "build_chat_model", lambda **kwargs: scripted([TruthVerdict(ok=True)], tags=("verifier",)))
     row = await a_proposal(test_db, user)
     first = [e async for e in run_turn(test_db, user, "Chào em", client_message_id="hello")]
     assert [e.type for e in first] == ["turn_started", "complete"]
@@ -293,12 +386,21 @@ async def test_exact_button_retry_renders_committed_receipt_after_lost_checkpoin
     gate = await prepare(build)
     graph, ctx = await build("decision-retry", kind="button")
     ledger = TurnLedger(test_db)
-    holder = SnapshotHolder(test_db, user, asked_at=ctx.asked_at, thread_id=THREAD_ID)
-    await decide_and_advance({}, proposal_id=str(row.id), label="approve", change=None, db=test_db,
-                             user=user, thread_id=THREAD_ID, holder=holder, asked_at=ctx.asked_at,
-                             ledger=ledger, turn_id=ctx.turn_id)
+    holder = SnapshotHolder(test_db, user, asked_at=ctx.asked_at, thread_id=THREAD_ID, turn_id=ctx.turn_id)
+    await decide_and_advance(
+        test_db,
+        user,
+        proposal_id=str(row.id),
+        label="approve",
+        change=None,
+        thread_id=THREAD_ID,
+        holder=holder,
+        asked_at=ctx.asked_at,
+        ledger=ledger,
+        turn_id=ctx.turn_id,
+    )
     state = await graph.ainvoke(resume(gate, "approve"), CONFIG, context=ctx)
-    assert state["booking_control_result"]["status"] == "approved"
+    assert state["decision_status"] == "decided"
     assert "đặt xong" in state["messages"][-1].text
     assert await test_db.appointments.count_documents({}) == 1 and model.calls == []
 
@@ -311,17 +413,20 @@ async def test_fallback_preserves_pending_after_guard_exception(test_db, monkeyp
     await default_hours(test_db)
     slot_iso = tomorrow_at(17).isoformat()
     model = recorder([
-        tool_call("appointment_task", {"request": "Validate 5pm tomorrow"}),
+        tool_call("appointment_task", {"request": "Validate 5pm tomorrow", "purpose": "book"}),
         tool_call("propose_book", {"start_at": slot_iso, "service_ids": []}),
         AIMessage("Dạ em đã đặt xong lịch lúc 5 giờ chiều mai rồi ạ."),
     ])
     monkeypatch.setattr(agent, "build_chat_model", lambda **kwargs: model)
     monkeypatch.setattr(middleware, "build_chat_model", lambda **kwargs: scripted([]))
-    monkeypatch.setattr(
-        verify,
-        "build_chat_model",
-        lambda **kwargs: scripted([RuntimeError("guard unavailable")], tags=("verifier",)),
-    )
+
+    def _boom_finalize(*args, **kwargs):
+        async def _fail(state, runtime):
+            raise RuntimeError("finalize_reply unavailable")
+
+        return _fail
+
+    monkeypatch.setattr(graph_module, "build_finalize_reply_node", _boom_finalize)
     use_model(monkeypatch, scripted([
         tool_call("parse_time", {
             "date_kind": "relative_day", "relative_day": "tomorrow",
@@ -345,17 +450,16 @@ async def test_fallback_preserves_pending_after_guard_exception(test_db, monkeyp
 async def test_blocked_queue_expires_or_advances_at_the_gate(test_db, harness, action):
     from bson import ObjectId
 
-    from app.agents.salon.booking.lifecycle import prepare_proposal
-    from tests.salon.booking.test_lifecycle import active, request
-    from tests.salon.subagents import seed_services
-
     user, model, build = harness
-    await seed_services(test_db)
-    graph, ctx = await build("seed-queue")
-    holder = SnapshotHolder(test_db, user, asked_at=ctx.asked_at, thread_id=THREAD_ID)
-    intent = active(request("first", 10), request("second", 14))
-    patch = await prepare_proposal(intent, db=test_db, user=user, thread_id=THREAD_ID, holder=holder, asked_at=ctx.asked_at)
-    await graph.aupdate_state(CONFIG, patch, as_node="orchestrator")
+    ids = await seed_services(test_db)
+    _, seed_ctx = await build("seed-queue")
+    await _seed_queued_proposal(
+        test_db,
+        user,
+        _queued_req("first", 10, [ids["Sơn gel"]], asked_at=seed_ctx.asked_at),
+        [_queued_req("second", 14, [ids["Sơn gel"]], asked_at=seed_ctx.asked_at)],
+        asked_at=seed_ctx.asked_at,
+    )
     gate = await prepare(build)
     original = gate.value["proposal_id"]
     if action == "expire":
@@ -363,70 +467,91 @@ async def test_blocked_queue_expires_or_advances_at_the_gate(test_db, harness, a
     graph, ctx = await build("queue-action", kind="button")
     state = await graph.ainvoke(resume(gate, "approve" if action == "expire" else action), CONFIG, context=ctx)
     snapshot = await graph.aget_state(CONFIG)
-    assert state["booking_intent"] is None and model.calls == []
+    assert model.calls == []
     if action == "expire":
+        assert state["decision_status"] == "stale"
         assert snapshot.next == ()
         assert await test_db.proposals.count_documents({}) == 1
     else:
         new, = snapshot.interrupts
+        record = await TurnLedger(test_db).decision_for_turn(
+            user_id=str(user.id), thread_id=THREAD_ID, turn_id=ctx.turn_id,
+        )
+        promoted = await ProposalService(test_db).get_live_pending(user, thread_id=THREAD_ID)
         assert new.id != gate.id and new.value["proposal_id"] != original
-        assert new.value["proposal_id"] == state["booking_control_result"]["next_proposal_id"]
+        assert promoted is not None and promoted.intent_id == "second"
+        assert new.value["proposal_id"] == str(promoted.id)
+        assert record is not None and record.decision.proposal_id == original
         assert await test_db.proposals.count_documents({"status": "pending"}) == 1
 
 
 @pytest.mark.parametrize("activity", ["before_deadline", "at_deadline", "prepare_only"])
 async def test_semantic_ttl_uses_trusted_customer_activity(test_db, harness, activity):
-    await seed_services(test_db)
-    _, model, build = harness
+    ids = await seed_services(test_db)
+    user, model, build = harness
     graph, ctx = await build("activity", "Chào em")
     day = to_local(tomorrow_at(15)).date()
-    rev = {
-        "kind": "book",
-        "day": day.isoformat(),
-        "day_spoken": moment(tomorrow_at(15))["spoken"].split(", ", 1)[0],
-        "service_ids": ["blk-45"],
-        "target_id": None,
-        "previous_at": None,
-        "next_requests": [],
-        "source_proposal_id": "p-ttl",
-        "expires_at": (ctx.asked_at + timedelta(seconds=int(activity == "before_deadline"))).isoformat(),
-    }
-    await graph.aupdate_state(CONFIG, {"retime_revision": rev}, as_node="orchestrator")
+    retime_prop = await _seed_retime_proposal(
+        test_db,
+        user,
+        day=day.isoformat(),
+        day_spoken=moment(tomorrow_at(15))["spoken"].split(", ", 1)[0],
+        service_ids=[ids["Sơn gel"]],
+        source_proposal_id="p-ttl",
+        expires_at=ctx.asked_at + timedelta(seconds=int(activity == "before_deadline")),
+    )
     model.replies.append(AIMessage("Dạ em chào chị ạ."))
     state = await graph.ainvoke({"prepare_only": activity == "prepare_only"}, CONFIG, context=ctx)
+    active_rev = await ProposalService(test_db).active_retime_revision(user, thread_id=THREAD_ID, now=ctx.asked_at)
     if activity == "at_deadline":
-        assert state["retime_revision"] is None
+        assert active_rev is None
         assert len(state["dropped_notices"]) == 1
+        assert state["dropped_retime_proposal_ids"] == [str(retime_prop.id)]
         assert "Sơn gel" in state["dropped_notices"][0]
         assert "chưa làm" in state["messages"][-1].text
     elif activity == "before_deadline":
-        assert state["retime_revision"] == rev
+        assert active_rev is not None and active_rev.day == day.isoformat()
         assert state["dropped_notices"] == []
+        assert state["dropped_retime_proposal_ids"] == []
     else:
-        assert state["retime_revision"] == rev
+        saved = await test_db.proposals.find_one({"_id": retime_prop.id})
+        assert saved["retime_revision"]["dropped_reported"] is False
         assert not state.get("messages") and not state.get("last_customer_at") and model.calls == []
 
 
 async def test_entry_resets_prior_turn(harness):
     _, model, build = harness
     graph, ctx = await build("fresh", "Chào em")
-    stale = {"turn_id": "old", "turn_kind": "button", "turn_facts": [{"kind": "old"}],
-             "booking_committed_turn_id": "old", "booking_commit_result": {"status": "cleared"},
-             "booking_control_result": {"status": "stale"}, "pending_decided": True,
-             "proposals_created": 1, "failed_calls": ["service"], "verify_retries": 1,
-             "verify_route": "retry", "dropped_notices": ["old notice"],
-             "dropped_proposal_ids": ["old-prop"], "decide_calls": 1}
+    stale = {
+        "turn_id": "old",
+        "turn_kind": "button",
+        "decision_status": "stale",
+        "decision_route": "__end__",
+        "dropped_notices": ["old notice"],
+        "dropped_proposal_ids": ["old-prop"],
+        "dropped_retime_proposal_ids": ["old-retime"],
+    }
     await graph.aupdate_state(CONFIG, stale, as_node="orchestrator")
     model.replies.append(AIMessage("Dạ em chào chị ạ."))
     value = await graph.ainvoke({}, CONFIG, context=ctx)
-    assert {"turn_facts", "failed_calls", "proposals_created", "decide_calls"}.isdisjoint(value)
-    assert value["verify_retries"] == 0
-    assert value["verify_route"] == "done"
+    removed = {
+        "booking_intent",
+        "booking_committed_turn_id",
+        "booking_commit_result",
+        "booking_control_result",
+        "pending_outcome",
+        "retime_revision",
+        "pending_decided",
+    }
+    assert removed.isdisjoint(value)
+    assert "verify_retries" not in value
+    assert "verify_route" not in value
+    assert value["decision_status"] is None
+    assert value["decision_route"] == "prepare_approval"
     assert value["dropped_notices"] == []
     assert value["dropped_proposal_ids"] == []
-    assert value["booking_control_result"] is value["pending_outcome"] is None
-    assert value["booking_committed_turn_id"] is None
-    assert value["pending_decided"] is False and value["turn_kind"] == "typed"
+    assert value["dropped_retime_proposal_ids"] == []
+    assert value["turn_kind"] == "typed"
     assert value["turn_id"] == ctx.turn_id
 
 
@@ -451,19 +576,18 @@ async def test_production_ledger_contains_successful_service_evidence(test_db, m
 
     user = await a_user(test_db)
     await default_hours(test_db)
-    await seed_services(test_db)
+    ids = await seed_services(test_db)
     model = recorder([
-        tool_call("service_task", {"request": "Find gel price"}),
+        tool_call("service_task", {"request": "Find gel price", "purpose": "inquiry"}),
         AIMessage("Dạ sơn gel giá từ 120 đến 180 nghìn ạ."),
     ])
     monkeypatch.setattr(agent, "build_chat_model", lambda **kwargs: model)
     monkeypatch.setattr(middleware, "build_chat_model", lambda **kwargs: scripted([]))
-    monkeypatch.setattr(verify, "build_chat_model", lambda **kwargs: scripted([], tags=("verifier",)))
-    use_model(monkeypatch, scripted([tool_call("get_service", {"service_id": "blk-45"}), result(status="ok")]))
+    use_model(monkeypatch, scripted([tool_call("get_service", {"service_id": ids["Sơn gel"]}), result(status="ok")]))
     events = [e async for e in run_turn(test_db, user, "Sơn gel giá bao nhiêu?", client_message_id="price")]
     assert events[-1].type == "complete"
     row = await test_db.salon_turns.find_one({"user_id": str(user.id)})
-    assert [f["service_id"] for f in row["facts"] if f["kind"] == "service"] == ["blk-45"]
+    assert [f["service_id"] for f in row["facts"] if f["kind"] == "service"] == [ids["Sơn gel"]]
 
 
 async def test_old_decision_receipt_cannot_decide_a_different_live_proposal(test_db, harness):
@@ -473,17 +597,27 @@ async def test_old_decision_receipt_cannot_decide_a_different_live_proposal(test
     first = await _pending(test_db, user)
     graph, ctx = await build("existing-decision", kind="button")
     ledger = TurnLedger(test_db)
-    holder = SnapshotHolder(test_db, user, asked_at=ctx.asked_at, thread_id=THREAD_ID)
-    await decide_and_advance({}, proposal_id=str(first.id), label="reject", change=None, db=test_db,
-                             user=user, thread_id=THREAD_ID, holder=holder, asked_at=ctx.asked_at,
-                             ledger=ledger, turn_id=ctx.turn_id)
+    holder = SnapshotHolder(test_db, user, asked_at=ctx.asked_at, thread_id=THREAD_ID, turn_id=ctx.turn_id)
+    await decide_and_advance(
+        test_db,
+        user,
+        proposal_id=str(first.id),
+        label="reject",
+        change=None,
+        thread_id=THREAD_ID,
+        holder=holder,
+        asked_at=ctx.asked_at,
+        ledger=ledger,
+        turn_id=ctx.turn_id,
+    )
     second = await _pending(test_db, user, hour=17)
     gate = await prepare(build)
     assert gate.value["proposal_id"] == str(second.id)
     state = await graph.ainvoke(resume(gate, "approve"), CONFIG, context=ctx)
     assert (await test_db.proposals.find_one({"_id": second.id}))["status"] == "pending"
-    assert state["booking_commit_result"]["code"] == "proposal_invariant_conflict"
-    assert state["proposal_interrupt_payload"]["proposal_id"] == str(second.id)
+    assert state["decision_status"] == "stale"
+    assert state["proposal_interrupt_payload"] is None
+    assert (await graph.aget_state(CONFIG)).next == ()
     assert await test_db.appointments.count_documents({}) == 0 and model.calls == []
 
 
@@ -510,7 +644,6 @@ async def test_runner_rejects_empty_text_without_consuming_pending_gate(test_db,
     model = recorder([AIMessage("Dạ em chào chị ạ.")])
     monkeypatch.setattr(agent, "build_chat_model", lambda **kwargs: model)
     monkeypatch.setattr(middleware, "build_chat_model", lambda **kwargs: scripted([]))
-    monkeypatch.setattr(verify, "build_chat_model", lambda **kwargs: scripted([TruthVerdict(ok=True)], tags=("verifier",)))
     await a_proposal(test_db, user)
     first = [e async for e in run_turn(test_db, user, "Chào em", client_message_id="open")]
     config = {"configurable": {"thread_id": await latest_thread_id(test_db, user)}}
@@ -533,7 +666,7 @@ async def test_reentered_server_turn_keeps_its_successful_commit_fence(test_db, 
         result(status="ok"),
     ]))
     model.replies.extend([
-        tool_call("appointment_task", {"request": "Check 3pm and 4pm tomorrow"}),
+        tool_call("appointment_task", {"request": "Check 3pm and 4pm tomorrow", "purpose": "book"}),
         tool_call("propose_book", {"start_at": slot_15, "service_ids": []}),
         tool_call("propose_book", {"start_at": slot_16, "service_ids": []}),
         AIMessage("Dạ em đã tạo đề xuất đặt lịch lúc 3 giờ chiều mai và xếp tiếp lịch 4 giờ chiều mai ạ."),
@@ -541,10 +674,11 @@ async def test_reentered_server_turn_keeps_its_successful_commit_fence(test_db, 
     ])
     first = await graph.ainvoke({}, CONFIG, context=ctx)
     state = await graph.ainvoke({}, CONFIG, context=ctx)
-    assert state["booking_intent"] == first["booking_intent"] and state["booking_intent"]
-    assert state["booking_commit_result"] == first["booking_commit_result"]
-    assert state["booking_committed_turn_id"] == ctx.turn_id
+    assert state["proposal_interrupt_payload"]["proposal_id"] == first["proposal_interrupt_payload"]["proposal_id"]
     assert await test_db.proposals.count_documents({}) == 1
+    saved = await test_db.proposals.find_one({})
+    assert saved["recovery"]["commit_turn_id"] == ctx.turn_id
+    assert len(saved["recovery"]["request"]["next_requests"]) == 1
     assert [m.text for m in state["messages"] if isinstance(m, HumanMessage)] == [ctx.question]
 
 
@@ -563,10 +697,13 @@ async def test_direct_slot_conflict_without_alternatives_sets_retime_revision(te
 
     graph, ctx = await build("full-day", kind="button")
     state = await graph.ainvoke(resume(gate, "approve"), CONFIG, context=ctx)
-    assert state["pending_outcome"]["reason"] == "slot_taken"
-    assert state["pending_outcome"]["nearest"] == []
-    assert state["booking_intent"] is None
-    assert state["retime_revision"] is not None and state["retime_revision"]["kind"] == "book"
+    record = await TurnLedger(test_db).decision_for_turn(
+        user_id=str(user.id), thread_id=THREAD_ID, turn_id=ctx.turn_id,
+    )
+    assert record is not None and record.decision.reason == "slot_taken" and record.decision.nearest == []
+    rev = await ProposalService(test_db).active_retime_revision(user, thread_id=THREAD_ID, now=ctx.asked_at)
+    assert rev is not None and rev.kind == "book"
+    assert "retime_revision" not in state and "booking_intent" not in state
     assert (await graph.aget_state(CONFIG)).next == ()
     reply = state["messages"][-1].text
     assert "vừa có người đặt mất rồi" in reply and "giờ khác" in reply
@@ -578,17 +715,16 @@ async def test_direct_slot_conflict_without_alternatives_sets_retime_revision(te
 async def test_fresh_button_on_closed_proposal_ends_without_adopting_replacement(test_db, harness, closed):
     from bson import ObjectId
 
-    from app.agents.salon.booking.lifecycle import prepare_proposal
-    from tests.salon.booking.test_lifecycle import active, request
-    from tests.salon.subagents import seed_services
-
     user, model, build = harness
-    await seed_services(test_db)
-    graph, ctx = await build("park-queue")
-    holder = SnapshotHolder(test_db, user, asked_at=ctx.asked_at, thread_id=THREAD_ID)
-    first = await prepare_proposal(active(request("first", 10), request("queued", 14)), db=test_db, user=user,
-                                   thread_id=THREAD_ID, holder=holder, asked_at=ctx.asked_at)
-    await graph.aupdate_state(CONFIG, first, as_node="orchestrator")
+    ids = await seed_services(test_db)
+    _, seed_ctx = await build("park-queue")
+    await _seed_queued_proposal(
+        test_db,
+        user,
+        _queued_req("first", 10, [ids["Sơn gel"]], asked_at=seed_ctx.asked_at),
+        [_queued_req("queued", 14, [ids["Sơn gel"]], asked_at=seed_ctx.asked_at)],
+        asked_at=seed_ctx.asked_at,
+    )
     gate = await prepare(build)
     original = ObjectId(gate.value["proposal_id"])
     changes = {"expires_at": now_utc()} if closed == "expired" else {"status": "rejected"}
@@ -598,11 +734,10 @@ async def test_fresh_button_on_closed_proposal_ends_without_adopting_replacement
 
     graph, ctx = await build("fresh-stale-button", kind="button")
     state = await graph.ainvoke(resume(gate, "approve"), CONFIG, context=ctx)
-    assert state["booking_control_result"] == {"status": "stale"}
+    assert state["decision_status"] == "stale"
     assert state["proposal_interrupt_payload"] is None
     assert (await graph.aget_state(CONFIG)).next == ()
-    if closed == "expired":
-        assert state["booking_intent"] is None
+    assert await test_db.proposals.count_documents({"status": "pending"}) == 1
     assert await test_db.proposals.find_one({"_id": replacement.id}) == before
     assert await test_db.appointments.count_documents({}) == 0 and model.calls == []
 
@@ -612,7 +747,7 @@ async def test_approval_payload_includes_service_names_and_move_target_services(
     from app.services.appointment import AppointmentService
 
     user, _, build = harness
-    await seed_mock_catalogue(test_db)
+    ids = await seed_mock_catalogue(test_db)
     now = to_local(now_utc())
     start = now + timedelta(days=2)
     prop = await ProposalRepository(test_db).insert(
@@ -622,11 +757,11 @@ async def test_approval_payload_includes_service_names_and_move_target_services(
             "kind": "book",
             "start_at": start,
             "duration_minutes": 45,
-            "service_ids": ["nail-son-gel"],
+            "service_ids": [ids["Sơn gel"]],
             "status": "pending",
             "expires_at": now + timedelta(minutes=10),
             "recovery": {
-                "request": {"intent_id": "p-rev", "kind": "book", "service_ids": ["nail-son-gel"], "next_requests": []},
+                "request": {"intent_id": "p-rev", "kind": "book", "service_ids": [ids["Sơn gel"]], "next_requests": []},
                 "commit_turn_id": "turn-42",
                 "previous_digest": None,
                 "dropped_reported": False,
@@ -643,7 +778,7 @@ async def test_approval_payload_includes_service_names_and_move_target_services(
 
     # Also verify prepare_approval resolves target appointment services when move has service_ids=[]
     await test_db.proposals.delete_one({"_id": prop.id})
-    target = await AppointmentService(test_db).create(user, tomorrow_at(9), None, service_ids=["nail-son-gel"])
+    target = await AppointmentService(test_db).create(user, tomorrow_at(9), None, service_ids=[ids["Sơn gel"]])
     await ProposalRepository(test_db).insert(
         {
             "intent_id": "p-mv",
@@ -665,25 +800,11 @@ async def test_approval_payload_includes_service_names_and_move_target_services(
     assert "Sơn gel" in gate.value["summary"]
 
 
-async def test_prepare_approval_projects_live_proposal_and_clears_retime_revision(test_db, harness):
+async def test_prepare_approval_projects_live_proposal_purely_from_mongo(test_db, harness):
     user, _, build = harness
-    await seed_mock_catalogue(test_db)
+    ids = await seed_mock_catalogue(test_db)
     now = to_local(now_utc())
     start = now + timedelta(days=2)
-    queued_req = {
-        "intent_id": "q-next",
-        "kind": "book",
-        "service_ids": ["nail-son-gel"],
-        "service_wanted": True,
-        "day": {"iso": start.date().isoformat(), "spoken": "ngày kia"},
-        "held": {"iso": start.isoformat(), "spoken": "3 giờ chiều"},
-        "target_id": None,
-        "previous_at": None,
-        "asks": [],
-        "opened_turn_id": "turn-42",
-        "progress_turn_id": "turn-42",
-        "expires_at": (now + timedelta(minutes=30)).isoformat(),
-    }
     prop = await ProposalRepository(test_db).insert(
         {
             "intent_id": "p-rev",
@@ -691,27 +812,17 @@ async def test_prepare_approval_projects_live_proposal_and_clears_retime_revisio
             "kind": "book",
             "start_at": start,
             "duration_minutes": 45,
-            "service_ids": ["nail-son-gel"],
+            "service_ids": [ids["Sơn gel"]],
             "status": "pending",
             "expires_at": now + timedelta(minutes=10),
             "recovery": {
                 "request": {
                     "intent_id": "p-rev",
                     "kind": "book",
-                    "service_ids": ["nail-son-gel"],
-                    "service_wanted": True,
-                    "day": {"iso": start.date().isoformat(), "spoken": "ngày kia"},
-                    "held": {"iso": start.isoformat(), "spoken": "3 giờ chiều"},
-                    "target_id": None,
-                    "previous_at": None,
-                    "asks": [],
-                    "opened_turn_id": "turn-42",
-                    "progress_turn_id": "turn-42",
-                    "expires_at": (now + timedelta(minutes=30)).isoformat(),
-                    "next_requests": [queued_req],
+                    "service_ids": [ids["Sơn gel"]],
+                    "next_requests": [],
                 },
                 "commit_turn_id": "turn-42",
-                "previous_digest": None,
                 "dropped_reported": False,
             },
         },
@@ -720,41 +831,20 @@ async def test_prepare_approval_projects_live_proposal_and_clears_retime_revisio
         now=now,
     )
     graph, ctx = await build("turn-42")
-    await graph.aupdate_state(
-        CONFIG,
-        {
-            "retime_revision": {
-                "kind": "book",
-                "day": start.date().isoformat(),
-                "day_spoken": "ngày kia",
-                "service_ids": ["nail-son-gel"],
-                "target_id": None,
-                "previous_at": None,
-                "next_requests": [],
-                "source_proposal_id": "prev",
-                "expires_at": (now + timedelta(minutes=30)).isoformat(),
-            },
-        },
-        as_node="orchestrator",
-    )
     state = await graph.ainvoke({"prepare_only": True}, CONFIG, context=ctx)
+    assert state["proposal_interrupt_payload"]["proposal_id"] == str(prop.id)
     assert "Sơn gel" in state["proposal_interrupt_payload"]["summary"]
-    assert state["booking_intent"]["status"] == "proposal_pending"
-    assert state["booking_intent"]["blocked_by_proposal_id"] == str(prop.id)
-    assert state["booking_commit_result"] == {"status": "committed", "proposal_id": str(prop.id)}
-    assert state["booking_committed_turn_id"] == "turn-42"
-    assert state["retime_revision"] is None
+    assert "booking_intent" not in state and "booking_commit_result" not in state and "retime_revision" not in state
 
-    # A different turn (e.g. reopen) projects payload & intent without overwriting booking_committed_turn_id
+    # Reopening on a later turn re-projects the same live MongoDB proposal payload cleanly.
     graph2, ctx2 = await build("open-later")
     state2 = await graph2.ainvoke({"prepare_only": True}, CONFIG, context=ctx2)
-    assert state2["booking_committed_turn_id"] == "turn-42"
-    assert state2["booking_intent"]["blocked_by_proposal_id"] == str(prop.id)
+    assert state2["proposal_interrupt_payload"]["proposal_id"] == str(prop.id)
 
 
 async def test_turn_entry_expires_retime_revision_and_queues_expired_drop_notice_on_typed_turn_only(test_db, harness):
     user, model, build = harness
-    await seed_mock_catalogue(test_db)
+    ids = await seed_mock_catalogue(test_db)
     now = to_local(now_utc())
     start = now + timedelta(days=2)
 
@@ -765,24 +855,23 @@ async def test_turn_entry_expires_retime_revision_and_queues_expired_drop_notice
             "kind": "book",
             "start_at": start,
             "duration_minutes": 45,
-            "service_ids": ["nail-son-gel"],
+            "service_ids": [ids["Sơn gel"]],
             "status": "expired",
             "expires_at": now - timedelta(minutes=1),
             "recovery": {
                 "request": {
                     "intent_id": "p-exp",
                     "kind": "book",
-                    "service_ids": ["nail-son-gel"],
+                    "service_ids": [ids["Sơn gel"]],
                     "held": {"iso": start.isoformat(), "spoken": "3 giờ chiều"},
                     "next_requests": [{
                         "intent_id": "q-exp",
                         "kind": "book",
-                        "service_ids": ["nail-son-gel"],
+                        "service_ids": [ids["Sơn gel"]],
                         "held": {"iso": (start + timedelta(hours=1)).isoformat(), "spoken": "4 giờ chiều"},
                     }],
                 },
                 "commit_turn_id": "old-turn",
-                "previous_digest": None,
                 "dropped_reported": False,
             },
         },
@@ -790,40 +879,40 @@ async def test_turn_entry_expires_retime_revision_and_queues_expired_drop_notice
         thread_id=THREAD_ID,
         now=now - timedelta(minutes=20),
     )
-
-    expired_rev = {
-        "kind": "move",
-        "day": start.date().isoformat(),
-        "day_spoken": "ngày kia",
-        "service_ids": ["nail-son-gel"],
-        "target_id": "appt-1",
-        "previous_at": {"iso": start.isoformat(), "spoken": "2 giờ chiều"},
-        "next_requests": [],
-        "source_proposal_id": "p-old-rev",
-        "expires_at": (now - timedelta(seconds=10)).isoformat(),
-    }
+    retime_prop = await _seed_retime_proposal(
+        test_db,
+        user,
+        kind="move",
+        day=start.date().isoformat(),
+        day_spoken="ngày kia",
+        service_ids=[ids["Sơn gel"]],
+        target_id="appt-1",
+        previous_at={"iso": start.isoformat(), "spoken": "2 giờ chiều"},
+        source_proposal_id="p-old-rev",
+        expires_at=now - timedelta(seconds=10),
+        created_at=now - timedelta(minutes=25),
+    )
 
     graph, ctx_prep = await build("prep-only")
-    await graph.aupdate_state(CONFIG, {"retime_revision": expired_rev, "verify_retries": 1}, as_node="orchestrator")
     prep_state = await graph.ainvoke({"prepare_only": True}, CONFIG, context=ctx_prep)
-    assert prep_state["retime_revision"] == expired_rev
     assert prep_state.get("dropped_notices") in (None, [])
+    assert (await test_db.proposals.find_one({"_id": retime_prop.id}))["retime_revision"]["dropped_reported"] is False
 
     graph, ctx_typed = await build("typed-drop", "Chào em")
     model.replies.append(AIMessage("Dạ em chào chị ạ."))
     typed_state = await graph.ainvoke({}, CONFIG, context=ctx_typed)
-    assert typed_state["verify_retries"] == 0
-    assert typed_state["verify_route"] == "done"
-    assert typed_state["retime_revision"] is None
+    assert "verify_retries" not in typed_state
+    assert "verify_route" not in typed_state
     assert len(typed_state["dropped_notices"]) == 2
     assert typed_state["dropped_proposal_ids"] == [str(exp_prop.id)]
+    assert typed_state["dropped_retime_proposal_ids"] == [str(retime_prop.id)]
     assert all("Sơn gel" in n and "chưa làm" in n for n in typed_state["dropped_notices"])
     assert "chưa làm" in typed_state["messages"][-1].text
 
 
 async def test_turn_entry_sweeps_past_ttl_pending_proposal_and_emits_drop_notice_on_typed_turn_only(test_db, harness):
     user, model, build = harness
-    await seed_mock_catalogue(test_db)
+    ids = await seed_mock_catalogue(test_db)
     now = to_local(now_utc())
     start = now + timedelta(days=2)
 
@@ -831,7 +920,7 @@ async def test_turn_entry_sweeps_past_ttl_pending_proposal_and_emits_drop_notice
         return {
             "intent_id": intent_id,
             "kind": "book",
-            "service_ids": ["nail-son-gel"],
+            "service_ids": [ids["Sơn gel"]],
             "service_wanted": True,
             "day": {"iso": at.date().isoformat(), "spoken": "ngày kia"},
             "held": {"iso": at.isoformat(), "spoken": "3 giờ chiều"},
@@ -850,7 +939,7 @@ async def test_turn_entry_sweeps_past_ttl_pending_proposal_and_emits_drop_notice
             "kind": "book",
             "start_at": start,
             "duration_minutes": 45,
-            "service_ids": ["nail-son-gel"],
+            "service_ids": [ids["Sơn gel"]],
             "status": "pending",
             "expires_at": expires_at,
             "recovery": {
@@ -859,7 +948,6 @@ async def test_turn_entry_sweeps_past_ttl_pending_proposal_and_emits_drop_notice
                     "next_requests": [_req(q_id, start + timedelta(hours=1))],
                 },
                 "commit_turn_id": "old-turn",
-                "previous_digest": None,
                 "dropped_reported": False,
             },
         }
@@ -881,25 +969,17 @@ async def test_turn_entry_sweeps_past_ttl_pending_proposal_and_emits_drop_notice
     assert saved_btn["status"] == "expired" and saved_btn["recovery"]["dropped_reported"] is False
     await test_db.proposals.delete_one({"_id": p_btn.id})
 
-    # 2) Typed turn sweeps a still-pending past-TTL proposal (even without checkpoint booking_intent)
-    #    and emits its drop-and-tell notice; prepare_only also handles naive intent expires_at safely.
+    # 2) Typed turn sweeps a still-pending past-TTL proposal and emits its drop-and-tell notice;
+    #    prepare_only does not emit notices or mark drops reported.
     p_sweep = await ProposalRepository(test_db).insert(
         _queued_doc("p-sweep-exp", "q-sweep-exp", expires_at=now - timedelta(minutes=1)),
         user_id=str(user.id),
         thread_id=THREAD_ID,
         now=now - timedelta(minutes=20),
     )
-    graph, ctx_prep = await build("prep-naive-exp")
-    naive_intent = {
-        **_req("prep-naive", start),
-        "expires_at": (now - timedelta(minutes=1)).replace(tzinfo=None).isoformat(),
-        "status": "collecting",
-        "blocked_by_proposal_id": None,
-        "next_requests": [],
-    }
-    await graph.aupdate_state(CONFIG, {"booking_intent": naive_intent}, as_node="orchestrator")
+    graph, ctx_prep = await build("prep-only-sweep")
     prep_state = await graph.ainvoke({"prepare_only": True}, CONFIG, context=ctx_prep)
-    assert prep_state["booking_intent"] is None
+    assert prep_state.get("dropped_notices") in (None, [])
 
     graph, ctx_typed = await build("typed-sweep", "Chào em")
     model.replies.append(AIMessage("Dạ em chào chị ạ."))
@@ -911,106 +991,125 @@ async def test_turn_entry_sweeps_past_ttl_pending_proposal_and_emits_drop_notice
     assert "Sơn gel" in typed_state["dropped_notices"][0] and "chưa làm" in typed_state["messages"][-1].text
 
 
-@pytest.mark.parametrize("second_passes", [True, False], ids=["retry_then_pass", "second_fail_fallback"])
-async def test_salon_graph_verify_reply_loop(test_db, harness, monkeypatch, second_passes):
-    user, model, build = harness
+@pytest.mark.parametrize(
+    "broken_reply",
+    [
+        AIMessage(""),
+        AIMessage(
+            "Dạ để em đặt cho chị...",
+            invalid_tool_calls=[{"name": "propose_book", "args": '{"start_at": ', "id": "bad-1", "error": "json"}],
+        ),
+    ],
+    ids=["empty_reply", "invalid_tool_calls"],
+)
+async def test_salon_graph_finalize_reply_fallback_on_empty_or_invalid_tool_calls(
+    test_db, harness, monkeypatch, broken_reply,
+):
+    _, model, build = harness
     slot_iso = tomorrow_at(15).isoformat()
     use_model(monkeypatch, scripted([
         tool_call("parse_time", {"date_kind": "relative_day", "relative_day": "tomorrow", "hour": 3, "part_of_day": "chieu", "purpose": "booking_slot"}),
         tool_call("hold_slot", {"iso": slot_iso}),
         result(status="ok"),
     ]))
-    verdicts = [
-        TruthVerdict(ok=False, violation="claims_completed", offending_phrase="em đã đặt xong"),
-        TruthVerdict(ok=True) if second_passes else TruthVerdict(
-            ok=False, violation="claims_completed", offending_phrase="em đã đặt xong",
-        ),
-    ]
-    verifier_model = scripted(verdicts, tags=("verifier",))
-    monkeypatch.setattr(verify, "build_chat_model", lambda **kwargs: verifier_model)
-
-    attempt2_text = (
-        "Dạ em đã tạo đề xuất đặt lịch lúc 3 giờ chiều mai để chị bấm nút xác nhận trên thẻ ạ."
-        if second_passes
-        else "Dạ em đã đặt xong lịch lúc 3 giờ chiều mai cho chị rồi ạ."
-    )
     model.replies.extend([
-        tool_call("appointment_task", {"request": "Check 3pm tomorrow"}),
+        tool_call("appointment_task", {"request": "Check 3pm tomorrow", "purpose": "book"}),
         tool_call("propose_book", {"start_at": slot_iso, "service_ids": []}),
-        AIMessage("Dạ em đã đặt xong lịch lúc 3 giờ chiều mai rồi ạ."),
-        AIMessage(attempt2_text),
+        broken_reply,
     ])
 
-    graph, ctx = await build("verify-loop", "Đặt lịch 3 giờ chiều mai")
-    state = await graph.ainvoke({}, CONFIG, context=ctx)
+    graph, ctx = await build("finalize-fallback", "Đặt lịch 3 giờ chiều mai")
+    custom_events = [
+        (raw["name"], dict(raw.get("data") or {}))
+        async for raw in graph.astream_events({}, CONFIG, context=ctx, version="v2")
+        if raw.get("event") == "on_custom_event"
+    ]
     snapshot = await graph.aget_state(CONFIG)
+    state = snapshot.values
 
-    assert len(model.calls) == 4
-    assert len(verifier_model.calls) == 2
-    assert state["verify_retries"] == 1
-    assert state["verify_route"] == "done"
-    assert any(VERIFY_HINT_MARK in m.additional_kwargs for m in model.calls[-1])
-    assert not any(VERIFY_HINT_MARK in m.additional_kwargs for m in state["messages"])
+    assert len(model.calls) == 3
+    assert ("salon_stream_reset", {}) in custom_events
     assert len(snapshot.interrupts) == 1
-    if second_passes:
-        assert state["messages"][-1].text == attempt2_text
-    else:
-        assert state["messages"][-1].additional_kwargs.get("salon_source") == "code"
-        assert "đề xuất" in state["messages"][-1].text.lower()
+    assert state["messages"][-1].additional_kwargs.get("salon_source") == "code"
+    assert "đề xuất" in state["messages"][-1].text.lower()
+    assert not any(getattr(m, "invalid_tool_calls", None) for m in state["messages"])
+    assert "Dạ để em đặt cho chị..." not in state["messages"][-1].text
+
+
+async def test_salon_graph_finalize_reply_streams_option_b_drop_notice(test_db, harness, monkeypatch):
+    user, model, build = harness
+    ids = await seed_services(test_db)
+    now = to_local(now_utc())
+    start = tomorrow_at(15)
+    await _seed_retime_proposal(
+        test_db,
+        user,
+        kind="move",
+        day=start.date().isoformat(),
+        day_spoken="ngày mai",
+        service_ids=[ids["Sơn gel"]],
+        target_id="appt-old",
+        previous_at={"iso": tomorrow_at(14).isoformat(), "spoken": "2 giờ chiều mai"},
+        source_proposal_id="p-optb-graph",
+        expires_at=now + timedelta(minutes=30),
+    )
+    use_model(monkeypatch, scripted([
+        tool_call("parse_time", {"date_kind": "relative_day", "relative_day": "tomorrow", "hour": 3, "part_of_day": "chieu", "purpose": "booking_slot"}),
+        tool_call("hold_slot", {"iso": start.isoformat()}),
+        result(status="ok"),
+    ]))
+    streamed_reply = "Dạ em đã tạo đề xuất đặt lịch lúc 3 giờ chiều mai để chị xác nhận ạ."
+    model.replies.extend([
+        tool_call("appointment_task", {"request": "Check 3pm tomorrow", "purpose": "book"}),
+        tool_call("propose_book", {"start_at": start.isoformat(), "service_ids": []}),
+        AIMessage(streamed_reply),
+    ])
+
+    graph, ctx = await build("finalize-optb", "Đặt lịch 3 giờ chiều mai")
+    custom_events = [
+        (raw["name"], dict(raw.get("data") or {}))
+        async for raw in graph.astream_events({}, CONFIG, context=ctx, version="v2")
+        if raw.get("event") == "on_custom_event"
+    ]
+    state = (await graph.aget_state(CONFIG)).values
+
+    assert len(custom_events) == 1 and custom_events[0][0] == "salon_token"
+    suffix = custom_events[0][1]["text"]
+    assert "chưa làm" in suffix and "Sơn gel" in suffix
+    assert state["messages"][-1].text == f"{streamed_reply}{suffix}"
+    assert state["messages"][-1].additional_kwargs.get("salon_source") != "code"
 
 
 async def test_decision_replay_with_persisted_promotion_failures(test_db, harness, monkeypatch):
-    from app.agents.salon.booking.lifecycle import prepare_proposal
     from app.agents.salon.orchestrator import graph as graph_module
     from app.agents.salon.orchestrator.decide import decide_and_advance
     from app.services.appointment import AppointmentService
 
     user, model, build = harness
-    await seed_services(test_db)
+    ids = await seed_services(test_db)
     appts = AppointmentService(test_db)
-    a_block = await appts.create(user, tomorrow_at(10), None, service_ids=["blk-45"])
-    a_move = await appts.create(user, tomorrow_at(14), None, service_ids=["blk-45"])
+    a_block = await appts.create(user, tomorrow_at(10), None, service_ids=[ids["Sơn gel"]])
+    a_move = await appts.create(user, tomorrow_at(14), None, service_ids=[ids["Sơn gel"]])
 
-    graph, seed_ctx = await build("seed-dep")
-    holder = SnapshotHolder(test_db, user, asked_at=seed_ctx.asked_at, thread_id=THREAD_ID)
-
-    def _req(name: str, kind: str, *, hour: int | None, target) -> dict:
-        at = tomorrow_at(hour) if hour is not None else None
-        return {
-            "intent_id": name,
-            "kind": kind,
-            "service_ids": [] if kind in {"move", "cancel"} else ["blk-45"],
-            "service_wanted": kind == "book",
-            "day": {"iso": tomorrow_at(10).date().isoformat(), "spoken": "ngày mai"},
-            "held": moment(at) if at else None,
-            "target_id": str(target.id),
-            "previous_at": moment(target.start_at),
-            "asks": [],
-            "opened_turn_id": "seed-dep",
-            "progress_turn_id": "seed-dep",
-            "expires_at": (seed_ctx.asked_at + timedelta(minutes=30)).isoformat(),
-        }
-
-    intent = {
-        **_req("can-1", "cancel", hour=None, target=a_block),
-        "next_requests": [_req("mv-dep", "move", hour=10, target=a_move)],
-        "status": "collecting",
-        "blocked_by_proposal_id": None,
-    }
-    patch = await prepare_proposal(intent, db=test_db, user=user, thread_id=THREAD_ID, holder=holder, asked_at=seed_ctx.asked_at)
-    await graph.aupdate_state(CONFIG, patch, as_node="orchestrator")
+    _, seed_ctx = await build("seed-dep")
+    await _seed_queued_proposal(
+        test_db,
+        user,
+        _queued_req("can-1", None, kind="cancel", target=a_block, asked_at=seed_ctx.asked_at),
+        [_queued_req("mv-dep", 10, kind="move", target=a_move, asked_at=seed_ctx.asked_at)],
+        asked_at=seed_ctx.asked_at,
+    )
     gate = await prepare(build)
 
     graph, ctx = await build("dec-replay", kind="button")
     ledger = TurnLedger(test_db)
-    dec_holder = SnapshotHolder(test_db, user, asked_at=ctx.asked_at, thread_id=THREAD_ID)
+    dec_holder = SnapshotHolder(test_db, user, asked_at=ctx.asked_at, thread_id=THREAD_ID, turn_id=ctx.turn_id)
     await decide_and_advance(
-        {"booking_intent": patch["booking_intent"]},
+        test_db,
+        user,
         proposal_id=gate.value["proposal_id"],
         label="reject",
         change=None,
-        db=test_db,
-        user=user,
         thread_id=THREAD_ID,
         holder=dec_holder,
         asked_at=ctx.asked_at,
@@ -1024,6 +1123,120 @@ async def test_decision_replay_with_persisted_promotion_failures(test_db, harnes
     monkeypatch.setattr(graph_module, "decide_and_advance", _never_decide)
     state = await graph.ainvoke(resume(gate, "reject"), CONFIG, context=ctx)
     reply = state["messages"][-1].text
+    record = await ledger.decision_for_turn(user_id=str(user.id), thread_id=THREAD_ID, turn_id=ctx.turn_id)
     assert "chưa làm được" in reply and "còn trống" in reply
-    assert len(state["pending_outcome"]["promotion_failures"]) == 1
+    assert record is not None and len(record.decision.promotion_failures) == 1
     assert model.calls == []
+
+
+async def test_checkpoint_wipe_preserves_retime_revision_and_pending_proposal(test_db, harness):
+    user, model, build = harness
+    with MongoClient(TEST_MONGO_URI) as client:
+        checkpoint.set_checkpointer(MongoDBSaver(client, db_name=TEST_DB_NAME, serde=checkpoint.make_serde()))
+        row = await _pending(test_db, user)
+        gate = await prepare(build)
+        graph, ctx = await build("wipe-retime", kind="button")
+        await graph.ainvoke(resume(gate, "change_time"), CONFIG, context=ctx)
+
+        # Wipe every LangGraph checkpoint collection; MongoDB proposals remain intact.
+        await test_db.checkpoints.delete_many({})
+        await test_db.checkpoint_writes.delete_many({})
+
+        model.replies.append(AIMessage("Dạ chị muốn đặt mấy giờ ạ?"))
+        graph2, ctx2 = await build("after-wipe", "Chiều nay thì sao?")
+        await graph2.ainvoke({}, CONFIG, context=ctx2)
+        assert "Re-time available: kind=book" in model.calls[0][1].content
+        rev = await ProposalService(test_db).active_retime_revision(user, thread_id=THREAD_ID, now=ctx2.asked_at)
+        assert rev is not None and rev.source_proposal_id == str(row.id)
+
+        # Wipe again with a live pending proposal -> prepare_approval re-opens the exact card from MongoDB.
+        fresh = await _pending(test_db, user, hour=16)
+        await test_db.checkpoints.delete_many({})
+        await test_db.checkpoint_writes.delete_many({})
+        reopened = await prepare(build)
+        assert reopened.value["proposal_id"] == str(fresh.id)
+
+
+async def test_legacy_checkpoint_with_removed_booking_keys_runs_cleanly(test_db, harness):
+    import copy
+
+    _, model, build = harness
+    with MongoClient(TEST_MONGO_URI) as client:
+        saver = MongoDBSaver(client, db_name=TEST_DB_NAME, serde=checkpoint.make_serde())
+        checkpoint.set_checkpointer(saver)
+        model.replies.extend([AIMessage("Dạ chào chị ạ."), AIMessage("Dạ vâng ạ.")])
+        graph, ctx1 = await build("legacy-1", "Chào em")
+        await graph.ainvoke({}, CONFIG, context=ctx1)
+
+        # Inject all 7 removed pre-Approach-2 booking keys into the stored MongoDB checkpoint.
+        tup = await saver.aget_tuple(CONFIG)
+        assert tup is not None
+        legacy_cp = copy.deepcopy(tup.checkpoint)
+        legacy_cp["channel_values"].update({
+            "booking_intent": {"status": "collecting", "kind": "book"},
+            "booking_committed_turn_id": "legacy-1",
+            "booking_commit_result": {"status": "committed", "proposal_id": "old"},
+            "booking_control_result": {"status": "approved"},
+            "pending_outcome": {"outcome": "approved"},
+            "retime_revision": {"kind": "book", "day": "2026-12-14"},
+            "pending_decided": True,
+        })
+        parent_cfg = tup.parent_config or {"configurable": {"thread_id": THREAD_ID, "checkpoint_ns": ""}}
+        await saver.aput(parent_cfg, legacy_cp, tup.metadata, {})
+
+        graph2, ctx2 = await build("legacy-2", "Hỏi chút")
+        state = await graph2.ainvoke({}, CONFIG, context=ctx2)
+        assert state["messages"][-1].text == "Dạ vâng ạ."
+        assert "booking_intent" not in state and "retime_revision" not in state
+
+
+async def test_get_salon_graph_reuses_compiled_instance_and_isolates_customers(test_db, harness):
+    from app.agents.salon.orchestrator.graph import get_salon_graph
+
+    user_a, model, _ = harness
+    user_b = await a_user(test_db, phone="0987654321", name="Chú Hùng")
+    g1 = get_salon_graph(test_db)
+    g2 = get_salon_graph(test_db)
+    assert g1 is g2
+
+    model.replies.extend([AIMessage("Dạ em chào chị Lan ạ."), AIMessage("Dạ em chào chú Hùng ạ.")])
+    ledger = TurnLedger(test_db)
+    at = now_utc() + timedelta(seconds=1)
+    for idx, (cust, tid, thread) in enumerate([(user_a, "t-cache-a", "th-a"), (user_b, "t-cache-b", "th-b")]):
+        await ledger.start(turn_id=tid, user_id=str(cust.id), thread_id=thread, asked_at=at, kind="typed")
+        holder = SnapshotHolder(test_db, cust, asked_at=at, thread_id=thread, turn_id=tid)
+        ctx = SalonContext(str(cust.id), tid, thread, at, "Chào em", None, user=cust, holder=holder)
+        await g1.ainvoke({}, {"configurable": {"thread_id": thread}}, context=ctx)
+        assert len(model.calls) == idx + 1
+
+    assert "Address: chị Lan" in model.calls[0][1].content
+    assert "Address: chú Hùng" in model.calls[1][1].content
+    assert await test_db.rate_limits.count_documents({"key": f"llm:user:{user_a.id}"}) == 1
+    assert await test_db.rate_limits.count_documents({"key": f"llm:user:{user_b.id}"}) == 1
+
+
+async def test_get_salon_graph_rebuilds_when_wiring_or_settings_change(test_db, harness, monkeypatch):
+    from langgraph.checkpoint.memory import InMemorySaver
+
+    from app.agents.salon.orchestrator.graph import get_salon_graph, reset_salon_graph
+    from app.core.config import settings
+
+    _, _, _ = harness
+    g1 = get_salon_graph(test_db)
+    assert get_salon_graph(test_db) is g1
+
+    monkeypatch.setattr(settings, "salon_model_calls_per_turn", settings.salon_model_calls_per_turn + 1)
+    g2 = get_salon_graph(test_db)
+    assert g2 is not g1
+
+    checkpoint.set_checkpointer(InMemorySaver())
+    g3 = get_salon_graph(test_db)
+    assert g3 is not g2
+
+    monkeypatch.setattr(agent, "build_chat_model", lambda **kwargs: recorder([]))
+    g4 = get_salon_graph(test_db)
+    assert g4 is not g3
+
+    reset_salon_graph()
+    g5 = get_salon_graph(test_db)
+    assert g5 is not g4

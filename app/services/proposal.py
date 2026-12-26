@@ -7,6 +7,7 @@ the caller's Mongo transaction. The caller sends notices after commit.
 import asyncio
 import hashlib
 import json
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from typing import Literal, Optional
@@ -14,11 +15,12 @@ from typing import Literal, Optional
 from motor.motor_asyncio import AsyncIOMotorDatabase
 from pymongo.errors import DuplicateKeyError
 
-from app.core.clock import now_utc
+from app.core.clock import ensure_aware, now_utc
 from app.core.errors import AppError, NotFoundError
 from app.core.logging import get_logger
 from app.models.appointment import Appointment
-from app.models.proposal import Proposal
+from app.models.proposal import Proposal, RetimeRevisionDoc
+from app.models.service import canonical_service_id
 from app.models.user import User
 from app.repositories.proposal import ProposalRepository
 from app.services.appointment import AppointmentService
@@ -92,14 +94,34 @@ class PendingProposalConflict(AppError):
     message = "Đã có đề xuất đang chờ xác nhận trong cuộc trò chuyện này"
 
 
+@dataclass
+class ExpiredDrops:
+    """Expired queued proposals and unconsumed re-time revisions awaiting drop notices."""
+
+    queued_proposals: list[Proposal] = field(default_factory=list)
+    expired_retimes: list[Proposal] = field(default_factory=list)
+
+
+def _uid(user: User | str) -> str:
+    return str(user.id) if isinstance(user, User) else user
+
+
 class ProposalService:
     def __init__(self, db: AsyncIOMotorDatabase):
         self.repo = ProposalRepository(db)
         self.appointments = AppointmentService(db)
 
-    async def create_from_intent(self, user: User, *, thread_id: str, intent: dict,
-                                 validated: dict, recovery: dict | None = None) -> Proposal:
-        """Persist the validator's checked facts and recover only an identical assembly."""
+    async def create_from_intent(
+        self,
+        user: User,
+        *,
+        thread_id: str,
+        intent: dict,
+        validated: dict,
+        recovery: dict | None = None,
+        asked_at: datetime | None = None,
+    ) -> Proposal:
+        """Persist the validator's checked facts and consume any active re-time atomically."""
         if validated.get("status") != "valid":
             raise ValueError("A proposal requires valid booking facts")
         intent_id = intent["intent_id"]
@@ -118,6 +140,7 @@ class ProposalService:
         user_id = str(user.id)
         key = assembly_key(user_id, thread_id, intent_id, kind, start, ids, target, previous_at)
         now = now_utc()
+        cutoff = ensure_aware(asked_at or now)
         await self.repo.expire_pending(user_id, thread_id=thread_id, now=now)
         data = {
             "intent_id": intent_id, "assembly_key": key, "kind": kind, "start_at": start,
@@ -128,34 +151,145 @@ class ProposalService:
         }
         if recovery is not None:
             data["recovery"] = recovery
+        commit_turn_id = recovery.get("commit_turn_id") if isinstance(recovery, dict) else None
+
+        async def _insert_and_consume(session) -> Proposal:
+            inserted = await self.repo.insert(data, user_id=user_id, thread_id=thread_id, now=now, session=session)
+            await self.repo.consume_active_retime(
+                user_id,
+                thread_id=thread_id,
+                now=now,
+                cutoff=cutoff,
+                turn_id=commit_turn_id,
+                exclude_id=inserted.id,
+                session=session,
+            )
+            return inserted
+
         try:
-            return await self.repo.insert(data, user_id=user_id, thread_id=thread_id, now=now)
+            async with await self.repo.collection.database.client.start_session() as session:
+                return await session.with_transaction(_insert_and_consume)
         except DuplicateKeyError as exc:
             existing = await self.repo.by_assembly_key(user_id, key, thread_id=thread_id)
             if existing is not None:
                 return existing
             raise PendingProposalConflict() from exc
 
-    async def get(self, user: User, proposal_id: str, *, thread_id: str, session=None) -> Optional[Proposal]:
+    async def get(self, user: User | str, proposal_id: str, *, thread_id: str, session=None) -> Optional[Proposal]:
         """Đề xuất của CHÍNH khách, trạng thái đã chuẩn hoá lúc đọc: pending quá
         hạn → expired, approving treo quá 60 giây → failed (ghi lại vào DB)."""
-        proposal = await self.repo.get_owned(str(user.id), proposal_id, thread_id=thread_id, session=session)
+        uid = _uid(user)
+        proposal = await self.repo.get_owned(uid, proposal_id, thread_id=thread_id, session=session)
         if proposal is None:
             return None
         now = now_utc()
         if proposal.status == "pending" and proposal.expires_at <= now:
-            await self.repo.transition(proposal.id, "pending", "expired", user_id=str(user.id),
+            await self.repo.transition(proposal.id, "pending", "expired", user_id=uid,
                                        thread_id=thread_id, session=session)
-            return await self.repo.get_owned(str(user.id), proposal_id, thread_id=thread_id, session=session)
+            return await self.repo.get_owned(uid, proposal_id, thread_id=thread_id, session=session)
         if (proposal.status == "approving" and proposal.approving_at is not None
                 and now - proposal.approving_at > timedelta(seconds=APPROVING_STALE_SECONDS)):
             await self.repo.transition(proposal.id, "approving", "failed",
                                        {"error": "approving_stale"},
-                                       user_id=str(user.id), thread_id=thread_id,
+                                       user_id=uid, thread_id=thread_id,
                                        match={"approving_at": proposal.approving_at}, session=session)
             logger.warning("proposal_approving_stale", extra={"proposal_id": proposal_id})
-            return await self.repo.get_owned(str(user.id), proposal_id, thread_id=thread_id, session=session)
+            return await self.repo.get_owned(uid, proposal_id, thread_id=thread_id, session=session)
         return proposal
+
+    async def get_outstanding(self, user: User | str, *, thread_id: str) -> Optional[Proposal]:
+        """Latest live pending or approving proposal after expiry/stale normalization."""
+        row = await self.repo.outstanding(_uid(user), thread_id=thread_id)
+        if row is None:
+            return None
+        normalized = await self.get(user, str(row.id), thread_id=thread_id)
+        return normalized if normalized and normalized.status in ("pending", "approving") else None
+
+    async def get_live_pending(self, user: User | str, *, thread_id: str) -> Optional[Proposal]:
+        """Latest live pending proposal after expiry normalization."""
+        row = await self.get_outstanding(user, thread_id=thread_id)
+        return row if row and row.status == "pending" else None
+
+    async def peek_live_pending(self, user: User | str, *, thread_id: str, now: datetime) -> Optional[Proposal]:
+        """Read-only lookup of the latest unexpired pending proposal with zero DB writes."""
+        row = await self.repo.outstanding(_uid(user), thread_id=thread_id)
+        if row is not None and row.status == "pending" and ensure_aware(row.expires_at) > ensure_aware(now):
+            return row
+        return None
+
+    async def get_owned_raw(self, user: User | str, proposal_id: str, *, thread_id: str) -> Optional[Proposal]:
+        """Read an owned proposal without expiry transition side effects."""
+        return await self.repo.get_owned(_uid(user), proposal_id, thread_id=thread_id)
+
+    async def find_by_commit_turn(self, user: User | str, *, thread_id: str, turn_id: str) -> Optional[Proposal]:
+        return await self.repo.by_commit_turn(_uid(user), thread_id=thread_id, turn_id=turn_id)
+
+    async def find_by_assembly_key(self, user: User | str, key: str, *, thread_id: str) -> Optional[Proposal]:
+        return await self.repo.by_assembly_key(_uid(user), key, thread_id=thread_id)
+
+    async def append_next_request(
+        self,
+        user: User | str,
+        proposal_id: str,
+        queued_request: dict,
+        *,
+        thread_id: str,
+        commit_turn_id: str,
+    ) -> Optional[Proposal]:
+        return await self.repo.append_next_request(
+            _uid(user), proposal_id, queued_request, thread_id=thread_id, commit_turn_id=commit_turn_id,
+        )
+
+    async def active_retime_revision(
+        self,
+        user: User | str,
+        *,
+        thread_id: str,
+        now: datetime,
+        turn_id: str | None = None,
+    ) -> Optional[RetimeRevisionDoc]:
+        row = await self.repo.active_retime_revision(_uid(user), thread_id=thread_id, now=now, turn_id=turn_id)
+        return row.retime_revision if row else None
+
+    async def expire_and_collect_unreported_drops(
+        self,
+        user: User | str,
+        *,
+        thread_id: str,
+        now: datetime,
+    ) -> ExpiredDrops:
+        uid = _uid(user)
+        now_dt = ensure_aware(now)
+        await self.repo.expire_pending(uid, thread_id=thread_id, now=now_dt)
+        queued = await self.repo.unreported_expired_with_queue(uid, thread_id=thread_id)
+        retimes = await self.repo.unreported_expired_retimes(uid, thread_id=thread_id, now=now_dt)
+        return ExpiredDrops(queued_proposals=queued, expired_retimes=retimes)
+
+    async def mark_drops_reported(
+        self,
+        user: User | str,
+        *,
+        thread_id: str,
+        proposal_ids: Sequence[str] = (),
+        retime_proposal_ids: Sequence[str] = (),
+    ) -> None:
+        uid = _uid(user)
+        for prop_id in proposal_ids:
+            await self.repo.mark_dropped_reported(uid, prop_id, thread_id=thread_id)
+        for prop_id in retime_proposal_ids:
+            await self.repo.mark_retime_dropped_reported(uid, prop_id, thread_id=thread_id)
+
+    async def resolve_service_names(self, proposal: Proposal) -> list[str]:
+        """Resolve human service names for a proposal (falling back to move target)."""
+        sids = [canonical_service_id(s) for s in (proposal.service_ids or [])]
+        if not sids and proposal.appointment_id:
+            target = await self.appointments.get_by_id(proposal.appointment_id)
+            if target:
+                sids = [canonical_service_id(s) for s in target.service_ids]
+        if not sids:
+            return []
+        found = await self.appointments.catalog.find_by_ids(sids)
+        return [found[s].name for s in sids if s in found]
 
     async def approve(self, user: User, proposal_id: str, *, thread_id: str, turn_at: datetime,
                       session=None) -> ApprovalResult:
@@ -243,12 +377,24 @@ class ProposalService:
             user, p.start_at, p.note, service_ids=p.service_ids,
             checked_duration=p.duration_minutes, session=session)
 
-    async def mark_failed(self, user: User, proposal_id: str, error: str, *, thread_id: str,
-                          session=None) -> bool:
+    async def mark_failed(
+        self,
+        user: User,
+        proposal_id: str,
+        error: str,
+        *,
+        thread_id: str,
+        retime_revision: Optional[RetimeRevisionDoc] = None,
+        session=None,
+    ) -> bool:
         """Đóng đề xuất `pending` thành `failed` + `error` — nửa sau của
         `ApprovalFailed`: transaction duyệt đã abort (đề xuất về `pending`), caller
-        ghi lỗi này cùng outcome ledger trong một transaction riêng."""
-        flipped = await self.repo.transition(proposal_id, "pending", "failed", {"error": error},
+        ghi lỗi này cùng outcome ledger (và `retime_revision` nếu `slot_taken`)
+        trong một transaction riêng."""
+        extra: dict = {"error": error}
+        if retime_revision is not None:
+            extra["retime_revision"] = retime_revision.model_dump()
+        flipped = await self.repo.transition(proposal_id, "pending", "failed", extra,
                                              user_id=str(user.id), thread_id=thread_id, session=session)
         logger.info("proposal_failed", extra={"proposal_id": proposal_id, "error": error})
         return flipped
@@ -281,10 +427,28 @@ class ProposalService:
     async def reject(self, user: User, proposal_id: str, *, thread_id: str, session=None) -> bool:
         return await self._close(user, proposal_id, "rejected", thread_id=thread_id, session=session)
 
-    async def supersede(self, user: User, proposal_id: str, *, thread_id: str, session=None) -> bool:
-        return await self._close(user, proposal_id, "superseded", thread_id=thread_id, session=session)
+    async def supersede(
+        self,
+        user: User,
+        proposal_id: str,
+        *,
+        thread_id: str,
+        retime_revision: Optional[RetimeRevisionDoc] = None,
+        session=None,
+    ) -> bool:
+        extra = {"retime_revision": retime_revision.model_dump()} if retime_revision is not None else None
+        return await self._close(user, proposal_id, "superseded", extra=extra, thread_id=thread_id, session=session)
 
-    async def _close(self, user: User, proposal_id: str, status: str, *, thread_id: str, session=None) -> bool:
-        return await self.repo.transition(proposal_id, "pending", status, user_id=str(user.id),
+    async def _close(
+        self,
+        user: User,
+        proposal_id: str,
+        status: str,
+        *,
+        extra: dict | None = None,
+        thread_id: str,
+        session=None,
+    ) -> bool:
+        return await self.repo.transition(proposal_id, "pending", status, extra, user_id=str(user.id),
                                           thread_id=thread_id, match={"expires_at": {"$gt": now_utc()}},
                                           session=session)

@@ -35,7 +35,6 @@ from app.agents.salon.orchestrator.middleware.tool_limit import (
 )
 from app.agents.salon.orchestrator.middleware.tool_rules import ToolRulesMiddleware
 from app.agents.salon.orchestrator.middleware.turn_start import TurnStartMiddleware
-from app.agents.salon.orchestrator.middleware.turns import VERIFY_HINT_MARK
 from app.agents.salon.shared.context import SnapshotHolder
 from app.agents.salon.subagents.dispatch import MODEL_RETRY_DELAY_SECONDS, is_transient
 from app.core.config import settings
@@ -54,18 +53,17 @@ __all__ = [
     "SUMMARY_MIN_NEW_MESSAGES",
     "ToolRulesMiddleware",
     "TurnStartMiddleware",
-    "VERIFY_HINT_MARK",
     "orchestrator_middleware",
 ]
 
 
 def orchestrator_middleware(
     db: AsyncIOMotorDatabase,
-    user: User,
-    holder: SnapshotHolder,
-    store: Any,
+    user: User | None = None,
+    holder: SnapshotHolder | None = None,
+    store: Any = None,
 ) -> list[AgentMiddleware]:
-    """Orchestrator middleware stack for one turn, outer -> inner."""
+    """Orchestrator middleware stack (stateless across turns when user/holder come from SalonContext)."""
     return [
         TurnStartMiddleware(),
         # Model nén nhỏ, tag riêng, không stream. Lời gọi này đi thẳng, không qua
@@ -94,5 +92,5 @@ def orchestrator_middleware(
         ModelCallLimitMiddleware(run_limit=settings.salon_model_calls_per_turn, exit_behavior="error"),
         DomainToolCallLimitMiddleware(run_limit=settings.salon_tool_calls_per_turn, exit_behavior="error"),
         # Trong cùng: mỗi lần thử lại cũng được đếm.
-        BudgetMiddleware(db, str(user.id)),
+        BudgetMiddleware(db, str(user.id) if user is not None else None),
     ]

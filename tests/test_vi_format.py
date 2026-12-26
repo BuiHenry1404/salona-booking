@@ -4,7 +4,7 @@ import pathlib
 
 def test_only_socketio_and_main_import_app_agents():
     allowed = {
-        "app/services/socketio_service.py",
+        "app/realtime/socketio_service.py",
         "main.py",
     }
     root = pathlib.Path(__file__).resolve().parents[1]

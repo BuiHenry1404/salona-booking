@@ -20,7 +20,6 @@ from app.agents.salon.orchestrator.tools import (
     make_orchestrator_tools,
     resolve_known_day,
 )
-from app.agents.salon.shared.artifacts import VERIFY_HINT_MARK
 from app.agents.salon.shared.context import SnapshotHolder
 from app.core.clock import now_utc
 from app.repositories.user import UserRepository
@@ -77,10 +76,10 @@ def _schemas(tools) -> list[dict]:
 
 async def test_orchestrator_tool_schemas_do_not_change_between_turns(test_db):
     await default_hours(test_db)
-    await seed_services(test_db)
+    ids = await seed_services(test_db)
     busy = await a_user(test_db)
-    await AppointmentService(test_db).create(busy, tomorrow_at(10), None, service_ids=["blk-60"])
-    await _pending(test_db, busy, service_ids=["toc-nhuom"])
+    await AppointmentService(test_db).create(busy, tomorrow_at(10), None, service_ids=[ids["Gội hấp"]])
+    await _pending(test_db, busy, service_ids=[ids["Nhuộm"]])
     holder_a = SnapshotHolder(test_db, busy, asked_at=now_utc(), thread_id=THREAD_ID)
     quiet = await a_user(test_db, phone="0987654321", name="Chú Ba")
     holder_b = SnapshotHolder(test_db, quiet, asked_at=now_utc(), thread_id=THREAD_ID)
@@ -107,54 +106,49 @@ async def test_orchestrator_tool_schemas_do_not_change_between_turns(test_db):
         params = schema["function"]["parameters"]
         assert set(params["required"]) == set(params["properties"])
         assert "default" not in json.dumps(params)
-        assert "toc-nhuom" not in json.dumps(params)
+        assert ids["Nhuộm"] not in json.dumps(params)
 
 
 # ---------------------------------------------------------------------------
 # ToolRulesMiddleware rule table
 # ---------------------------------------------------------------------------
 
-_APPT = {"request": "Book tomorrow at 4pm"}
+_APPT = {"request": "Book tomorrow at 4pm", "purpose": "book"}
 _SHOP = {"request": "Is the shop open tomorrow at 9?"}
-_SVC = {"request": "Gel polish prices"}
-_BOOK = {"start_at": "2026-11-30T15:00:00+07:00", "service_ids": ["nail-son-gel"]}
+_SVC = {"request": "Gel polish prices", "purpose": "book"}
+_BOOK = {"start_at": "2026-11-30T15:00:00+07:00", "service_ids": ["65f1a0000000000000000001"]}
 _MOVE = {"target_id": "appt-1", "start_at": "2026-11-30T15:00:00+07:00", "service_ids": []}
 _CANCEL = {"target_id": "appt-1"}
-
-
-def _hint(codes: list[str]) -> HumanMessage:
-    return HumanMessage("fix", additional_kwargs={VERIFY_HINT_MARK: codes})
-
-
-def _prop_tm(name: str = "propose_book", status: str = "refused", turn_id: str = "turn-1") -> ToolMessage:
-    return ToolMessage(
-        content="{}",
-        name=name,
-        tool_call_id=uuid.uuid4().hex,
-        status="success",
-        artifact={"turn_id": turn_id, "domain": "proposal", "status": status},
-    )
 
 
 # (id, tool, args, setup, expected error_code or None = allowed)
 _RULES = [
     # 1 — schema validation & request content rules
     ("bad_args_extra_key_appt", "appointment_task", {**_APPT, "action": "validate_book"}, {}, "bad_args"),
+    ("bad_args_invalid_purpose_appt", "appointment_task", {**_APPT, "purpose": "check_availability"}, {}, "bad_args"),
+    ("bad_args_missing_purpose_appt", "appointment_task", {"request": "Book tomorrow at 4pm"}, {}, "bad_args"),
     ("bad_args_missing_key_shop", "shop_info_task", {}, {}, "bad_args"),
-    ("bad_args_extra_key_svc", "service_task", {**_SVC, "purpose": "catalog"}, {}, "bad_args"),
+    ("bad_args_invalid_purpose_svc", "service_task", {**_SVC, "purpose": "catalog"}, {}, "bad_args"),
+    ("bad_args_missing_purpose_svc", "service_task", {"request": "Gel polish prices"}, {}, "bad_args"),
+    ("bad_args_extra_key_svc", "service_task", {**_SVC, "extra": 1}, {}, "bad_args"),
     ("bad_args_extra_key_book", "propose_book", {**_BOOK, "extra": 1}, {}, "bad_args"),
     ("bad_args_missing_service_ids", "propose_book", {"start_at": "2026-11-30T15:00:00+07:00"}, {}, "bad_args"),
     ("bad_args_wrong_type_sids", "propose_book", {"start_at": "2026-11-30T15:00:00+07:00", "service_ids": "gel"}, {}, "bad_args"),
     ("bad_args_missing_target_move", "propose_move", {"start_at": "2026-11-30T15:00:00+07:00", "service_ids": []}, {}, "bad_args"),
     ("bad_args_missing_target_cancel", "propose_cancel", {}, {}, "bad_args"),
-    ("blank_request_appt", "appointment_task", {"request": "   "}, {}, "bad_args"),
-    ("blank_request_svc", "service_task", {"request": ""}, {}, "bad_args"),
-    ("iso_datetime_in_appt_request", "appointment_task", {"request": "Check 2026-11-30T15:00:00+07:00"}, {}, "bad_args"),
+    ("blank_request_appt", "appointment_task", {"request": "   ", "purpose": "book"}, {}, "bad_args"),
+    ("blank_request_svc", "service_task", {"request": "", "purpose": "inquiry"}, {}, "bad_args"),
+    ("iso_datetime_in_appt_request", "appointment_task", {"request": "Check 2026-11-30T15:00:00+07:00", "purpose": "inquiry"}, {}, "bad_args"),
     ("iso_date_in_shop_request", "shop_info_task", {"request": "Open on 2026-11-30?"}, {}, "bad_args"),
-    ("hhmmss_in_svc_request", "service_task", {"request": "Price at 15:00:00"}, {}, "bad_args"),
+    ("hhmmss_in_svc_request", "service_task", {"request": "Price at 15:00:00", "purpose": "inquiry"}, {}, "bad_args"),
     # 2 — valid calls
     ("valid_appt", "appointment_task", _APPT, {}, None),
+    ("valid_appt_move", "appointment_task", {"request": "Move 10am tomorrow to 9am", "purpose": "move"}, {}, None),
+    ("valid_appt_cancel", "appointment_task", {"request": "Cancel 10am tomorrow", "purpose": "cancel"}, {}, None),
+    ("valid_appt_inquiry", "appointment_task", {"request": "List upcoming appointments", "purpose": "inquiry"}, {}, None),
     ("valid_service", "service_task", _SVC, {}, None),
+    ("valid_service_change", "service_task", {"request": "Switch to gel", "purpose": "change_service"}, {}, None),
+    ("valid_service_inquiry", "service_task", {"request": "Hair price list", "purpose": "inquiry"}, {}, None),
     ("valid_shop", "shop_info_task", _SHOP, {}, None),
     ("valid_propose_book", "propose_book", _BOOK, {}, None),
     ("valid_propose_move", "propose_move", _MOVE, {}, None),
@@ -167,66 +161,6 @@ _RULES = [
     ("retry_once_allowed", "shop_info_task", _SHOP, {"failures": ["shop_info"]}, None),
     ("retry_exhausted", "shop_info_task", _SHOP, {"failures": ["shop_info", "shop_info"]}, "retry_exhausted"),
     ("other_agent_failed_twice", "appointment_task", _APPT, {"failures": ["shop_info", "shop_info"]}, None),
-    # 5 — verify_retries >= 1 rules
-    (
-        "retry_blocks_specialist",
-        "appointment_task",
-        _APPT,
-        {"state": {"verify_retries": 1}, "extra_messages": [_hint(["claims_card_missing"])]},
-        "rewrite_tool_forbidden",
-    ),
-    (
-        "retry_blocks_propose_on_unrelated_hint",
-        "propose_book",
-        _BOOK,
-        {"state": {"verify_retries": 1}, "extra_messages": [_hint(["unknown_price"])]},
-        "rewrite_tool_forbidden",
-    ),
-    (
-        "retry_allows_propose_book_on_card_missing",
-        "propose_book",
-        _BOOK,
-        {"state": {"verify_retries": 1}, "extra_messages": [_hint(["claims_card_missing"])]},
-        None,
-    ),
-    (
-        "retry_allows_propose_cancel_on_claims_completed",
-        "propose_cancel",
-        _CANCEL,
-        {"state": {"verify_retries": 1}, "extra_messages": [_hint(["claims_completed"])]},
-        None,
-    ),
-    (
-        "retry_allows_second_propose_in_same_round",
-        "propose_move",
-        _MOVE,
-        {
-            "state": {"verify_retries": 1},
-            "extra_messages": [_hint(["claims_card_missing"])],
-            "round": (["propose_cancel", "propose_move"], 1),
-        },
-        None,
-    ),
-    (
-        "retry_blocks_second_round_propose_after_post_hint_tool_message",
-        "propose_book",
-        _BOOK,
-        {
-            "state": {"verify_retries": 1},
-            "extra_messages": [_hint(["claims_card_missing"]), _prop_tm("propose_book", "refused")],
-        },
-        "rewrite_tool_forbidden",
-    ),
-    (
-        "retry_blocks_propose_when_turn_already_has_proposed_card",
-        "propose_book",
-        _BOOK,
-        {
-            "state": {"verify_retries": 1},
-            "extra_messages": [_prop_tm("propose_book", "proposed"), _hint(["claims_completed"])],
-        },
-        "rewrite_tool_forbidden",
-    ),
 ]
 
 
@@ -353,17 +287,18 @@ async def test_cancel_first_gate_orders_cancel_before_move_and_releases_on_refus
     ]
     state = {"messages": [HumanMessage("Hủy A rồi dời B"), AIMessage(content="", tool_calls=ai_calls)]}
     asked_at = now_utc()
+    ctx_1 = _context(user, asked_at=asked_at)
     req_move = ToolCallRequest(
         tool_call=ai_calls[0],
         tool=tools["propose_move"],
         state=state,
-        runtime=ToolRuntime(state=state, context=_context(user, asked_at=asked_at), config={}, stream_writer=lambda _: None, tool_call_id=move_id, store=None),
+        runtime=ToolRuntime(state=state, context=ctx_1, config={}, stream_writer=lambda _: None, tool_call_id=move_id, store=None),
     )
     req_cancel = ToolCallRequest(
         tool_call=ai_calls[1],
         tool=tools["propose_cancel"],
         state=state,
-        runtime=ToolRuntime(state=state, context=_context(user, asked_at=asked_at), config={}, stream_writer=lambda _: None, tool_call_id=cancel_id, store=None),
+        runtime=ToolRuntime(state=state, context=ctx_1, config={}, stream_writer=lambda _: None, tool_call_id=cancel_id, store=None),
     )
 
     order: list[str] = []
@@ -375,9 +310,12 @@ async def test_cancel_first_gate_orders_cancel_before_move_and_releases_on_refus
         order.append(f"end:{req.tool_call['name']}")
         return ToolMessage(content="ran", name=req.tool_call["name"], tool_call_id=req.tool_call["id"])
 
-    await asyncio.gather(
-        mw.awrap_tool_call(req_move, recording_handler),
-        mw.awrap_tool_call(req_cancel, recording_handler),
+    await asyncio.wait_for(
+        asyncio.gather(
+            mw.awrap_tool_call(req_move, recording_handler),
+            mw.awrap_tool_call(req_cancel, recording_handler),
+        ),
+        timeout=1.0,
     )
     assert order == [
         "start:propose_cancel",
@@ -393,17 +331,18 @@ async def test_cancel_first_gate_orders_cancel_before_move_and_releases_on_refus
         {"name": "propose_cancel", "args": {}, "id": bad_cancel_id, "type": "tool_call"},
     ]
     state_2 = {"messages": [HumanMessage("Hủy A rồi dời B"), AIMessage(content="", tool_calls=ai_calls_2)]}
+    ctx_2 = _context(user, asked_at=asked_at)
     req_move_2 = ToolCallRequest(
         tool_call=ai_calls_2[0],
         tool=tools["propose_move"],
         state=state_2,
-        runtime=ToolRuntime(state=state_2, context=_context(user, asked_at=asked_at), config={}, stream_writer=lambda _: None, tool_call_id=bad_move_id, store=None),
+        runtime=ToolRuntime(state=state_2, context=ctx_2, config={}, stream_writer=lambda _: None, tool_call_id=bad_move_id, store=None),
     )
     req_cancel_2 = ToolCallRequest(
         tool_call=ai_calls_2[1],
         tool=tools["propose_cancel"],
         state=state_2,
-        runtime=ToolRuntime(state=state_2, context=_context(user, asked_at=asked_at), config={}, stream_writer=lambda _: None, tool_call_id=bad_cancel_id, store=None),
+        runtime=ToolRuntime(state=state_2, context=ctx_2, config={}, stream_writer=lambda _: None, tool_call_id=bad_cancel_id, store=None),
     )
     res_move, res_cancel = await asyncio.wait_for(
         asyncio.gather(
@@ -439,8 +378,8 @@ async def test_parallel_appointment_tasks_are_allowed_through_create_agent(test_
     use_model(monkeypatch, scripted([tool_call("list_my_appointments", {}), result(status="ok")] * 2))
     model = scripted([
         tool_calls(
-            ("appointment_task", {"request": "List upcoming appointments"}),
-            ("appointment_task", {"request": "Check tomorrow morning"}),
+            ("appointment_task", {"request": "List upcoming appointments", "purpose": "inquiry"}),
+            ("appointment_task", {"request": "Check tomorrow morning", "purpose": "inquiry"}),
         ),
         AIMessage(content="Dạ em đã xem ạ."),
     ])
@@ -448,6 +387,7 @@ async def test_parallel_appointment_tasks_are_allowed_through_create_agent(test_
     msgs = _tool_messages(state)
     assert len(msgs) == 2
     assert all(m.status == "success" for m in msgs)
+    assert [m.artifact["purpose"] for m in msgs] == ["inquiry", "inquiry"]
 
 
 async def test_remember_address_rejects_unknown_form(test_db):
@@ -506,7 +446,7 @@ async def test_propose_book_marks_protected_synchronously_and_persists_proposal(
         protected_calls += 1
 
     model = scripted([
-        tool_call("appointment_task", {"request": "Book tomorrow at 3pm"}),
+        tool_call("appointment_task", {"request": "Book tomorrow at 3pm", "purpose": "book"}),
         tool_call("propose_book", {"start_at": at.isoformat(), "service_ids": []}),
         AIMessage(content="Dạ em đã tạo đề xuất đặt lịch 3 giờ chiều mai để chị xác nhận ạ."),
     ])
@@ -514,6 +454,8 @@ async def test_propose_book_marks_protected_synchronously_and_persists_proposal(
         test_db, user, model, question="Đặt 3 giờ chiều mai", mark_protected=mark_protected,
     )
     assert protected_calls == 1
+    appt_tm = [m for m in _tool_messages(state) if m.name == "appointment_task"][0]
+    assert appt_tm.artifact["purpose"] == "book"
     prop_tm = [m for m in _tool_messages(state) if m.name == "propose_book"][0]
     payload = json.loads(prop_tm.content)
     assert payload["status"] == "proposed"

@@ -19,7 +19,7 @@ def _dumps(payload: dict) -> str:
 def _view(service: Service) -> dict:
     """Một dịch vụ cho model: giá là KHOẢNG (VND), thời lượng tính bằng phút."""
     return {
-        "id": service.id,
+        "id": str(service.id),
         "name": service.name,
         "category": service.category,
         "price_min": service.price_min,
@@ -30,11 +30,14 @@ def _view(service: Service) -> dict:
 
 async def make_service_tools(ctx: RunContext) -> list[BaseTool]:
     catalog = ServiceCatalogService(ctx.db)
-    active_ids = [service.id for service in await catalog.list()]
+    active_ids = [str(service.id) for service in await catalog.list()]
 
     async def search_services(query: str) -> str:
-        found = await catalog.search(query)
-        return _dumps({"query": query, "services": [_view(service) for service in found]})
+        found = await catalog.search_with_match(query)
+        return _dumps({
+            "query": query,
+            "services": [{**_view(service), "match_type": match_type} for service, match_type in found],
+        })
 
     async def get_service(service_id: str) -> str:
         service = await catalog.get(service_id)
@@ -51,9 +54,10 @@ async def make_service_tools(ctx: RunContext) -> list[BaseTool]:
         StructuredTool.from_function(
             coroutine=search_services, name="search_services",
             description=(
-                "Find active services whose name matches `query`, as JSON `services` (each with "
-                "id, name, category, price_min, price_max in VND, duration_minutes). Use the "
-                "customer's own words for the service. An empty list means no match."),
+                "Find active services whose name or alias matches `query`, as JSON `services` (each with "
+                "id, name, category, price_min, price_max in VND, duration_minutes, and match_type "
+                '("full" or "partial")). Use the customer\'s own words for one service per call. '
+                "An empty list means no match."),
             args_schema=create_model(
                 "SearchServicesArgs", __base__=BaseModel,
                 query=(str, Field(description="The service as the customer named it.")),

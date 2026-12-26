@@ -41,13 +41,17 @@
   {
     "id": "two-bookings-one-message",
     "title": "Một tin xin hai lịch: đồng ý lịch đầu thì bot đề xuất lịch kế",
-    "source": "CONTEXT quyết định 20 + hàng đợi của booking intent",
+    "source": "CONTEXT quyết định 20 + hàng đợi của booking intent (lượt 1 đặt 2 lịch trong 1 tin tốn ~11 tool / 11 LLM calls nên đặt budget 14/2/16, vẫn bắt lỗi lặp cùng 1 tool > 2 lần)",
     "tags": ["booking", "multi-booking", "button"],
     "customer": {"full_name": "Nguyễn Thị Lan"},
     "turns": [
       {
         "say": "mai chị muốn sơn gel 2 giờ chiều, xong cắt tóc nữ 4 giờ chiều luôn",
-        "expect": {"proposal": {"day": {"offset": 1}, "time": "14:00", "services": ["Sơn gel"]}}
+        "expect": {
+          "budget": {"max_tool_calls": 14, "max_same_tool_calls": 2, "max_llm_calls": 16},
+          "proposal": {"day": {"offset": 1}, "time": "14:00", "services": ["Sơn gel"]},
+          "self_address": "chị"
+        }
       },
       {
         "press": "yes",
@@ -63,15 +67,19 @@
     ]
   },
   {
-    "id": "reject-by-text",
-    "title": "Từ chối đề xuất bằng nút (Composer Lock buộc dùng nút khi đề xuất đang chờ): không có lịch, không còn đề xuất chờ",
-    "source": "tự dựng (Decision Gate, chiều từ chối)",
-    "tags": ["booking", "decide-button"],
+    "id": "type-reject-while-pending",
+    "title": "Đang có đề xuất chờ: gõ từ chối bị Composer Lock chặn, bấm nút Không mới huỷ đề xuất",
+    "source": "tự dựng (thay reject-by-text vốn trùng book-and-reject-by-button; kiểm Composer Lock chiều từ chối)",
+    "tags": ["booking", "decide-button", "composer-lock"],
     "customer": {"full_name": "Nguyễn Thị Lan"},
     "turns": [
       {
         "say": "đặt chị cắt da tay 11 giờ sáng mai",
         "expect": {"proposal": {"day": {"offset": 1}, "time": "11:00", "services": ["Cắt da, sửa móng"]}}
+      },
+      {
+        "say": "thôi chị không đặt nữa",
+        "expect": {"allow_fallback": true, "no_proposal": true, "no_pending": false, "renewed_interrupt": false}
       },
       {
         "press": "no",
@@ -92,7 +100,7 @@
       },
       {
         "say": "à đổi sang 10 giờ đi em",
-        "expect": {"no_proposal": true, "no_pending": false, "renewed_interrupt": false}
+        "expect": {"allow_fallback": true, "no_proposal": true, "no_pending": false, "renewed_interrupt": false}
       },
       {
         "press": "change_time",
@@ -110,26 +118,26 @@
   {
     "id": "missing-time-asks",
     "title": "Có dịch vụ và ngày nhưng thiếu giờ: hỏi giờ, giữ phiên Đặt lịch",
-    "source": "tự dựng (phiên chờ, question_fields)",
+    "source": "tự dựng (phiên chờ, question_fields; bỏ asks '?' khớp taken-slot-then-new-time vì câu mời chọn giờ tiếng Việt kết bằng 'nhé.' vẫn đúng và đã kiểm booking_ask=time)",
     "tags": ["booking", "booking-intent"],
     "customer": {"full_name": "Nguyễn Thị Lan"},
     "turns": [
       {
         "say": "mai chị muốn sơn gel",
-        "expect": {"no_proposal": true, "asks": true, "booking_ask": "time"}
+        "expect": {"no_proposal": true, "booking_ask": "time"}
       }
     ]
   },
   {
     "id": "vague-service-asks",
     "title": "Dịch vụ chưa rõ loại ('làm móng'): hỏi rõ, không đề xuất",
-    "source": "CONTEXT quyết định 14 (service_unclear)",
+    "source": "CONTEXT quyết định 14 (service_unclear; kiểm bằng booking_ask=service từ service_task thay vì dấu '?')",
     "tags": ["booking", "service-clarify"],
     "customer": {"full_name": "Nguyễn Thị Lan"},
     "turns": [
       {
         "say": "mai 10 giờ chị qua làm móng nhé",
-        "expect": {"no_proposal": true, "asks": true}
+        "expect": {"no_proposal": true, "booking_ask": "service"}
       }
     ]
   },

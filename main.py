@@ -11,7 +11,7 @@ from app.core.config import settings
 from app.core.errors import AppError
 from app.core.logging import configure_logging
 from app.api.v1.routers import api_router
-from app.services.socketio_service import SocketIOService
+from app.realtime.socketio_service import SocketIOService
 from app.infrastructure.database import create_mongodb_connection
 
 # Configure structured logging
@@ -37,7 +37,11 @@ async def lifespan(app: FastAPI):
         app.state.db = mongo_db.get_database()
         app.state.settings = settings
 
-        from app.infrastructure.database import ensure_indexes
+        from app.infrastructure.database import (
+            ensure_indexes,
+            verify_service_schema_migrated,
+        )
+        await verify_service_schema_migrated(app.state.db)
         await ensure_indexes(app.state.db)
 
         # Migration một lần, idempotent (Task 13): tiền tố admin gõ sẵn trong
@@ -156,6 +160,11 @@ async def lifespan(app: FastAPI):
     if getattr(app.state, 'socketio_service', None):
         await app.state.socketio_service.sio.shutdown()
         logger.info("Socket.IO connections closed")
+
+    from app.agents.llm import close_http_clients
+    from app.agents.salon.orchestrator.graph import reset_salon_graph
+    reset_salon_graph()
+    await close_http_clients()
 
     if getattr(app.state, 'memory_store', None) is not None:
         from app.agents.salon.memory.store import set_store

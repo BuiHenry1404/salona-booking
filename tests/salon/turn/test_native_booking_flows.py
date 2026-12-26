@@ -8,12 +8,13 @@ a button (`ButtonReply` / `ResumeAction`) may decide it.
 """
 import pytest
 from bson import ObjectId
-from langchain_core.messages import AIMessage
+from langchain_core.messages import AIMessage, ToolMessage
 
 from app.agents.salon import ResumeAction
 from app.agents.salon.memory import store
 from app.core.clock import to_local
 from app.services.appointment import AppointmentService
+from app.services.service_catalog import ServiceCatalogService
 from scripts.smoke_native_booking import flow as smoke_flow
 from scripts.smoke_native_booking import validate_database_name
 from tests.fakes import tool_call
@@ -120,7 +121,7 @@ async def test_change_time_button_reopens_collecting_then_new_time_proposes_agai
     assert (await db.proposals.find_one({"_id": ObjectId(first["proposal"]["id"])}))["status"] == "superseded"
 
     model.replies.extend([
-        tool_call("appointment_task", {"request": "Hold 4pm tomorrow."}),
+        tool_call("appointment_task", {"request": "Hold 4pm tomorrow.", "purpose": "book"}),
         tool_call("propose_book", {"start_at": turns.ISO16, "service_ids": []}),
         AIMessage(f"Dạ vâng, em tạo đề xuất đặt chỗ {turns.S16} để chị Lan bấm nút xác nhận ạ."),
     ])
@@ -184,7 +185,7 @@ async def test_move_creates_a_pending_card_then_button_approves_it(salon, monkey
     appt = await turns.gel_at_10(db, user)
     move_text = f"Dạ vâng, em đã tạo đề xuất dời lịch sang {turns.S9} để chị Lan xác nhận ạ."
     turns.orchestrator(monkeypatch, [
-        tool_call("appointment_task", {"request": "Move the 10am appointment to 9am tomorrow."}),
+        tool_call("appointment_task", {"request": "Move the 10am appointment to 9am tomorrow.", "purpose": "move"}),
         tool_call("propose_move", {"target_id": str(appt.id), "start_at": turns.ISO9, "service_ids": []}),
         AIMessage(move_text),
     ])
@@ -207,14 +208,16 @@ async def test_move_creates_a_pending_card_then_button_approves_it(salon, monkey
     assert done["interrupt"] is None
     [moved] = await AppointmentService(db).upcoming_for(user)
     assert to_local(moved.start_at) == tomorrow_at(9)
-    assert moved.service_ids == ["nail-son-gel"]
+    svc = await ServiceCatalogService(db).get_by_name("Sơn gel")
+    assert svc is not None
+    assert moved.service_ids == [str(svc.id)]
 
 
 async def test_cancel_creates_a_pending_card_then_button_approves_it(salon, monkeypatch):
     db, user = salon
     appt = await turns.gel_at_10(db, user)
     turns.orchestrator(monkeypatch, [
-        tool_call("appointment_task", {"request": "Cancel the 10am appointment tomorrow."}),
+        tool_call("appointment_task", {"request": "Cancel the 10am appointment tomorrow.", "purpose": "cancel"}),
         tool_call("propose_cancel", {"target_id": str(appt.id)}),
         AIMessage(turns.CANCEL_10_TEXT),
     ])
@@ -230,6 +233,16 @@ async def test_cancel_creates_a_pending_card_then_button_approves_it(salon, monk
     assert await turns.booked_starts(db, user) == []
 
 
+def _last_service_id(messages) -> str:
+    for msg in reversed(messages):
+        if isinstance(msg, ToolMessage) and msg.name == "service_task" and msg.artifact:
+            for entry in msg.artifact.get("results", []):
+                services = entry.get("result", {}).get("services") or []
+                if services:
+                    return services[0]["id"]
+    raise AssertionError("service_task ToolMessage with service id not found")
+
+
 async def test_smoke_rejects_customer_visible_booking_confirmation_before_approval_card(test_db, monkeypatch):
     """`has_proposed_booking`/text heuristics still catch a premature "already booked"
     reply even when the production checkpoint shows a correctly pending card."""
@@ -238,9 +251,9 @@ async def test_smoke_rejects_customer_visible_booking_confirmation_before_approv
     await default_hours(test_db)
     answer = "Dạ em đã đặt sơn gel cho chị lúc 3 giờ chiều mai ạ."
     turns.orchestrator(monkeypatch, [
-        tool_call("service_task", {"request": "Identify gel polish."}),
+        tool_call("service_task", {"request": "Identify gel polish.", "purpose": "book"}),
         tool_call("appointment_task", turns.BOOK_15),
-        tool_call("propose_book", {"start_at": turns.ISO15, "service_ids": ["nail-son-gel"]}),
+        lambda msgs: tool_call("propose_book", {"start_at": turns.ISO15, "service_ids": [_last_service_id(msgs)]}),
         AIMessage(f"Em đề xuất sơn gel {turns.S15}, chị đồng ý không ạ?"),
     ])
     turns.subagents(monkeypatch, [
@@ -291,9 +304,9 @@ async def test_smoke_flow_runs_the_production_turn_boundary_end_to_end(
     store.set_store(MongoDBStore(test_db[store.MEMORY_COLLECTION].delegate))
     proposed = f"Em đề xuất sơn gel {turns.S15}, chị đồng ý không ạ?"
     model = turns.orchestrator(monkeypatch, [
-        tool_call("service_task", {"request": "Identify gel polish."}),
+        tool_call("service_task", {"request": "Identify gel polish.", "purpose": "book"}),
         tool_call("appointment_task", turns.BOOK_15),
-        tool_call("propose_book", {"start_at": turns.ISO15, "service_ids": ["nail-son-gel"]}),
+        lambda msgs: tool_call("propose_book", {"start_at": turns.ISO15, "service_ids": [_last_service_id(msgs)]}),
         AIMessage(proposed),
     ])
     turns.subagents(monkeypatch, [
@@ -314,7 +327,7 @@ async def test_smoke_flow_runs_the_production_turn_boundary_end_to_end(
         async def without_commit(*args, **kwargs):
             async for item in history(*args, **kwargs):
                 state = item.checkpoint["channel_values"]
-                if (state.get("booking_commit_result") or {}).get("status") != "committed":
+                if not state.get("proposal_interrupt_payload"):
                     yield item
 
         monkeypatch.setattr(saver, "alist", without_commit)
@@ -339,8 +352,8 @@ async def test_long_service_golden_preserves_adjacent_hour(test_db, monkeypatch)
     scenario = next(item for item in load_scenarios() if item.id == "long-service-overlaps-taken")
     at = tomorrow_at(13)
     turns.orchestrator(monkeypatch, [
-        tool_call("service_task", turns.DYE), tool_call("appointment_task", {"request": "HOLD exact requested slot"}),
-        tool_call("propose_book", {"start_at": at.isoformat(), "service_ids": ["toc-nhuom"]}),
+        tool_call("service_task", turns.DYE), tool_call("appointment_task", {"request": "HOLD exact requested slot", "purpose": "book"}),
+        lambda msgs: tool_call("propose_book", {"start_at": at.isoformat(), "service_ids": [_last_service_id(msgs)]}),
         AIMessage(f"Em đề xuất nhuộm tóc {turns.moment(at)['spoken']}, chị đồng ý không ạ?"),
     ])
     turns.subagents(monkeypatch, [

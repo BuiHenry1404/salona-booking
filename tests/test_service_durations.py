@@ -2,6 +2,7 @@
 from datetime import datetime, timedelta
 
 import pytest
+from bson import ObjectId
 
 from app.core.clock import TZ, now_utc
 from app.core.errors import SlotTakenError
@@ -30,16 +31,16 @@ def future_day():
     return date(2099, 8, 7)
 
 
-async def seed_services(db):
+async def seed_services(db) -> dict[str, str]:
     catalog = ServiceCatalogService(db)
-    await catalog.upsert_many([
-        Service(id="toc-nhuom", category="toc", name="Nhuộm", price_min=350000,
+    return await catalog.upsert_many([
+        Service(category="toc", name="Nhuộm", price_min=350000,
                 price_max=700000, duration_minutes=120),
-        Service(id="nail-son-gel", category="nail", name="Sơn gel", price_min=120000,
+        Service(category="nail", name="Sơn gel", price_min=120000,
                 price_max=180000, duration_minutes=45),
-        Service(id="toc-goi-say", category="toc", name="Gội sấy", price_min=50000,
+        Service(category="toc", name="Gội sấy", price_min=50000,
                 price_max=70000, duration_minutes=30),
-    ])
+    ], overwrite=True)
 
 
 def later():
@@ -52,21 +53,21 @@ async def a_user(db, phone="0912345678", name="Cô Lan"):
 
 
 async def test_dye_booking_reserves_only_the_fixed_window(test_db):
-    await seed_services(test_db)
+    ids = await seed_services(test_db)
     svc = AppointmentService(test_db)
     appt = await svc.create(make_user(), future_local(15), note="nhuộm tóc",
-                            service_ids=["toc-nhuom"])
+                            service_ids=[ids["Nhuộm"]])
     assert appt.duration_minutes == 120
-    assert appt.service_ids == ["toc-nhuom"]
+    assert appt.service_ids == [ids["Nhuộm"]]
     assert len(appt.slot_keys) == 4
     assert appt.slot_keys == slot_keys_for(appt.start_at, 60)
 
 
 async def test_dye_blocks_a_nail_customer_inside_its_window(test_db):
-    await seed_services(test_db)
+    ids = await seed_services(test_db)
     svc = AppointmentService(test_db)
     await svc.create(make_user(), future_local(15), note="nhuộm tóc",
-                     service_ids=["toc-nhuom"])
+                     service_ids=[ids["Nhuộm"]])
     other = make_user(phone="0938111222", name="Cô Hoa")
     with pytest.raises(SlotTakenError):
         await svc.create(other, future_local(15, 30), note=None)
@@ -82,65 +83,71 @@ async def test_no_service_uses_default_duration(test_db):
 
 
 async def test_move_keeps_old_duration_without_service_ids(test_db):
-    await seed_services(test_db)
+    ids = await seed_services(test_db)
     svc = AppointmentService(test_db)
     user = make_user()
     appt = await svc.create(user, future_local(15), note="nhuộm tóc",
-                            service_ids=["toc-nhuom"])
-    await test_db.services.update_one({"id": "toc-nhuom"}, {"$set": {"duration_minutes": 30}})
+                            service_ids=[ids["Nhuộm"]])
+    await test_db.services.update_one({"_id": ObjectId(ids["Nhuộm"])}, {"$set": {"duration_minutes": 30}})
     moved = await svc.reschedule(user, str(appt.id), future_local(16), note=None)
     assert moved.slot_keys == slot_keys_for(future_local(16), 60)
     assert moved.duration_minutes == 120
-    assert moved.service_ids == ["toc-nhuom"]
+    assert moved.service_ids == [ids["Nhuộm"]]
 
 
 async def test_move_with_service_ids_recomputes_duration(test_db):
-    await seed_services(test_db)
+    ids = await seed_services(test_db)
     svc = AppointmentService(test_db)
     user = make_user()
     appt = await svc.create(user, future_local(15), note="sơn gel",
-                            service_ids=["nail-son-gel"])
+                            service_ids=[ids["Sơn gel"]])
     assert appt.duration_minutes == 45
     moved = await svc.reschedule(user, str(appt.id), future_local(16), note=None,
-                                 service_ids=["nail-son-gel", "toc-nhuom"])
+                                 service_ids=[ids["Sơn gel"], ids["Nhuộm"]])
     assert moved.duration_minutes == 165
-    assert moved.service_ids == ["nail-son-gel", "toc-nhuom"]
+    assert moved.service_ids == [ids["Sơn gel"], ids["Nhuộm"]]
 
 
 async def test_closing_time_uses_booking_window_independently_of_estimate(test_db):
-    await seed_services(test_db)
+    ids = await seed_services(test_db)
     svc = AppointmentService(test_db)
     free = await svc.find_free_slots(future_day(), limit=200, duration_minutes=120)
     assert future_local(18, 15) not in free
     assert future_local(18) in free
-    await svc.create(make_user(), future_local(18), None, service_ids=["toc-nhuom"])
+    await svc.create(make_user(), future_local(18), None, service_ids=[ids["Nhuộm"]])
 
 
 async def test_proposal_create_computes_duration_from_services(test_db):
-    await seed_services(test_db)
+    ids = await seed_services(test_db)
     user = await a_user(test_db)
-    p = await prepare_proposal(test_db, user, "book", future_local(15), thread_id="main", service_ids=["toc-nhuom"])
+    p = await prepare_proposal(
+        test_db, user, "book", future_local(15), thread_id="main",
+        service_ids=[ids["Nhuộm"]],
+    )
     assert p.duration_minutes == 120
-    assert p.service_ids == ["toc-nhuom"]
+    assert p.service_ids == [ids["Nhuộm"]]
 
 
 async def test_approving_a_service_proposal_books_its_duration(test_db):
-    await seed_services(test_db)
+    ids = await seed_services(test_db)
     user = await a_user(test_db)
     proposals = ProposalService(test_db)
-    p = await prepare_proposal(test_db, user, "book", future_local(15), thread_id="main", service_ids=["toc-nhuom"])
+    p = await prepare_proposal(
+        test_db, user, "book", future_local(15), thread_id="main",
+        service_ids=[ids["Nhuộm"]],
+    )
     result = await proposals.approve(user, str(p.id), thread_id="main", turn_at=later())
     assert result.outcome == "approved"
     assert result.appointment.duration_minutes == 120
-    assert result.appointment.service_ids == ["toc-nhuom"]
+    assert result.appointment.service_ids == [ids["Nhuộm"]]
 
 
-@pytest.mark.parametrize("service_id", ["nail-son-gel", "toc-nhuom"])
-async def test_availability_and_index_agree_on_overlap_and_next_hour(test_db, service_id):
-    await seed_services(test_db)
+@pytest.mark.parametrize("service_name", ["Sơn gel", "Nhuộm"])
+async def test_availability_and_index_agree_on_overlap_and_next_hour(test_db, service_name):
+    ids = await seed_services(test_db)
     svc = AppointmentService(test_db)
     owner, other = make_user(), make_user()
-    appt = await svc.create(owner, future_local(14), None, service_ids=[service_id])
+    appt = await svc.create(owner, future_local(14), None, service_ids=[ids[service_name]])
     free = await svc.find_free_slots(future_day(), limit=100)
     assert future_local(14, 45) not in free
     assert future_local(15) in free
@@ -168,10 +175,10 @@ async def test_existing_legacy_keys_drive_reads_and_writes(test_db):
 
 
 async def test_failed_overlapping_move_preserves_original_booking(test_db):
-    await seed_services(test_db)
+    ids = await seed_services(test_db)
     svc = AppointmentService(test_db)
     user = make_user()
-    appt = await svc.create(user, future_local(9), None, service_ids=["nail-son-gel"])
+    appt = await svc.create(user, future_local(9), None, service_ids=[ids["Sơn gel"]])
     await svc.create(make_user(), future_local(10), None)
     with pytest.raises(SlotTakenError) as caught:
         await svc.reschedule(user, str(appt.id), future_local(9, 15), None)
@@ -180,13 +187,13 @@ async def test_failed_overlapping_move_preserves_original_booking(test_db):
 
 
 async def test_move_with_same_start_recomputes_explicit_services(test_db):
-    await seed_services(test_db)
+    ids = await seed_services(test_db)
     user = make_user()
     svc = AppointmentService(test_db)
-    original = await svc.create(user, future_local(9), None, service_ids=["toc-nhuom"])
+    original = await svc.create(user, future_local(9), None, service_ids=[ids["Nhuộm"]])
     updated = await svc.reschedule(user, str(original.id), future_local(9), None,
-                                   service_ids=["nail-son-gel"])
-    assert updated.service_ids == ["nail-son-gel"]
+                                   service_ids=[ids["Sơn gel"]])
+    assert updated.service_ids == [ids["Sơn gel"]]
     assert updated.duration_minutes == 45
     assert [a.id for a in await svc.upcoming_for(user)] == [updated.id]
 
@@ -201,12 +208,13 @@ async def test_move_into_owners_other_booking_preserves_both(test_db):
     assert [a.id for a in await svc.upcoming_for(owner)] == [first.id, second.id]
 
 
-@pytest.mark.parametrize("selected,expected", [(None, 120), (["nail-son-gel"], 45)])
-async def test_move_proposal_uses_the_checked_service_choice(test_db, selected, expected):
-    await seed_services(test_db)
+@pytest.mark.parametrize("selected_names,expected", [(None, 120), (["Sơn gel"], 45)])
+async def test_move_proposal_uses_the_checked_service_choice(test_db, selected_names, expected):
+    ids = await seed_services(test_db)
+    selected = [ids[name] for name in selected_names] if selected_names else None
     user = await a_user(test_db)
     old = await AppointmentService(test_db).create(
-        user, future_local(10), None, service_ids=["toc-nhuom"])
+        user, future_local(10), None, service_ids=[ids["Nhuộm"]])
     proposal = await prepare_proposal(test_db, user, "move", future_local(13), thread_id="a",
                                       target=old, service_ids=selected)
     doc = await test_db.proposals.find_one({"_id": proposal.id})
@@ -217,4 +225,4 @@ async def test_move_proposal_uses_the_checked_service_choice(test_db, selected, 
     result = await ProposalService(test_db).approve(user, str(proposal.id), thread_id="a", turn_at=later())
     assert result.outcome == "approved"
     assert result.appointment.duration_minutes == expected
-    assert result.appointment.service_ids == (selected or ["toc-nhuom"])
+    assert result.appointment.service_ids == (selected or [ids["Nhuộm"]])

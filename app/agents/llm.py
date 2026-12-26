@@ -1,34 +1,123 @@
-from typing import List, Literal, Optional
+import asyncio
+import weakref
+from typing import Literal, Optional
 
+import httpx
 from langchain_openai import AzureChatOpenAI, ChatOpenAI
 
 from app.core.config import settings
 
 SUPPORTED_CHAT_PROVIDERS = ("azure", "openai", "openai_compatible")
 
-# Trần mỗi lần gọi LLM (A-04: A không có, Azure treo là lượt treo theo). Các
-# node có `wait_for` 8 giây riêng (rewrite, phrase, analyze, timeparse — bẫy
-# #10) vẫn giữ trần của mình; con số này là lưới cuối cho mọi lần gọi.
+# Default per-call HTTP timeout (A-04); callers like the verifier can pass a shorter value.
 LLM_TIMEOUT_SECONDS = 20
 
+_AZURE_CONTENT_FILTER_MSG = (
+    "Azure has not provided the response due to a content filter being triggered"
+)
 
-def _missing(names: List[str]) -> str:
-    return ", ".join(names)
+# Per-event-loop keep-alive pool shared across orchestrator, subagents, verifier, summary, and memory
+# so subagent/verifier calls reuse warm TCP+TLS sockets instead of handshaking per invocation.
+_ASYNC_HTTP_CLIENTS: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, httpx.AsyncClient] = (
+    weakref.WeakKeyDictionary()
+)
 
 
-def _limits(timeout: float, max_retries: Optional[int]) -> dict:
-    limits = {"timeout": timeout}
+def _shared_async_http_client() -> Optional[httpx.AsyncClient]:
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        return None
+    client = _ASYNC_HTTP_CLIENTS.get(loop)
+    if client is None or client.is_closed:
+        client = httpx.AsyncClient(
+            limits=httpx.Limits(
+                max_connections=32,
+                max_keepalive_connections=16,
+                keepalive_expiry=60.0,
+            ),
+        )
+        _ASYNC_HTTP_CLIENTS[loop] = client
+    return client
+
+
+async def close_http_clients() -> None:
+    """Close the shared async HTTP client for the current event loop (called on shutdown)."""
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        return
+    client = _ASYNC_HTTP_CLIENTS.pop(loop, None)
+    if client is not None and not client.is_closed:
+        await client.aclose()
+
+
+def _raise_if_content_filter(raw: dict) -> None:
+    """Raise ValueError with preserved Azure filter metadata when a choice was filtered."""
+    nested = raw.get("chunk")
+    nested_dict = nested if isinstance(nested, dict) else {}
+    choices = raw.get("choices") or nested_dict.get("choices") or ()
+    prompt_filter_results = raw.get("prompt_filter_results")
+    if prompt_filter_results is None:
+        prompt_filter_results = nested_dict.get("prompt_filter_results")
+    for choice in choices:
+        if isinstance(choice, dict) and choice.get("finish_reason") == "content_filter":
+            exc = ValueError(_AZURE_CONTENT_FILTER_MSG)
+            exc._salon_response_metadata = {  # type: ignore[attr-defined]
+                "finish_reason": "content_filter",
+                "content_filter_results": choice.get("content_filter_results"),
+                "prompt_filter_results": prompt_filter_results,
+            }
+            raise exc
+
+
+class _SalonAzureChatOpenAI(AzureChatOpenAI):
+    """Preserve Azure `content_filter_results` before langchain_openai raises ValueError.
+
+    Stateless across invocations so a process-shared singleton can serve concurrent turns.
+    """
+
+    def _create_chat_result(self, response, generation_info=None):
+        if isinstance(response, dict):
+            raw = response
+        elif hasattr(response, "model_dump"):
+            raw = response.model_dump(warnings=False)
+        else:
+            raw = None
+        if isinstance(raw, dict):
+            _raise_if_content_filter(raw)
+        return super()._create_chat_result(response, generation_info)
+
+    def _convert_chunk_to_generation_chunk(
+        self,
+        chunk: dict,
+        default_chunk_class: type,
+        base_generation_info: Optional[dict],
+    ):
+        # Inspect before super(): Azure sends delta=None on filtered chunks (which super()
+        # drops as None) and empty choices on chunk 0 / final stream_usage chunks.
+        if isinstance(chunk, dict):
+            _raise_if_content_filter(chunk)
+        return super()._convert_chunk_to_generation_chunk(
+            chunk, default_chunk_class, base_generation_info
+        )
+
+
+def model_kwargs(
+    temperature: float,
+    streaming: bool,
+    timeout: float,
+    max_retries: Optional[int],
+    reasoning_effort: Optional[Literal["none", "low", "medium", "high"]],
+    stream_usage: Optional[bool] = None,
+) -> dict:
+    """Shared kwargs across providers. Drops `temperature` when `reasoning_effort` is set
+    because Azure gpt-5.4-mini returns HTTP 400 if both are sent together."""
+    kwargs: dict = {"streaming": streaming, "timeout": timeout}
+    if stream_usage is not None:
+        kwargs["stream_usage"] = stream_usage
     if max_retries is not None:
-        limits["max_retries"] = max_retries
-    return limits
-
-
-def model_kwargs(temperature: float, streaming: bool, timeout: float,
-                 max_retries: Optional[int],
-                 reasoning_effort: Optional[Literal["none", "low", "medium", "high"]]) -> dict:
-    """Kwargs chung cho mọi provider. Bật `reasoning_effort` thì BỎ `temperature`:
-    deployment gpt-5.4-mini trả 400 nếu gửi cả hai cùng lúc."""
-    kwargs: dict = {"streaming": streaming, **_limits(timeout, max_retries)}
+        kwargs["max_retries"] = max_retries
     if reasoning_effort is not None:
         kwargs["reasoning_effort"] = reasoning_effort
     else:
@@ -37,38 +126,33 @@ def model_kwargs(temperature: float, streaming: bool, timeout: float,
 
 
 def build_chat_model(
-    tags: Optional[List[str]] = None,
+    tags: Optional[list[str]] = None,
     temperature: float = 0.0,
     streaming: bool = True,
     timeout: float = LLM_TIMEOUT_SECONDS,
     max_retries: Optional[int] = None,
     reasoning_effort: Optional[Literal["none", "low", "medium", "high"]] = None,
+    stream_usage: Optional[bool] = None,
 ):
-    """Model cho một node cụ thể, theo `LLM_PROVIDER` trong .env.
+    """Build a chat model according to `LLM_PROVIDER` (azure, openai, openai_compatible).
 
-    `tags` là thứ cho phép lọc sự kiện stream: chỉ node respond được gắn
-    tag "respond", và chỉ token mang tag đó mới được đẩy ra màn hình khách.
-    Không có tags thì token JSON định tuyến của supervisor sẽ chạy ngang màn hình.
-
-    `streaming=False` dành cho những lượt gọi sinh JSON chứ không sinh câu trả
-    lời — parser thời gian ở task 4b là một. Không có gì để hiện dần cho khách xem.
-
-    `max_retries=None` giữ retry mặc định của SDK (như A) cho rewrite,
-    phrase, timeparse, analyze — cả bốn bọc `wait_for` 8 giây nên retry SDK
-    không kéo dài được bước. Supervisor truyền 1 và cũng bọc `wait_for` 8 giây
-    (review M4 I-1). Model agent truyền 0: ở đó
-    `ModelRetryMiddleware` thử lại đúng một lần — SDK thử thêm nữa là nhân số
-    lần gọi lên và vượt trần thời gian lượt (F11).
-
-    `reasoning_effort` bật reasoning cho deployment gpt-5.4-mini (các bộ phân
-    loại: supervisor, analyze, timeparse). Có giá trị thì KHÔNG gửi
-    `temperature` — Azure trả 400 nếu gửi cả hai.
-
-    Thiếu cấu hình thì ném lỗi nêu đúng TÊN BIẾN còn thiếu — không bao giờ kèm
-    giá trị secret.
+    Subagent, summary, and memory callers pass `streaming=False`; the Orchestrator
+    passes `streaming=True, stream_usage=True`. Agent callers pass `max_retries=0`
+    so `ModelRetryMiddleware` owns transient retries within turn budgets.
+    Missing configuration raises `RuntimeError` naming only the missing env vars (never secrets).
     """
     provider = settings.llm_provider
-    kw = model_kwargs(temperature, streaming, timeout, max_retries, reasoning_effort)
+    kw = model_kwargs(
+        temperature,
+        streaming,
+        timeout,
+        max_retries,
+        reasoning_effort,
+        stream_usage=stream_usage,
+    )
+    http_async_client = _shared_async_http_client()
+    if http_async_client is not None:
+        kw["http_async_client"] = http_async_client
 
     if provider == "azure":
         missing = [
@@ -78,9 +162,9 @@ def build_chat_model(
             ) if not value
         ]
         if missing:
-            raise RuntimeError(f"Thiếu {_missing(missing)} cho provider azure")
+            raise RuntimeError(f"Thiếu {', '.join(missing)} cho provider azure")
 
-        return AzureChatOpenAI(
+        return _SalonAzureChatOpenAI(
             azure_endpoint=settings.azure_openai_endpoint,
             api_key=settings.azure_openai_api_key.get_secret_value(),
             azure_deployment=settings.azure_openai_deployment or settings.azure_openai_model,
@@ -110,7 +194,7 @@ def build_chat_model(
 
         missing = [name for name, value in checks if not value]
         if missing:
-            raise RuntimeError(f"Thiếu {_missing(missing)} cho provider {provider}")
+            raise RuntimeError(f"Thiếu {', '.join(missing)} cho provider {provider}")
 
         return ChatOpenAI(
             model=model,

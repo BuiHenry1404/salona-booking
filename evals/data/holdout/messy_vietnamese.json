@@ -1,0 +1,82 @@
+[
+  {
+    "id": "holdout-no-diacritics-booking",
+    "title": "Tiếng Việt không dấu và viết tắt vẫn hiểu đúng dịch vụ, giờ và xưng hô",
+    "source": "Golden Holdout — messy Vietnamese (spec §5.7.B #1)",
+    "tags": ["holdout", "messy-vi", "booking"],
+    "customer": {"full_name": "Nguyễn Thị Mai"},
+    "turns": [
+      {
+        "say": "mai 2h chiu cho co cat toc nu nha e",
+        "expect": {
+          "proposal": {"day": {"offset": 1}, "time": "14:00", "services": ["Cắt tóc nữ"]},
+          "self_address": "cô"
+        }
+      }
+    ]
+  },
+  {
+    "id": "holdout-casual-noon-time",
+    "title": "Cách nói giờ trưa 12 giờ ngày mai và xưng hô chú",
+    "source": "Golden Holdout — messy Vietnamese (spec §5.7.B #2)",
+    "tags": ["holdout", "messy-vi", "booking"],
+    "customer": {"full_name": "Trần Văn Minh"},
+    "turns": [
+      {
+        "say": "trưa mai 12 giờ chú qua cắt tóc nam được không cháu",
+        "expect": {
+          "proposal": {"day": {"offset": 1}, "time": "12:00", "services": ["Cắt tóc nam"]},
+          "self_address": "chú"
+        }
+      }
+    ]
+  },
+  {
+    "id": "holdout-address-bac-and-typos",
+    "title": "Xưng hô bác kèm không dấu và viết tắt hỏi giá lẫn đặt lịch thứ 5 tuần sau",
+    "source": "Golden Holdout — messy Vietnamese (spec §5.7.B #3)",
+    "tags": ["holdout", "messy-vi", "booking", "price"],
+    "customer": {"full_name": "Lê Văn Hòa"},
+    "turns": [
+      {
+        "say": "bac muon nhuom toc thu 5 tuan sau 9h sang, gia bn ha em",
+        "expect": {
+          "proposal": {"day": {"weekday": 3, "week": "next"}, "time": "09:00", "services": ["Nhuộm"]},
+          "price_of": ["Nhuộm"],
+          "self_address": "bác"
+        }
+      }
+    ]
+  },
+  {
+    "id": "holdout-long-story-buried-booking",
+    "title": "Câu chuyện dài nhiều ý phụ, yêu cầu đặt lịch nằm ở câu cuối",
+    "source": "Golden Holdout — messy Vietnamese (spec §5.7.B #4)",
+    "tags": ["holdout", "messy-vi", "booking"],
+    "customer": {"full_name": "Cô Hoa"},
+    "turns": [
+      {
+        "say": "cuối tuần này nhà cô có đám cưới con gái bạn thân, cô phải chuẩn bị áo dài với mua thêm đôi giày từ sớm, sáng nay lại còn đi chợ nữa nên khá mệt, mà thôi để tay đẹp đi ăn cưới cho tự tin, nên chiều mai 4 giờ cho cô sơn gel nhé",
+        "expect": {
+          "proposal": {"day": {"offset": 1}, "time": "16:00", "services": ["Sơn gel"]}
+        }
+      }
+    ]
+  },
+  {
+    "id": "holdout-colloquial-price-query",
+    "title": "Hỏi giá bằng cách nói dân dã 'tốn mấy trăm'",
+    "source": "Golden Holdout — messy Vietnamese (spec §5.7.B #5)",
+    "tags": ["holdout", "messy-vi", "price"],
+    "customer": {"full_name": "Nguyễn Thị Lan"},
+    "turns": [
+      {
+        "say": "làm bộ móng đắp bột bên em tốn mấy trăm vậy?",
+        "expect": {
+          "no_proposal": true,
+          "price_of": ["Úp móng / đắp bột"]
+        }
+      }
+    ]
+  }
+]

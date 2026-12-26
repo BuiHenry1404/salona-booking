@@ -16,7 +16,7 @@ from app.core.errors import (
 )
 from app.core.slots import SLOT_MINUTES, booking_slot_keys, quantize, slot_keys_for
 from app.models.appointment import Appointment, CreatedVia
-from app.models.service import Service
+from app.models.service import Service, canonical_service_id
 from app.models.shop import ShopHours
 from app.models.user import User
 from app.repositories.appointment import AppointmentRepository
@@ -66,17 +66,17 @@ async def describe_appointments(
     `duration_minutes`, không cần tra cứu.
 
     Tra tên MỘT LẦN cho cả danh sách (không N+1 query mỗi lịch)."""
-    all_ids = sorted({sid for appt in appointments for sid in (appt.service_ids or [])})
+    all_ids = sorted({canonical_service_id(sid) for appt in appointments for sid in (appt.service_ids or [])})
     by_id: Dict[str, Service] = {}
     if all_ids and catalog is not None:
-        by_id = {service.id: service for service in await catalog.get_many(all_ids)}
+        by_id = await catalog.repo.find_by_ids(all_ids)
 
     details = []
     for appt in appointments:
         refs = [
-            ServiceRef(id=sid, name=service.name)
+            ServiceRef(id=canonical, name=service.name)
             for sid in (appt.service_ids or [])
-            if (service := by_id.get(sid)) is not None
+            if (service := by_id.get(canonical := canonical_service_id(sid))) is not None
         ]
         details.append(AppointmentDetail(
             id=str(appt.id),
@@ -131,10 +131,13 @@ class AppointmentService:
         các dịch vụ (`ServiceCatalogService.duration_for`); không có dịch vụ
         nào (None hoặc rỗng) giữ hành vi cũ: `settings.booking_slot_minutes`.
         """
+        normalized_service_ids = (
+            [canonical_service_id(s) for s in service_ids] if service_ids is not None else None
+        )
         start = quantize(start_at)
         duration = checked_duration
         if duration is None:
-            duration = await self.catalog.duration_for(service_ids or [])
+            duration = await self.catalog.duration_for(normalized_service_ids or [])
         await self._validate_time(start, session=session)
         if checked_duration is None:
             # Ordinary create retries by the same customer reuse the booking.
@@ -143,7 +146,7 @@ class AppointmentService:
                 return existing
         # Proposal approvals are idempotent at claim. Every distinct proposal
         # must acquire its own slot under the common appointment index.
-        return await self._create_booked(user, start, note, created_via, service_ids, duration, session)
+        return await self._create_booked(user, start, note, created_via, normalized_service_ids, duration, session)
 
     async def _create_booked(
         self, user: User, start: datetime, note: Optional[str], created_via: CreatedVia,
@@ -188,6 +191,10 @@ class AppointmentService:
             raise PastTimeError()
         if not fits_before_closing(await self.shop.read_current_hours(session=session), start, settings.booking_slot_minutes):
             raise OutsideShopHoursError()
+
+    async def get_by_id(self, appointment_id: str, *, session=None) -> Optional[Appointment]:
+        """Read an appointment by id without ownership enforcement."""
+        return await self.repo.get_by_id(appointment_id, session=session)
 
     async def own_booked(self, user: User, appointment_id: str, *, session=None) -> Appointment:
         """Lịch còn hiệu lực của chính khách (admin thì của ai cũng được)."""
@@ -263,10 +270,10 @@ class AppointmentService:
             new_service_ids: Optional[List[str]] = old.service_ids or None
             duration = old.duration_minutes
         else:
-            new_service_ids = service_ids
+            new_service_ids = [canonical_service_id(s) for s in service_ids]
             duration = checked_duration
             if duration is None:
-                duration = await self.catalog.duration_for(service_ids)
+                duration = await self.catalog.duration_for(new_service_ids)
 
         await self._validate_time(start, session=session)
         if overlaps_itself:

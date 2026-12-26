@@ -16,6 +16,7 @@ from app.core.config import settings
 from app.core.slots import SLOT_MINUTES
 from app.core.vi_format import format_vi_datetime
 from app.models.appointment import Appointment
+from app.models.service import canonical_service_id
 from app.models.shop import ShopHours
 from app.services.appointment import AppointmentService
 from app.services.service_catalog import ServiceCatalogService
@@ -204,18 +205,27 @@ def make_appointment_tools(ctx: RunContext) -> list[BaseTool]:
             applied_filters.append("day")
 
         cleaned_query = (service_query or "").strip() or None
+        service_query_unmatched = False
         if selected_service_id is not None:
-            matched = [a for a in matched if selected_service_id in a.service_ids]
+            selected_service_id = canonical_service_id(selected_service_id)
+            matched = [
+                a for a in matched
+                if selected_service_id in {canonical_service_id(s) for s in a.service_ids}
+            ]
             applied_filters.append("service")
         elif cleaned_query is not None:
             found = await catalog.search(cleaned_query)
-            service_matches = [{"id": s.id, "name": s.name} for s in found]
+            service_matches = [{"id": str(s.id), "name": s.name} for s in found]
             applied_filters.append("service_query")
             if not found:
+                service_query_unmatched = True
                 matched = []
             else:
-                found_ids = {s.id for s in found}
-                matched = [a for a in matched if found_ids.intersection(a.service_ids)]
+                found_ids = {str(s.id) for s in found}
+                matched = [
+                    a for a in matched
+                    if found_ids.intersection(canonical_service_id(s) for s in a.service_ids)
+                ]
 
         candidates = [_candidate(a) for a in matched]
         selected_by: str | None = (
@@ -231,6 +241,7 @@ def make_appointment_tools(ctx: RunContext) -> list[BaseTool]:
             "selected_by": selected_by,
             "selected_service_id": selected_service_id,
             "service_matches": service_matches,
+            "service_query_unmatched": service_query_unmatched,
         })
 
     @tool

@@ -1,11 +1,11 @@
-"""1-arg read-only domain specialist tools, direct propose_* tools, and address control."""
+"""Read-only domain specialist tools, direct propose_* tools, and address control."""
 from __future__ import annotations
 
 import asyncio
 import json
 from collections.abc import Sequence
 from datetime import date, datetime
-from typing import Annotated
+from typing import Annotated, Literal
 
 from langchain.tools import ToolRuntime, tool
 from langchain_core.messages import BaseMessage, ToolMessage
@@ -14,7 +14,7 @@ from langgraph.types import Command
 from motor.motor_asyncio import AsyncIOMotorDatabase
 from pydantic import Field
 
-from app.agents.salon.booking.lifecycle import _digest, submit_proposal
+from app.agents.salon.booking.submit import submit_proposal
 from app.agents.salon.orchestrator.middleware.budget import BudgetMiddleware
 from app.agents.salon.orchestrator.state import SalonContext, SalonState
 from app.agents.salon.shared.artifacts import recent_artifacts
@@ -31,6 +31,8 @@ from app.repositories.user import UserRepository
 
 logger = get_logger(__name__)
 
+AppointmentPurpose = Literal["book", "move", "cancel", "inquiry"]
+
 _REQUEST_DESCRIPTION = (
     "Short English instruction for the agent: what the customer wants done. Never put ids, "
     "ISO times or computed dates here; the agent reads times itself."
@@ -39,6 +41,11 @@ _APPOINTMENT_REQUEST_DESCRIPTION = (
     "Short English instruction for the agent: what the customer wants done. Include the customer's "
     "own date/time words and exact service wording when targeting an existing booking by service; "
     "never put appointment IDs, ISO times or computed dates here."
+)
+_SERVICE_REQUEST_DESCRIPTION = (
+    "Short English instruction for the agent: what the customer wants done. Keep the customer's "
+    "exact service wording rather than translating it; never put service ids, ISO times, or "
+    "computed dates here."
 )
 
 
@@ -65,16 +72,31 @@ def resolve_known_day(
 
 def make_orchestrator_tools(
     db: AsyncIOMotorDatabase,
-    user: User,
-    holder: SnapshotHolder,
+    user: User | None = None,
+    holder: SnapshotHolder | None = None,
 ) -> list[BaseTool]:
-    """Build per-turn Orchestrator tools with invariant JSON schemas."""
-    turn_lock = asyncio.Lock()
+    """Build Orchestrator tools with invariant JSON schemas (user/holder/lock resolve per turn via SalonContext)."""
+    fallback_lock = asyncio.Lock()
 
-    def _budget() -> list[BudgetMiddleware]:
+    def _user(runtime: ToolRuntime[SalonContext, SalonState]) -> User:
+        active = getattr(runtime.context, "user", None) or user
+        if active is None:
+            raise ValueError("Orchestrator tools require user on SalonContext or constructor")
+        return active
+
+    def _holder(runtime: ToolRuntime[SalonContext, SalonState]) -> SnapshotHolder:
+        active = getattr(runtime.context, "holder", None) or holder
+        if active is None:
+            raise ValueError("Orchestrator tools require holder on SalonContext or constructor")
+        return active
+
+    def _lock(runtime: ToolRuntime[SalonContext, SalonState]) -> asyncio.Lock:
+        return getattr(runtime.context, "turn_lock", None) or fallback_lock
+
+    def _budget(active_user: User) -> list[BudgetMiddleware]:
         # Lời gọi model của agent con cũng tính vào `orch_llm_calls_per_user_per_hour`
         # (spec §3.3); `run_subagent` đặt nó trong cùng, dưới retry.
-        return [BudgetMiddleware(db, str(user.id))]
+        return [BudgetMiddleware(db, str(active_user.id))]
 
     def _protect(runtime: ToolRuntime[SalonContext, SalonState]) -> None:
         if runtime.context.mark_protected is not None:
@@ -83,13 +105,21 @@ def make_orchestrator_tools(
     @tool
     async def appointment_task(
         request: Annotated[str, Field(description=_APPOINTMENT_REQUEST_DESCRIPTION)],
+        purpose: Annotated[AppointmentPurpose, Field(
+            description=(
+                'Use "book" for a new booking; "move" to reschedule or change an existing appointment; '
+                '"cancel" to cancel an existing appointment; "inquiry" to list appointments or check '
+                'open slots without holding.'
+            ),
+        )],
         runtime: ToolRuntime[SalonContext, SalonState],
     ) -> ToolMessage:
         """Check availability, validate booking or move slots, resolve existing appointments, or list upcoming appointments."""
-        rev = runtime.state.get("retime_revision")
+        active_user = _user(runtime)
+        snapshot = await _holder(runtime).current()
         active_rev = (
-            rev
-            if rev and ensure_aware(runtime.context.asked_at) < ensure_aware(datetime.fromisoformat(rev["expires_at"]))
+            snapshot.retime_revision.to_context_dict()
+            if snapshot.retime_revision is not None
             else None
         )
         kd = resolve_known_day(
@@ -103,26 +133,36 @@ def make_orchestrator_tools(
             request=request,
             runtime=runtime,
             db=db,
-            user=user,
-            middleware=_budget(),
+            user=active_user,
+            middleware=_budget(active_user),
             known_day=kd,
-            snapshot=await holder.current(),
+            snapshot=snapshot,
             retime_revision=active_rev,
+            purpose=purpose,
         )
 
     @tool
     async def service_task(
-        request: Annotated[str, Field(description=_REQUEST_DESCRIPTION)],
+        request: Annotated[str, Field(description=_SERVICE_REQUEST_DESCRIPTION)],
+        purpose: Annotated[Literal["book", "change_service", "inquiry"], Field(
+            description=(
+                'Use "book" when identifying a service for a new booking (even if the customer also '
+                'asks its price); use "change_service" ONLY when replacing the service on an existing '
+                'appointment; use "inquiry" for standalone price lists or catalog-only questions.'
+            ),
+        )],
         runtime: ToolRuntime[SalonContext, SalonState],
     ) -> ToolMessage:
         """Look up active catalog services, price ranges in VND, and durations."""
+        active_user = _user(runtime)
         return await run_subagent(
             SERVICE,
             request=request,
             runtime=runtime,
             db=db,
-            user=user,
-            middleware=_budget(),
+            user=active_user,
+            middleware=_budget(active_user),
+            purpose=purpose,
         )
 
     @tool
@@ -131,14 +171,15 @@ def make_orchestrator_tools(
         runtime: ToolRuntime[SalonContext, SalonState],
     ) -> ToolMessage:
         """Read shop opening hours, closed days, or current busy status."""
+        active_user = _user(runtime)
         return await run_subagent(
             SHOP_INFO,
             request=request,
             runtime=runtime,
             db=db,
-            user=user,
-            middleware=_budget(),
-            snapshot=await holder.current(),
+            user=active_user,
+            middleware=_budget(active_user),
+            snapshot=await _holder(runtime).current(),
         )
 
     @tool
@@ -147,7 +188,7 @@ def make_orchestrator_tools(
             description="Exact ISO 8601 datetime with timezone offset copied from parse_time.iso or hold_slot.held.iso (never spoken text).",
         )],
         service_ids: Annotated[list[str], Field(
-            description="Verified active service ids from service_task, or [] when no service was named.",
+            description="Verified active service ids from service_task, or [] ONLY when no service was named.",
         )],
         runtime: ToolRuntime[SalonContext, SalonState],
     ) -> ToolMessage:
@@ -155,18 +196,16 @@ def make_orchestrator_tools(
         _protect(runtime)
         content, artifact = await submit_proposal(
             db=db,
-            user=user,
+            user=_user(runtime),
             thread_id=runtime.context.thread_id,
             turn_id=runtime.context.turn_id,
             asked_at=runtime.context.asked_at,
-            holder=holder,
+            holder=_holder(runtime),
             messages=runtime.state["messages"],
-            retime_revision=runtime.state.get("retime_revision"),
-            previous_digest=_digest(runtime.state.get("booking_intent")),
             kind="book",
             start_at=start_at,
             service_ids=service_ids,
-            lock=turn_lock,
+            lock=_lock(runtime),
         )
         return ToolMessage(
             content=json.dumps(content, ensure_ascii=False),
@@ -185,7 +224,7 @@ def make_orchestrator_tools(
             description="Exact ISO 8601 datetime with timezone offset copied from parse_time.iso or hold_slot.held.iso (never spoken text).",
         )],
         service_ids: Annotated[list[str], Field(
-            description="Verified active service ids to replace current services, or [] to keep existing services.",
+            description="Verified active service ids to replace current services, or [] ONLY to keep existing services when no service change was asked.",
         )],
         runtime: ToolRuntime[SalonContext, SalonState],
     ) -> ToolMessage:
@@ -193,19 +232,17 @@ def make_orchestrator_tools(
         _protect(runtime)
         content, artifact = await submit_proposal(
             db=db,
-            user=user,
+            user=_user(runtime),
             thread_id=runtime.context.thread_id,
             turn_id=runtime.context.turn_id,
             asked_at=runtime.context.asked_at,
-            holder=holder,
+            holder=_holder(runtime),
             messages=runtime.state["messages"],
-            retime_revision=runtime.state.get("retime_revision"),
-            previous_digest=_digest(runtime.state.get("booking_intent")),
             kind="move",
             target_id=target_id,
             start_at=start_at,
             service_ids=service_ids,
-            lock=turn_lock,
+            lock=_lock(runtime),
         )
         return ToolMessage(
             content=json.dumps(content, ensure_ascii=False),
@@ -226,17 +263,15 @@ def make_orchestrator_tools(
         _protect(runtime)
         content, artifact = await submit_proposal(
             db=db,
-            user=user,
+            user=_user(runtime),
             thread_id=runtime.context.thread_id,
             turn_id=runtime.context.turn_id,
             asked_at=runtime.context.asked_at,
-            holder=holder,
+            holder=_holder(runtime),
             messages=runtime.state["messages"],
-            retime_revision=runtime.state.get("retime_revision"),
-            previous_digest=_digest(runtime.state.get("booking_intent")),
             kind="cancel",
             target_id=target_id,
-            lock=turn_lock,
+            lock=_lock(runtime),
         )
         return ToolMessage(
             content=json.dumps(content, ensure_ascii=False),
@@ -261,9 +296,11 @@ def make_orchestrator_tools(
         # object `holder` đang giữ — `load_snapshot` không đọc lại user (chỉ
         # nhận nó qua tham số), nên không sửa object này thì `mark_stale()`
         # vẫn dựng lại bối cảnh với `self_address` cũ.
-        await UserRepository(db).set_self_address(str(user.id), form)
-        user.self_address = form
-        holder.mark_stale()
+        active_user = _user(runtime)
+        active_holder = _holder(runtime)
+        await UserRepository(db).set_self_address(str(active_user.id), form)
+        active_user.self_address = form
+        active_holder.mark_stale()
         return Command(update={
             "messages": [ToolMessage(
                 content=json.dumps({"ok": True}),

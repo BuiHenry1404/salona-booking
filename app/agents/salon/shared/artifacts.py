@@ -78,6 +78,38 @@ def recent_artifacts(messages: Sequence[BaseMessage], turn_id: str, *, turns: in
     return out
 
 
+def grounded_service_rows(artifact: dict) -> list[dict]:
+    """Return service rows uniquely grounded by a valid service subagent artifact."""
+    if artifact.get("domain") != "service":
+        return []
+    rows_out: list[dict] = []
+    for entry in artifact.get("results", []):
+        if (
+            not isinstance(entry, dict)
+            or not isinstance(entry.get("result"), dict)
+            or entry.get("error")
+            or entry.get("stale")
+            or entry.get("status", "success") != "success"
+        ):
+            continue
+        res = entry["result"]
+        if res.get("error") or res.get("stale"):
+            continue
+        st = entry.get("source_tool")
+        if st == "get_service" and isinstance(res.get("service"), dict) and res["service"].get("id"):
+            rows_out.append(res["service"])
+        elif st == "search_services":
+            rows = res.get("services") or []
+            if (
+                len(rows) == 1
+                and isinstance(rows[0], dict)
+                and rows[0].get("id")
+                and rows[0].get("match_type", "full") == "full"
+            ):
+                rows_out.append(rows[0])
+    return rows_out
+
+
 def artifact_facts(artifacts: Iterable[dict]) -> list[TurnFact]:
     """Project typed tool results into TurnFact entries (specialist summaries carry no facts)."""
     facts: list[TurnFact] = []

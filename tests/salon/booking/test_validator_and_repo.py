@@ -23,17 +23,17 @@ def _next_weekday(base_date, target_weekday: int):
 @pytest.mark.asyncio
 async def test_validator_reports_held_reason_and_multi_ignore(test_db):
     user = await a_user(test_db)
-    await seed_mock_catalogue(test_db)
+    ids = await seed_mock_catalogue(test_db)
     await ShopService(test_db).set_hours("08:00", "19:00", [0])
     now = to_local(now_utc())
     mon = _next_weekday(now.date(), 0)  # future Monday (open)
     sun = _next_weekday(now.date(), 6)  # future Sunday (closed_day=0)
     appts = AppointmentService(test_db)
     a1 = await appts.create(
-        user, datetime(mon.year, mon.month, mon.day, 15, 0, tzinfo=TZ), None, service_ids=["nail-son-gel"]
+        user, datetime(mon.year, mon.month, mon.day, 15, 0, tzinfo=TZ), None, service_ids=[ids["Sơn gel"]]
     )
     a2 = await appts.create(
-        user, datetime(mon.year, mon.month, mon.day, 17, 0, tzinfo=TZ), None, service_ids=["toc-cat-nu"]
+        user, datetime(mon.year, mon.month, mon.day, 17, 0, tzinfo=TZ), None, service_ids=[ids["Cắt tóc nữ"]]
     )
 
     validator = ProposalValidator(test_db)
@@ -42,7 +42,7 @@ async def test_validator_reports_held_reason_and_multi_ignore(test_db):
         return {
             "intent_id": "i1",
             "kind": "book",
-            "service_ids": ["nail-son-gel"],
+            "service_ids": [ids["Sơn gel"]],
             "service_wanted": True,
             "day": {"iso": at.date().isoformat(), "spoken": at.date().isoformat()},
             "held": {"iso": at.isoformat(), "spoken": at.isoformat()},
@@ -91,19 +91,19 @@ async def test_validator_reports_held_reason_and_multi_ignore(test_db):
 @pytest.mark.asyncio
 async def test_occupied_keys_and_validator_multi_id_nin_ignore(test_db):
     user = await a_user(test_db)
-    await seed_mock_catalogue(test_db)
+    ids = await seed_mock_catalogue(test_db)
     await ShopService(test_db).set_hours("08:00", "19:00", [0])
     now = to_local(now_utc())
     mon = _next_weekday(now.date(), 0)
     appts = AppointmentService(test_db)
     a1 = await appts.create(
-        user, datetime(mon.year, mon.month, mon.day, 14, 0, tzinfo=TZ), None, service_ids=["nail-son-gel"]
+        user, datetime(mon.year, mon.month, mon.day, 14, 0, tzinfo=TZ), None, service_ids=[ids["Sơn gel"]]
     )
     a2 = await appts.create(
-        user, datetime(mon.year, mon.month, mon.day, 15, 0, tzinfo=TZ), None, service_ids=["toc-cat-nu"]
+        user, datetime(mon.year, mon.month, mon.day, 15, 0, tzinfo=TZ), None, service_ids=[ids["Cắt tóc nữ"]]
     )
     b = await appts.create(
-        user, datetime(mon.year, mon.month, mon.day, 17, 0, tzinfo=TZ), None, service_ids=["nail-son-gel"]
+        user, datetime(mon.year, mon.month, mon.day, 17, 0, tzinfo=TZ), None, service_ids=[ids["Sơn gel"]]
     )
     at_1430 = datetime(mon.year, mon.month, mon.day, 14, 30, tzinfo=TZ)
     keys_1430 = booking_slot_keys(at_1430)
@@ -136,7 +136,7 @@ async def test_occupied_keys_and_validator_multi_id_nin_ignore(test_db):
 @pytest.mark.asyncio
 async def test_append_next_request_idempotent_and_dropped_reported(test_db):
     user = await a_user(test_db)
-    await seed_mock_catalogue(test_db)
+    ids = await seed_mock_catalogue(test_db)
     now = to_local(now_utc())
     mon = _next_weekday(now.date(), 0)
     repo = ProposalRepository(test_db)
@@ -148,7 +148,7 @@ async def test_append_next_request_idempotent_and_dropped_reported(test_db):
             "kind": "book",
             "start_at": start,
             "duration_minutes": 45,
-            "service_ids": ["nail-son-gel"],
+            "service_ids": [ids["Sơn gel"]],
             "status": "pending",
             "expires_at": now + timedelta(minutes=10),
             "recovery": AssemblyRecovery(

@@ -71,33 +71,35 @@ async def default_hours(db) -> None:
     await ShopService(db).set_hours("08:00", "19:00", [])
 
 
-async def seed_services(db) -> None:
-    await ServiceCatalogService(db).upsert_many([
-        Service(id="toc-nhuom", category="toc", name="Nhuộm", price_min=350000,
+async def seed_services(db) -> dict[str, str]:
+    return await ServiceCatalogService(db).upsert_many([
+        Service(category="toc", name="Nhuộm", price_min=350000,
                 price_max=700000, duration_minutes=120),
-        Service(id="nail-sua", category="nail", name="Sửa móng", price_min=30000,
+        Service(category="nail", name="Sửa móng", price_min=30000,
                 price_max=30000, duration_minutes=15),
-        Service(id="blk-60", category="toc", name="Gội hấp", price_min=100000,
+        Service(category="toc", name="Gội hấp", price_min=100000,
                 price_max=100000, duration_minutes=60),
-        Service(id="blk-45", category="nail", name="Sơn gel", price_min=120000,
+        Service(category="nail", name="Sơn gel", price_min=120000,
                 price_max=180000, duration_minutes=45),
-    ])
+    ], overwrite=True)
 
 
 MOCK_SERVICES = Path(__file__).resolve().parents[3] / "data" / "mock" / "services.json"
 
 
-async def seed_mock_catalogue(db) -> None:
+async def seed_mock_catalogue(db) -> dict[str, str]:
     """Danh mục mock thật (`data/mock/services.json`, như `scripts/seed_services.py`)."""
     rows = json.loads(MOCK_SERVICES.read_text(encoding="utf-8"))
-    await ServiceCatalogService(db).upsert_many([Service(**row) for row in rows])
+    return await ServiceCatalogService(db).upsert_many(
+        [Service(**row) for row in rows], overwrite=True
+    )
 
 
-def human_text(model) -> str:
-    """Nội dung HumanMessage DUY NHẤT gửi cho agent con ở lần gọi model đầu."""
-    humans = [m for m in model.calls[0] if isinstance(m, HumanMessage)]
-    assert len(humans) == 1
-    return humans[0].content
+def human_text(model, call_index: int = 0) -> str:
+    """Nội dung HumanMessage gửi cho model ở lượt gọi `call_index`."""
+    return "\n".join(
+        str(m.content) for m in model.calls[call_index] if isinstance(m, HumanMessage)
+    )
 
 
 def tool_json(model, name: str) -> list[dict]:

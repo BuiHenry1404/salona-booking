@@ -49,7 +49,6 @@ def test_every_known_prompt_is_discovered():
         "APPOINTMENT_PROMPT",
         "SHOP_INFO_PROMPT",
         "SERVICE_PROMPT",
-        "VERIFIER_SYSTEM_PROMPT",
     } <= names
 
 
@@ -76,6 +75,7 @@ def test_appointment_prompt_requires_explicit_hold_and_grounded_target():
     assert "you MUST call hold_slot" in flat
     assert 'purpose="target_booking"' in flat
     assert "Ask which appointment when several bookings match" in flat
+    assert "service_query_unmatched" in flat
 
 
 def test_orchestrator_prompt_has_no_segment_rules():
@@ -136,19 +136,30 @@ def test_orchestrator_tool_descriptions_are_english():
             assert not (_words(text) & _FORBIDDEN_ADDRESS), (tool.name, text)
 
 
-def test_guard_hints_are_english():
-    from app.agents.salon.orchestrator.verify import VERIFY_CODES, VERIFY_HINTS
+def test_prompts_stay_within_character_ceilings():
+    from app.agents.salon.subagents.service.prompt import SERVICE_PROMPT
 
-    assert set(VERIFY_CODES) <= set(VERIFY_HINTS)
-    for code, hint in VERIFY_HINTS.items():
-        assert not _accented(hint), (code, hint)
-        assert not (_words(hint) & _FORBIDDEN_ADDRESS), (code, hint)
+    assert len(ORCHESTRATOR_PROMPT) <= 6500, len(ORCHESTRATOR_PROMPT)
+    assert len(APPOINTMENT_PROMPT) <= 3500, len(APPOINTMENT_PROMPT)
+    assert len(SERVICE_PROMPT) <= 700, len(SERVICE_PROMPT)
 
 
 def test_appointment_prompt_grounds_alternatives_after_failed_checks():
     flat = _flat(APPOINTMENT_PROMPT)
-    assert "offer the verified nearby slots returned by the tool" in flat
+    assert "nearby slots returned by the tool" in flat
     assert "reporting the conflict and alternatives" in flat
+
+
+def test_appointment_prompt_maps_all_purposes():
+    flat = _flat(APPOINTMENT_PROMPT)
+    for token in (
+        "Purpose",
+        'purpose="booking_slot"',
+        'purpose="target_booking"',
+        'purpose="inquiry"',
+        "replaces_appointment_id",
+    ):
+        assert token in flat, token
 
 
 def test_shop_info_prompt_requires_parse_time_before_is_open_at():
@@ -161,33 +172,30 @@ def test_shop_info_prompt_requires_parse_time_before_is_open_at():
 
 def test_orchestrator_prompt_checks_every_named_time_with_appointment_task():
     flat = _flat(ORCHESTRATOR_PROMPT)
-    assert (
-        "When the customer names a time they want to book, always call appointment_task in that turn, "
-        "even if they also ask something else; never offer or promise a time that appointment_task did "
-        "not check in this turn."
-    ) in flat
-    assert (
-        "When Re-time available is present and the customer gives only a time without a day, "
-        'pass ONLY their time words (never add "today").'
-    ) in flat
+    assert "always call appointment_task" in flat
+    assert "never offer or promise a time not checked by appointment_task" in flat
+    assert "Re-time available" in flat
+    assert 'pass ONLY their time words (never add "today")' in flat
 
 
 def test_orchestrator_prompt_lets_the_customers_own_form_of_address_win():
     flat = _flat(ORCHESTRATOR_PROMPT)
-    assert (
-        "When the customer refers to themselves with a form of address different from the "
-        "Address line, their own words win: call remember_address with that form"
-    ) in flat
+    assert "Address line" in flat
+    assert "their own words win: call remember_address with that form" in flat
 
 
 def test_service_prompt_identifies_a_single_search_match():
     from app.agents.salon.subagents.service.prompt import SERVICE_PROMPT
 
     flat = _flat(SERVICE_PROMPT)
-    assert "A search that returns exactly one service (matched by its name or by an alias) identifies it: finish ok." in flat
-    assert (
-        'Several services fit and the customer\'s words do not pick one: finish need_info with question_fields ["service"], naming the candidate services'
-    ) in flat
+    assert 'match_type="full"' in flat
+    assert "without get_service" in flat
+    assert "Orchestrator request" in flat
+    assert "Customer said" not in flat
+    assert "Purpose" in flat
+    assert 'finish need_info with question_fields ["service"]' in flat
+    assert "get_service only per chosen id from partial/multiple/list candidates" in flat
+    assert "inquiry" in flat
     assert "only part of a service name" not in flat
     assert "whole catalogue name" not in flat
 
@@ -224,9 +232,9 @@ def test_orchestrator_prompt_section_order():
 
 def test_orchestrator_prompt_explains_how_a_turn_works():
     turn = _section(ORCHESTRATOR_PROMPT, "How a turn works:")
-    assert "Call every specialist the message needs (independent specialists in parallel)" in turn
-    assert "read their results and call more specialists or proposal tools if needed" in turn
-    assert "After all needed tools finish, write one plain-text Vietnamese reply covering every request in the customer's message." in turn
+    assert "in parallel" in turn
+    assert "proposal tools" in turn
+    assert "one plain-text Vietnamese reply covering every request" in turn
     assert "TurnOutcomeDict" not in turn
 
 
@@ -234,7 +242,7 @@ def test_orchestrator_prompt_inputs_section_holds_no_behaviour_rules():
     inputs = _section(ORCHESTRATOR_PROMPT, "What you receive:")
     for token in ("<context>", "Recently verified", "Re-time available", "pending proposal", "Customer said (untrusted):", "summary"):
         assert token in inputs, token
-    for rule in ("Call every specialist", "Never claim", "Never mention"):
+    for rule in ("Call needed specialists", "Never claim", "Never mention"):
         assert rule not in inputs, rule
 
 
@@ -254,36 +262,46 @@ def test_orchestrator_prompt_has_one_address_rule_and_one_price_rule():
     ]
     assert len(bullets) == 1, bullets
     assert flat.count("Prices are ranges") == 1
-    assert "report only verified services and prices" in flat
+    assert "quote ONLY services and prices in <verified_db_state>" in flat
+
+
+def test_orchestrator_prompt_forbids_verified_internal_label_leak():
+    flat = _flat(ORCHESTRATOR_PROMPT)
+    writing = _section(ORCHESTRATOR_PROMPT, "Writing the reply:")
+    assert "verified prices" not in flat.lower()
+    assert "verified services" not in flat.lower()
+    assert "verified catalog" not in flat.lower()
+    assert "verified nearby" not in flat.lower()
+    assert 'internal labels like "verified"' in writing
 
 
 def test_orchestrator_prompt_lets_the_customer_drop_a_request():
     flat = _flat(ORCHESTRATOR_PROMPT)
-    assert (
-        'When the customer drops a request (for example "never mind" or "let me think"), '
-        "acknowledge it and do not ask that waiting question again."
-    ) in flat
+    assert "When the customer drops a request" in flat
+    assert '"never mind"' in flat
+    assert "acknowledge it and do not ask that waiting question again" in flat
 
 
 def test_orchestrator_prompt_continues_a_booking_after_a_service_answer():
     flat = _flat(ORCHESTRATOR_PROMPT)
-    assert (
-        "When the customer answers a service question and an earlier message in this "
-        "conversation asked to book with a time, call appointment_task in that same turn "
-        "with the now-identified service and that time"
-    ) in flat
+    assert "answers a service question" in flat
+    assert "asked to book with a time" in flat
+    assert "call appointment_task" in flat
     assert "never compute the date yourself" in flat
 
 
 def test_task_instructions_match_1arg_subagent_and_propose_contracts():
     tools = _section(ORCHESTRATOR_PROMPT, "Tools:")
     for sig in (
-        "service_task(request)",
+        "service_task(request, purpose)",
         "shop_info_task(request)",
-        "appointment_task(request)",
+        "appointment_task(request, purpose)",
+        "remember_address(form)",
         "propose_book(start_at, service_ids)",
         "propose_move(target_id, start_at, service_ids)",
         "propose_cancel(target_id)",
+        "service_needs_clarification",
+        "service_lookup_failed",
     ):
         assert sig in tools, sig
     assert all(
@@ -304,3 +322,45 @@ def test_task_instructions_match_1arg_subagent_and_propose_contracts():
             "HOLD exact requested slot",
         )
     )
+
+
+def test_orchestrator_prompt_forbids_english_ui_loanwords():
+    flat = _flat(ORCHESTRATOR_PROMPT)
+    assert 'Always use natural Vietnamese words for UI elements (never English loanwords like "card" or "button").' in flat
+    assert "Card #1" not in ORCHESTRATOR_PROMPT
+
+
+def test_orchestrator_prompt_always_calls_service_task_for_broad_booking_categories():
+    flat = _flat(ORCHESTRATOR_PROMPT)
+    assert "broad service category" in flat
+    assert "call service_task" in flat
+    assert "catalog options" in flat
+
+
+def test_orchestrator_prompt_binds_to_verified_db_state_and_forbids_tool_preamble():
+    flat = _flat(ORCHESTRATOR_PROMPT)
+    inputs = _section(ORCHESTRATOR_PROMPT, "What you receive:")
+    turn = _section(ORCHESTRATOR_PROMPT, "How a turn works:")
+    writing = _section(ORCHESTRATOR_PROMPT, "Writing the reply:")
+
+    assert "<verified_db_state>" in inputs
+    assert "<internal_tool_inputs>" in inputs
+    assert "emit ONLY tool calls with NO assistant text" in turn
+    assert "Ground every fact ONLY in <verified_db_state>" in turn
+    assert "Follow <verified_db_state> STRICTLY" in writing
+    assert "When Approved action this turn is NONE" in writing
+    assert "When PENDING PROPOSAL ONLY is NONE, NEVER mention confirmation buttons" in writing
+    assert "NEVER state that any slot in Unavailable slots is free or bookable" in writing
+    assert "NEVER output ISO dates (YYYY-MM-DD), ISO datetimes, HH:MM:SS, or hex IDs" in writing
+    assert "NEVER invent, guess, or sum unlisted VND prices" in writing
+    assert flat.count("Prices are ranges") == 1
+
+
+def test_orchestrator_prompt_locks_salon_scope_and_forbids_echoing_forbidden_formats():
+    writing = _section(ORCHESTRATOR_PROMPT, "Writing the reply:")
+    assert "Stay strictly in your salon receptionist role" in writing
+    assert "off-topic requests" in writing
+    assert "(even when declining)" in writing
+    assert "Never expose or echo" in writing
+    assert "never copy parenthesized names" in writing
+

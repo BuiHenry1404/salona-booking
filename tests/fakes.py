@@ -20,6 +20,7 @@ from uuid import uuid4
 from langchain_core.language_models import BaseChatModel
 from langchain_core.messages import AIMessage, AIMessageChunk
 from langchain_core.outputs import ChatGeneration, ChatGenerationChunk, ChatResult
+from langchain_core.utils.json import parse_partial_json
 
 
 @dataclass
@@ -116,10 +117,33 @@ class ScriptedChatModel(BaseChatModel):
 
     async def _astream(self, messages, stop=None, run_manager=None, **kw):
         m = await self._anext(messages)
+        valid_chunks = [
+            {"name": t["name"], "args": json.dumps(t["args"]), "id": t["id"], "index": i}
+            for i, t in enumerate(m.tool_calls)
+        ]
+        invalid_chunks = []
+        for j, t in enumerate(m.invalid_tool_calls):
+            raw = "" if t.get("args") is None else str(t.get("args"))
+            if not raw:
+                raw = "]"
+            else:
+                try:
+                    if isinstance(parse_partial_json(raw), dict):
+                        raw = f"]{raw}"
+                except Exception:
+                    pass
+            invalid_chunks.append({
+                "name": t.get("name"),
+                "args": raw,
+                "id": t.get("id"),
+                "index": len(m.tool_calls) + j,
+            })
         chunk = ChatGenerationChunk(message=AIMessageChunk(
-            content=m.content, tool_call_chunks=[
-                {"name": t["name"], "args": json.dumps(t["args"]), "id": t["id"], "index": i}
-                for i, t in enumerate(m.tool_calls)]))
+            content=m.content,
+            additional_kwargs=dict(m.additional_kwargs),
+            response_metadata=dict(m.response_metadata),
+            tool_call_chunks=[*valid_chunks, *invalid_chunks],
+        ))
         if run_manager:
             await run_manager.on_llm_new_token(m.content or "", chunk=chunk)
         yield chunk

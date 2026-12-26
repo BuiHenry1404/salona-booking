@@ -27,15 +27,15 @@ APPT_ID = "68a1f0000000000000000001"
 
 
 def an_appointment(**overrides):
-    fields = dict(
-        id=ObjectId(APPT_ID),
-        user_id="u1",
-        user_name="Cô Lan",
-        phone="0912345678",
-        start_at=datetime(2026, 8, 7, 8, 30, tzinfo=timezone.utc),
-        duration_minutes=60,
-        note="làm tóc",
-    )
+    fields = {
+        "id": ObjectId(APPT_ID),
+        "user_id": "u1",
+        "user_name": "Cô Lan",
+        "phone": "0912345678",
+        "start_at": datetime(2026, 8, 7, 8, 30, tzinfo=timezone.utc),
+        "duration_minutes": 60,
+        "note": "làm tóc",
+    }
     fields.update(overrides)
     return Appointment(**fields)
 
@@ -65,21 +65,22 @@ async def test_created_goes_to_admins_with_full_payload():
 async def test_created_with_services_includes_names_when_db_given(test_db):
     """Có `db` thì payload kèm tên dịch vụ (Task 3) — không có `db` vẫn phát
     được, chỉ `services` rỗng (hai test trên, SocketNotifier(spy) không `db`)."""
-    await ServiceCatalogService(test_db).upsert_many([
+    ids = await ServiceCatalogService(test_db).upsert_many([
         Service(
-            id="toc-nhuom", category="toc", name="Nhuộm",
+            category="toc", name="Nhuộm",
             aliases=["nhuộm tóc"], price_min=350000, price_max=700000,
             duration_minutes=120,
         ),
-    ])
+    ], overwrite=True)
+    toc_nhuom_id = ids["Nhuộm"]
     spy = SpySocketIO()
 
     await SocketNotifier(spy, test_db).appointment_created(
-        an_appointment(service_ids=["toc-nhuom"], duration_minutes=120)
+        an_appointment(service_ids=[toc_nhuom_id], duration_minutes=120)
     )
 
     _, data = spy.admin_emits[0]
-    assert data["services"] == [{"id": "toc-nhuom", "name": "Nhuộm"}]
+    assert data["services"] == [{"id": toc_nhuom_id, "name": "Nhuộm"}]
     assert data["end_at"] == "2026-08-07T10:30:00+00:00"
 
 
@@ -105,21 +106,22 @@ async def test_cancelled_goes_to_admins_with_same_shape_as_created():
 
 
 async def test_cancelled_with_services_includes_names_when_db_given(test_db):
-    await ServiceCatalogService(test_db).upsert_many([
+    ids = await ServiceCatalogService(test_db).upsert_many([
         Service(
-            id="toc-nhuom", category="toc", name="Nhuộm",
+            category="toc", name="Nhuộm",
             aliases=["nhuộm tóc"], price_min=350000, price_max=700000,
             duration_minutes=120,
         ),
-    ])
+    ], overwrite=True)
+    toc_nhuom_id = ids["Nhuộm"]
     spy = SpySocketIO()
 
     await SocketNotifier(spy, test_db).appointment_cancelled(
-        an_appointment(service_ids=["toc-nhuom"], duration_minutes=120)
+        an_appointment(service_ids=[toc_nhuom_id], duration_minutes=120)
     )
 
     _, data = spy.admin_emits[0]
-    assert data["services"] == [{"id": "toc-nhuom", "name": "Nhuộm"}]
+    assert data["services"] == [{"id": toc_nhuom_id, "name": "Nhuộm"}]
     assert data["end_at"] == "2026-08-07T10:30:00+00:00"
 
 

@@ -26,10 +26,10 @@ class ProposalRepository:
     def __init__(self, db: AsyncIOMotorDatabase):
         self.collection = db["proposals"]
 
-    async def insert(self, data: dict, *, user_id: str, thread_id: str, now: datetime) -> Proposal:
+    async def insert(self, data: dict, *, user_id: str, thread_id: str, now: datetime, session=None) -> Proposal:
         doc = {**data, **_scope(user_id, thread_id), "created_at": now, "updated_at": now}
         proposal = Proposal(**doc)
-        await self.collection.insert_one({**doc, "_id": proposal.id})
+        await self.collection.insert_one({**doc, "_id": proposal.id}, session=session)
         return proposal
 
     async def by_assembly_key(self, user_id: str, key: str, *, thread_id: str) -> Proposal | None:
@@ -147,5 +147,106 @@ class ProposalRepository:
         res = await self.collection.update_one(
             {**_owned(user_id, thread_id, proposal_id), "recovery.dropped_reported": {"$ne": True}},
             {"$set": {"recovery.dropped_reported": True, "updated_at": now_utc()}},
+        )
+        return res.modified_count == 1
+
+    async def consume_active_retime(
+        self,
+        user_id: str,
+        *,
+        thread_id: str,
+        now: datetime,
+        cutoff: datetime,
+        turn_id: str | None = None,
+        exclude_id=None,
+        session=None,
+    ) -> int:
+        """Consume unexpired active re-time revisions in this thread when a new proposal is created."""
+        now_dt = ensure_aware(now)
+        cutoff_dt = ensure_aware(cutoff)
+        query: dict = {
+            **_scope(user_id, thread_id),
+            "retime_revision": {"$type": "object"},
+            "retime_revision.consumed_at": None,
+            "retime_revision.expires_at": {"$gt": cutoff_dt},
+        }
+        if exclude_id is not None:
+            query["_id"] = {"$ne": exclude_id}
+        res = await self.collection.update_many(
+            query,
+            {
+                "$set": {
+                    "retime_revision.consumed_at": now_dt,
+                    "retime_revision.consumed_by_turn_id": turn_id,
+                    "updated_at": now_dt,
+                }
+            },
+            session=session,
+        )
+        return res.modified_count
+
+    async def active_retime_revision(
+        self,
+        user_id: str,
+        *,
+        thread_id: str,
+        now: datetime,
+        turn_id: str | None = None,
+    ) -> Proposal | None:
+        """Find the latest active unexpired re-time revision (or the one consumed by `turn_id`)."""
+        now_dt = ensure_aware(now)
+        query: dict = {
+            **_scope(user_id, thread_id),
+            "status": {"$in": ["superseded", "failed"]},
+            "retime_revision": {"$type": "object"},
+            "retime_revision.expires_at": {"$gt": now_dt},
+        }
+        if turn_id is None:
+            query["retime_revision.consumed_at"] = None
+        else:
+            query["$or"] = [
+                {"retime_revision.consumed_at": None},
+                {"retime_revision.consumed_by_turn_id": turn_id},
+            ]
+        doc = await self.collection.find_one(query, sort=[("created_at", -1), ("_id", -1)])
+        return Proposal(**doc) if doc else None
+
+    async def unreported_expired_retimes(
+        self,
+        user_id: str,
+        *,
+        thread_id: str,
+        now: datetime,
+    ) -> list[Proposal]:
+        """Unconsumed re-time revisions that have expired and have not yet been reported dropped."""
+        now_dt = ensure_aware(now)
+        docs = await self.collection.find(
+            {
+                **_scope(user_id, thread_id),
+                "status": {"$in": ["superseded", "failed"]},
+                "retime_revision": {"$type": "object"},
+                "retime_revision.consumed_at": None,
+                "retime_revision.expires_at": {"$lte": now_dt},
+                "retime_revision.dropped_reported": {"$ne": True},
+            },
+            sort=[("created_at", 1), ("_id", 1)],
+        ).to_list(length=20)
+        return [Proposal(**d) for d in docs]
+
+    async def mark_retime_dropped_reported(
+        self,
+        user_id: str,
+        proposal_id: str,
+        *,
+        thread_id: str,
+    ) -> bool:
+        """Mark an expired re-time revision's drop notice as reported."""
+        res = await self.collection.update_one(
+            {
+                **_owned(user_id, thread_id, proposal_id),
+                "retime_revision": {"$type": "object"},
+                "retime_revision.dropped_reported": {"$ne": True},
+            },
+            {"$set": {"retime_revision.dropped_reported": True, "updated_at": now_utc()}},
         )
         return res.modified_count == 1

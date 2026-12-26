@@ -14,8 +14,9 @@ WRITE_METHODS = {"create", "cancel", "reschedule", "approve", "create_from_inten
 
 # (file, chuỗi receiver, method) — mỗi dòng là một lời gọi đã duyệt.
 ALLOWED = {
-    ("app/agents/salon/booking/lifecycle.py", "self.proposals", "create_from_intent"),
-    ("app/agents/salon/booking/lifecycle.py", "self.proposals.repo", "append_next_request"),
+    ("app/agents/salon/booking/submit.py", "proposals", "create_from_intent"),
+    ("app/agents/salon/booking/submit.py", "proposals", "append_next_request"),
+    ("app/agents/salon/booking/queue.py", "proposals", "create_from_intent"),
     # Cổng ghi duy nhất của gói `salon` (Spec v1.14): nút bấm đi qua
     # `decide_and_advance` -> `apply_decision` -> `ProposalService.approve`.
     ("app/agents/salon/orchestrator/decide.py", "ProposalService(db)", "approve"),

@@ -11,20 +11,20 @@ from typing import Literal
 
 from motor.motor_asyncio import AsyncIOMotorDatabase
 
-from app.agents.salon.booking.lifecycle import (
-    invariant_conflict,
-    reconcile,
-    request_key,
+from app.agents.salon.booking.contracts import DecisionResult, PromotionResult
+from app.agents.salon.booking.queue import (
+    RETIME_TTL,
+    build_retime_revision,
+    promote_next_requests,
 )
-from app.agents.salon.shared.context import pending_view
+from app.agents.salon.shared.context import SnapshotHolder, pending_view
+from app.agents.salon.shared.ledger import TurnLedger
 from app.agents.salon.shared.schemas import (
     Moment,
     PendingOutcome,
     PendingView,
-    PromotionFailure,
 )
-from app.agents.salon.turn.ledger import TurnLedger
-from app.core.clock import to_local
+from app.core.clock import ensure_aware, to_local
 from app.core.errors import SlotTakenError
 from app.core.logging import get_logger
 from app.core.vi_format import format_vi_datetime
@@ -56,8 +56,8 @@ _INFLIGHT_NOTICES: set = set()
 
 
 def _outcome(outcome: str, pending: PendingView, *, appointment_id: str | None = None,
-            error: str | None = None, reason: str | None = None,
-            nearest: list[Moment] | None = None) -> PendingOutcome:
+             error: str | None = None, reason: str | None = None,
+             nearest: list[Moment] | None = None) -> PendingOutcome:
     return PendingOutcome(
         outcome=outcome,  # type: ignore[arg-type]
         proposal_id=pending.id,
@@ -95,15 +95,12 @@ async def _current_state_outcome(
 ) -> PendingOutcome:
     """Đề xuất không còn `pending` (bị đóng ở nơi khác đúng lúc này — nút bấm,
     lượt khác) khi `reject`/`supersede` trả `False`. Đọc lại TRẠNG THẬT trong
-    CÙNG session thay vì ghi liều nhãn của `label` (review round 1, Task 8 #3):
-    đã `approved` thì báo `approved` với đúng lịch đã ghi, không phải
-    `rejected`/`superseded` bịa; còn lại báo `not_approvable` với `reason` là
-    trạng thái thật."""
+    CÙNG session thay vì ghi liều nhãn của `label`."""
     current = await ProposalService(db).get(user, pending.id, thread_id=thread_id, session=session)
     if current is None:
         return _outcome("not_approvable", pending, reason="not_found")
     if current.status == "approved":
-        appointment = await AppointmentService(db).repo.get_by_id(
+        appointment = await AppointmentService(db).get_by_id(
             current.result_appointment_id or "", session=session
         )
         appointment_id = str(appointment.id) if appointment is not None else current.result_appointment_id
@@ -111,17 +108,19 @@ async def _current_state_outcome(
     return _outcome("not_approvable", pending, reason=current.status)
 
 
+def _queued_items(proposal: Proposal | None) -> list[dict]:
+    if proposal is None or proposal.recovery is None:
+        return []
+    return list(proposal.recovery.request.get("next_requests") or [])
+
+
 async def apply_decision(
     db: AsyncIOMotorDatabase, user: User, *, pending: PendingView, label: DecideLabel,
     turn_id: str, asked_at: datetime, ledger: TurnLedger, thread_id: str, change: Change | None = None,
     require_pending: bool = False,
 ) -> PendingOutcome:
-    """Ghi lịch (nếu `approve`) và quyết định (`salon_turns`) trong CÙNG MỘT
-    transaction Mongo (CONTEXT.md quyết định 4): cả hai cùng có hoặc cùng
-    không — lượt bị huỷ giữa chừng không để lại nửa vời.
-
-    `thread_id` comes from the trusted runtime conversation.
-    """
+    """Ghi lịch (nếu `approve`), `retime_revision` (nếu `change`/`slot_taken`) và
+    quyết định (`salon_turns`) trong CÙNG MỘT transaction Mongo."""
     log_extra = {"user_id": str(user.id), "turn_id": turn_id, "thread_id": thread_id}
 
     notices: list = []
@@ -130,10 +129,12 @@ async def apply_decision(
         # `with_transaction` có thể chạy lại cả callback (TransientTransactionError)
         # — báo tin của lần bị abort phải bỏ đi.
         notices.clear()
-        if require_pending:
+        current: Proposal | None = None
+        if require_pending or label == "change":
             current = await ProposalService(db).get(user, pending.id, thread_id=thread_id, session=session)
-            if current is None or current.status != "pending":
-                return _outcome("not_approvable", pending, reason=current.status if current else "not_found")
+        if require_pending and (current is None or current.status != "pending"):
+            return _outcome("not_approvable", pending, reason=current.status if current else "not_found")
+
         if label == "approve":
             result = await ProposalService(db).approve(
                 user, pending.id, thread_id=thread_id, turn_at=asked_at, session=session
@@ -146,16 +147,28 @@ async def apply_decision(
         elif label == "reject":
             flipped = await ProposalService(db).reject(user, pending.id, thread_id=thread_id, session=session)
             outcome = (_outcome("rejected", pending) if flipped
-                      else await _current_state_outcome(db, user, pending, session, thread_id=thread_id))
+                       else await _current_state_outcome(db, user, pending, session, thread_id=thread_id))
         elif label == "change":
-            flipped = await ProposalService(db).supersede(user, pending.id, thread_id=thread_id, session=session)
+            retime_rev = (
+                build_retime_revision(
+                    current,
+                    _queued_items(current),
+                    expires_at=ensure_aware(asked_at) + RETIME_TTL,
+                )
+                if current is not None and current.kind != "cancel"
+                else None
+            )
+            flipped = await ProposalService(db).supersede(
+                user, pending.id, thread_id=thread_id, retime_revision=retime_rev, session=session,
+            )
             outcome = (_outcome("superseded", pending) if flipped
-                      else await _current_state_outcome(db, user, pending, session, thread_id=thread_id))
+                       else await _current_state_outcome(db, user, pending, session, thread_id=thread_id))
         else:
             raise ValueError(f"Unsupported decision label: {label!r}")
         if outcome.outcome == "superseded":
             outcome.change = change or "time"
-        await ledger.set_decision(turn_id, outcome, session=session)
+        if not (require_pending and outcome.outcome == "not_approvable"):
+            await ledger.set_decision(turn_id, outcome, session=session)
         return outcome
 
     try:
@@ -163,7 +176,8 @@ async def apply_decision(
             outcome = await session.with_transaction(_write)
     except ApprovalFailed as exc:
         return await _record_failure(
-            db, user, pending, exc.result, turn_id=turn_id, thread_id=thread_id, ledger=ledger, log_extra=log_extra,
+            db, user, pending, exc.result, turn_id=turn_id, thread_id=thread_id, asked_at=asked_at,
+            ledger=ledger, log_extra=log_extra,
             slot_taken=isinstance(exc.__cause__, SlotTakenError), require_pending=require_pending,
         )
 
@@ -175,19 +189,31 @@ async def apply_decision(
 
 async def _record_failure(
     db: AsyncIOMotorDatabase, user: User, pending: PendingView, result: ApprovalResult, *,
-    turn_id: str, thread_id: str, ledger: TurnLedger, log_extra: dict, slot_taken: bool, require_pending: bool,
+    turn_id: str, thread_id: str, asked_at: datetime, ledger: TurnLedger, log_extra: dict,
+    slot_taken: bool, require_pending: bool,
 ) -> PendingOutcome:
     """Transaction duyệt đã abort sạch (`ApprovalFailed`, vd giờ vừa bị người
-    khác lấy) — đọc 3 mốc trống gần nhất NGOÀI transaction, rồi ghi `failed` +
-    quyết định ledger trong một transaction RIÊNG."""
+    khác lấy) — đọc 3 mốc trống gần nhất NGOÀI transaction, rồi ghi `failed`
+    (+ `retime_revision` nếu `slot_taken`) + quyết định ledger trong một transaction RIÊNG."""
     error = result.error or ""
     proposal = result.proposal
     nearest = await _nearest_free_moments(db, proposal) if slot_taken and proposal is not None else []
     outcome = _outcome("failed", pending, error=result.error, nearest=nearest,
                        reason="slot_taken" if slot_taken else None)
+    retime_rev = (
+        build_retime_revision(
+            proposal,
+            _queued_items(proposal),
+            expires_at=ensure_aware(asked_at) + RETIME_TTL,
+        )
+        if slot_taken and proposal is not None and proposal.kind != "cancel"
+        else None
+    )
 
     async def _write(session) -> PendingOutcome:
-        flipped = await ProposalService(db).mark_failed(user, pending.id, error, thread_id=thread_id, session=session)
+        flipped = await ProposalService(db).mark_failed(
+            user, pending.id, error, thread_id=thread_id, retime_revision=retime_rev, session=session,
+        )
         if not flipped:
             logger.warning(
                 "approve_failed_not_recorded",
@@ -205,20 +231,33 @@ async def _record_failure(
         return await session.with_transaction(_write)
 
 
-async def decide_and_advance(state: dict, *, proposal_id: str, label: DecideLabel, change: Change | None,
-                             db, user: User, thread_id: str, holder, asked_at: datetime,
-                             ledger: TurnLedger, turn_id: str) -> dict:
-    """Shared typed/button boundary. Only the scoped live proposal may be decided."""
-    proposal = await ProposalService(db).get(user, proposal_id, thread_id=thread_id)
+async def decide_and_advance(
+    db: AsyncIOMotorDatabase,
+    user: User,
+    *,
+    proposal_id: str | None,
+    label: DecideLabel,
+    change: Change | None,
+    thread_id: str,
+    holder: SnapshotHolder,
+    asked_at: datetime,
+    ledger: TurnLedger,
+    turn_id: str,
+) -> DecisionResult:
+    """Apply a button decision against MongoDB and idempotently promote any next queued card."""
+    if not proposal_id:
+        return DecisionResult(status="stale")
+    proposals = ProposalService(db)
+    proposal = await proposals.get(user, proposal_id, thread_id=thread_id)
     holder.mark_stale()
-    intent = state.get("booking_intent")
-    if proposal is None or proposal.status != "pending" or proposal.created_at >= asked_at:
-        return {"booking_control_result": {"status": "stale"}}
-    if intent and (not proposal.assembly_key or request_key(intent, user, thread_id) != proposal.assembly_key or
-                   intent.get("blocked_by_proposal_id") not in (None, proposal_id)):
-        return invariant_conflict(intent)
+    if (
+        proposal is None
+        or proposal.status != "pending"
+        or ensure_aware(proposal.created_at) >= ensure_aware(asked_at)
+    ):
+        return DecisionResult(status="stale")
     if label == "change" and proposal.kind == "cancel":
-        return {"booking_control_result": {"status": "rejected", "code": "invalid_action_for_proposal"}}
+        return DecisionResult(status="invalid_action")
 
     outcome = await apply_decision(
         db, user, pending=pending_view(proposal), label=label, change=change, turn_id=turn_id,
@@ -226,20 +265,28 @@ async def decide_and_advance(state: dict, *, proposal_id: str, label: DecideLabe
     )
     holder.mark_stale()
     if outcome.outcome == "not_approvable":
-        return {"booking_control_result": {"status": "stale"}}
-    correlated = {**state, "proposal_interrupt_payload": {"proposal_id": proposal_id}}
-    reconciled = await reconcile(correlated, db=db, user=user, thread_id=thread_id, holder=holder, asked_at=asked_at)
-    failures = [PromotionFailure.model_validate(pf) for pf in (reconciled.get("promotion_failures") or [])]
-    if failures and isinstance(reconciled.get("pending_outcome"), dict):
-        updated_outcome = PendingOutcome.model_validate(reconciled["pending_outcome"]).model_copy(
-            update={"promotion_failures": failures}
+        return DecisionResult(status="stale")
+
+    closed = await proposals.get(user, proposal_id, thread_id=thread_id)
+    if closed is not None:
+        promo = await promote_next_requests(
+            db,
+            user,
+            thread_id=thread_id,
+            proposal=closed,
+            outcome=outcome,
+            asked_at=asked_at,
+            holder=holder,
+            ledger=ledger,
+            turn_id=turn_id,
         )
-        await ledger.set_decision(turn_id, updated_outcome)
-        dumped = updated_outcome.model_dump(mode="json")
-        reconciled["pending_outcome"] = dumped
-        if isinstance(reconciled.get("booking_control_result"), dict) and "decision" in reconciled["booking_control_result"]:
-            reconciled["booking_control_result"]["decision"] = dumped
-    return reconciled
+    else:
+        promo = PromotionResult(outcome=outcome)
+    return DecisionResult(
+        status="decided",
+        outcome=promo.outcome or outcome,
+        next_proposal=promo.next_proposal,
+    )
 
 
 async def _send_notices(notices: list, *, log_extra: dict) -> None:

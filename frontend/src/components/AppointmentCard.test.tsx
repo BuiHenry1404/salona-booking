@@ -17,7 +17,7 @@ describe("AppointmentCard", () => {
   it("hiện tên dịch vụ và giờ xong bằng mốc", () => {
     render(
       <AppointmentCard
-        appointment={{ ...base, services: [{ id: "toc-nhuom", name: "Nhuộm" }] }}
+        appointment={{ ...base, services: [{ id: "65f1a2b3c4d5e6f708192a3b", name: "Nhuộm" }] }}
       />,
     );
     expect(screen.getByText("Nhuộm")).toBeInTheDocument();

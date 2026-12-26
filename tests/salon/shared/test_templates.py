@@ -3,13 +3,13 @@ from __future__ import annotations
 
 from datetime import date, datetime, timedelta
 
-from app.agents.salon.guard.templates import (
+from app.agents.salon.shared.schemas import Moment, PendingOutcome, PromotionFailure
+from app.agents.salon.shared.templates import (
     GENERIC_FALLBACK,
     button_reply,
     card_fallback_reply,
     short_label,
 )
-from app.agents.salon.shared.schemas import Moment, PendingOutcome, PromotionFailure
 from app.agents.salon.shared.text_scan import split_sentences
 from app.core.clock import TZ, now_utc
 from app.core.vi_format import format_vi_datetime
@@ -164,7 +164,7 @@ def test_card_fallback_reply_covers_live_queued_nearest_questions_generic_and_dr
         kind="book",
         start_at=start,
         duration_minutes=45,
-        service_ids=["nail-gel"],
+        service_ids=["65f1a0000000000000000001"],
         expires_at=now_utc() + timedelta(minutes=10),
     )
     txt_live = card_fallback_reply(

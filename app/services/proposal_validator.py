@@ -10,6 +10,7 @@ from app.core.clock import ensure_aware, now_utc, to_local
 from app.core.config import settings
 from app.core.slots import SLOT_MINUTES
 from app.core.vi_format import format_vi_datetime
+from app.models.service import canonical_service_id
 from app.models.shop import ShopHours
 from app.models.user import User
 from app.services.appointment import AppointmentService
@@ -82,9 +83,9 @@ class ProposalValidator:
                 invalid_fields.append("target_id")
                 target = None
 
-        selected = list(intent["service_ids"]) if kind != "cancel" else []
+        selected = [canonical_service_id(s) for s in intent["service_ids"]] if kind != "cancel" else []
         keep_services = kind == "move" and not selected
-        ids = list(target.service_ids) if keep_services and target else selected
+        ids = [canonical_service_id(s) for s in target.service_ids] if keep_services and target else selected
         catalog = await self.appointments.catalog.repo.find_by_ids(ids) if ids else {}
         invalid_ids = [sid for sid in ids if sid not in catalog or not catalog[sid].active]
         if invalid_ids or (kind == "book" and intent.get("service_wanted") and not selected):

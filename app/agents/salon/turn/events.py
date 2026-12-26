@@ -1,12 +1,4 @@
-"""Sự kiện gửi giao diện của một lượt (spec §3.2; Socket.IO ở Task 16).
-
-Không còn `token`: câu tới khách chỉ đi qua `complete` sau guard. Từ sự kiện
-thô của `astream_events` chỉ giữ lúc một tool BẮT ĐẦU / XONG — của Orchestrator
-lẫn của agent con (config lan vào agent lồng qua contextvar) — kèm nhãn tiếng
-Việt cho khách lớn tuổi đọc; tên tool kỹ thuật không bao giờ là nhãn.
-
-Tool không có nhãn thì không phát: tool kết quả `SubagentResult` của agent con, tool lạ.
-"""
+"""Turn UI events for streaming tokens, status transitions, tool labels, and approvals."""
 from __future__ import annotations
 
 from dataclasses import dataclass, field
@@ -18,6 +10,8 @@ class AgentEvent:
     type: str
     data: dict = field(default_factory=dict)
 
+
+POST_TOOL_STATUS_LABEL = "Đang đối chiếu dữ liệu…"
 
 # Tên tool (Orchestrator + agent con) → nhãn cho khách. Thêm tool mới mà muốn
 # khách thấy thì thêm dòng ở đây.
@@ -62,6 +56,37 @@ def tool_event(raw: dict[str, Any]) -> AgentEvent | None:
     if kind == "on_tool_error":
         return AgentEvent("tool_finished", {"name": name, "label": label, "ok": False})
     return None
+
+
+def extract_chunk_text(chunk: Any) -> str:
+    """Extract visible assistant text from a streaming chunk (`str` or list of text blocks)."""
+    if chunk is None:
+        return ""
+    content = chunk.get("content") if isinstance(chunk, dict) else getattr(chunk, "content", None)
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        parts: list[str] = []
+        for block in content:
+            if isinstance(block, str):
+                parts.append(block)
+            elif (
+                isinstance(block, dict)
+                and block.get("type") in (None, "text")
+                and isinstance(block.get("text"), str)
+            ):
+                parts.append(block["text"])
+        return "".join(parts)
+    return ""
+
+
+def chunk_has_tool_calls(chunk: Any) -> bool:
+    """True when a streaming chunk carries tool-call deltas."""
+    if chunk is None:
+        return False
+    if isinstance(chunk, dict):
+        return bool(chunk.get("tool_call_chunks"))
+    return bool(getattr(chunk, "tool_call_chunks", None))
 
 
 def current_interrupt(snapshot) -> dict | None:

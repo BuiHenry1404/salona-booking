@@ -1,22 +1,27 @@
-from typing import List, Literal
+from typing import Literal
 
-from pydantic import BaseModel, Field, model_validator
+from bson import ObjectId
+from pydantic import Field, model_validator
 
 from app.core.slots import SLOT_MINUTES
+from app.models.base import BaseDocument
 
 ServiceCategory = Literal["nail", "toc"]
 
 
-class Service(BaseModel):
-    """Một dòng trong danh mục dịch vụ. Không phải `BaseDocument` — khoá tra
-    cứu là `id` (chuỗi ổn định do người viết chọn, vd "toc-nhuom"), không phải
-    `_id` của Mongo, để lịch cũ tham chiếu `service_ids` không phụ thuộc
-    ObjectId nội bộ."""
+def canonical_service_id(sid: str) -> str:
+    """Chuẩn hoá 24-hex ObjectId sang dạng chữ thường chuẩn; giữ nguyên chuỗi khác."""
+    return str(ObjectId(sid)) if isinstance(sid, str) and ObjectId.is_valid(sid) else sid
 
-    id: str
+
+class Service(BaseDocument):
+    """Một dòng trong danh mục dịch vụ. Khoá chính là `_id` (`ObjectId` từ
+    `BaseDocument`) để Admin đổi tên / thêm / xoá mềm dịch vụ mà không vỡ
+    tham chiếu lịch cũ."""
+
     category: ServiceCategory
     name: str
-    aliases: List[str] = Field(default_factory=list)
+    aliases: list[str] = Field(default_factory=list)
     price_min: int
     price_max: int
     duration_minutes: int

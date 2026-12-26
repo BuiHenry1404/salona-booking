@@ -39,6 +39,25 @@ class ConversationThreadService:
             await self.repository.touch(thread_id, last_turn_at=now)
             return await self.repository.owned(user_id, thread_id), False
 
+    async def owned(self, user_id: str, thread_id: str) -> ConversationThread | None:
+        return await self.repository.owned(user_id, thread_id)
+
+    async def open_automatic(
+        self,
+        *,
+        user_id: str,
+        day,
+        started_at: datetime,
+        previous_id: str | None = None,
+        thread_id: str | None = None,
+    ) -> tuple[ConversationThread, bool]:
+        return await self.repository.open_automatic(
+            user_id=user_id, day=day, started_at=started_at, previous_id=previous_id, thread_id=thread_id,
+        )
+
+    async def touch(self, thread_id: str, *, last_turn_at: datetime) -> None:
+        await self.repository.touch(thread_id, last_turn_at=last_turn_at)
+
     @staticmethod
     def lock(user_id: str):
         return _USER_LOCKS.setdefault(user_id, asyncio.Lock())

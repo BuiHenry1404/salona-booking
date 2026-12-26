@@ -123,30 +123,31 @@ async def test_booking_at_3am_returns_400(async_client, user_headers):
     assert resp.status_code == 400
 
 
-async def _seed_toc_nhuom(test_db):
+async def _seed_toc_nhuom(test_db) -> str:
     from app.models.service import Service
     from app.services.service_catalog import ServiceCatalogService
 
-    await ServiceCatalogService(test_db).upsert_many([
+    ids = await ServiceCatalogService(test_db).upsert_many([
         Service(
-            id="toc-nhuom", category="toc", name="Nhuộm",
+            category="toc", name="Nhuộm",
             aliases=["nhuộm tóc"], price_min=350000, price_max=700000,
             duration_minutes=120,
         ),
-    ])
+    ], overwrite=True)
+    return ids["Nhuộm"]
 
 
 async def test_create_with_service_ids_returns_names_and_end(async_client, user_headers, test_db):
-    await _seed_toc_nhuom(test_db)
+    toc_nhuom_id = await _seed_toc_nhuom(test_db)
     start = tomorrow_at(9)
     resp = await async_client.post(
         "/api/v1/appointments",
-        json={"start_at": start, "note": None, "service_ids": ["toc-nhuom"]},
+        json={"start_at": start, "note": None, "service_ids": [toc_nhuom_id]},
         headers=user_headers,
     )
     assert resp.status_code == 201, resp.text
     body = resp.json()
-    assert body["services"] == [{"id": "toc-nhuom", "name": "Nhuộm"}]
+    assert body["services"] == [{"id": toc_nhuom_id, "name": "Nhuộm"}]
     expected_end = datetime.fromisoformat(start) + timedelta(minutes=120)
     assert datetime.fromisoformat(body["end_at"]) == expected_end
 

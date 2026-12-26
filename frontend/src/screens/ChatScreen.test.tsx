@@ -3,7 +3,13 @@ import userEvent from "@testing-library/user-event";
 import { MemoryRouter } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ChatScreen } from "./ChatScreen";
-import type { BookingInterrupt, ProposalAction } from "../hooks/useAgentStream";
+import type {
+  BookingInterrupt,
+  ChatMessage,
+  Phase,
+  ProposalAction,
+  ToolStep,
+} from "../hooks/useAgentStream";
 
 const booking: BookingInterrupt = {
   id: "I1",
@@ -24,19 +30,29 @@ const booking: BookingInterrupt = {
 /** Tất cả mock đều là object mutate được — test gán giá trị rồi rerender.
  * Factory chỉ trả closure đọc biến lúc GỌI nên không dính TDZ khi hoisted. */
 
-const stream = {
-  messages: [] as Array<{
-    id: string;
-    role: "user" | "bot";
-    text: string;
-    pending?: boolean;
-  }>,
-  steps: [] as Array<{ name: string; label: string; done: boolean; ok: boolean }>,
-  phase: "idle" as "idle" | "thinking" | "tool",
+const stream: {
+  messages: ChatMessage[];
+  steps: ToolStep[];
+  phase: Phase;
+  streamingText?: string;
+  statusLabel?: string | null;
+  connected: boolean;
+  offline: boolean;
+  failed: boolean;
+  interrupt: BookingInterrupt | null;
+  interruptStale: boolean;
+  send: ReturnType<typeof vi.fn<(text: string) => void>>;
+  confirm: ReturnType<typeof vi.fn<(action: ProposalAction, interruptId: string) => void>>;
+} = {
+  messages: [],
+  steps: [],
+  phase: "idle",
+  streamingText: "",
+  statusLabel: null,
   connected: true,
   offline: false,
   failed: false,
-  interrupt: null as BookingInterrupt | null,
+  interrupt: null,
   interruptStale: false,
   send: vi.fn<(text: string) => void>(),
   confirm: vi.fn<(action: ProposalAction, interruptId: string) => void>(),
@@ -87,6 +103,8 @@ beforeEach(() => {
   stream.messages = [];
   stream.steps = [];
   stream.phase = "idle";
+  stream.streamingText = "";
+  stream.statusLabel = null;
   stream.connected = true;
   stream.offline = false;
   stream.failed = false;
@@ -157,11 +175,13 @@ describe("ChatScreen", () => {
     expect(screen.getByText("Dạ mai 3 giờ chiều còn trống ạ")).toBeInTheDocument();
   });
 
-  it("8. thinking: role=status, chữ cho trình đọc màn hình", () => {
+  it("8. thinking: role=status, hiện chữ tiếng Việt rõ ràng không dùng 'Con'", () => {
     stream.phase = "thinking";
     renderChat();
     const status = screen.getByRole("status");
-    expect(status).toHaveTextContent(/con đang đọc tin nhắn ạ/i);
+    expect(status).toHaveTextContent(/đang đọc tin nhắn…/i);
+    expect(status).not.toHaveTextContent(/\bcon\b/i);
+    expect(status.querySelector(".sr-only")).toBeNull();
   });
 
   it("9. tool: label tiếng Việt xuất hiện, tên raw KHÔNG xuất hiện", () => {
@@ -504,5 +524,198 @@ describe("ChatScreen", () => {
     stream.interrupt = booking;
     renderChat();
     expect(speech.stop).toHaveBeenCalledTimes(1);
+  });
+
+  it("renders visible Vietnamese statusLabel without forbidden 'Con' during thinking and post-tool status", () => {
+    stream.phase = "thinking";
+    stream.statusLabel = "Đang đọc tin nhắn…";
+    const view = renderChat();
+
+    const thinking = document.querySelector(".thinking");
+    expect(thinking).toHaveAttribute("role", "status");
+    expect(screen.getByText("Đang đọc tin nhắn…")).toBeVisible();
+    expect(screen.getByText("Đang đọc tin nhắn…")).not.toHaveClass("sr-only");
+    expect(thinking?.querySelector(".thinking__dots")).toHaveAttribute("aria-hidden", "true");
+    expect(thinking?.querySelectorAll(".thinking__dots .dot")).toHaveLength(3);
+    expect(document.body).not.toHaveTextContent(/\bcon đang đọc/i);
+
+    stream.phase = "tool";
+    stream.steps = [{ name: "find_free_slots", label: "Đang xem lịch trống…", done: true, ok: true }];
+    stream.statusLabel = "Đang đối chiếu dữ liệu…";
+    stream.interrupt = booking;
+    view.rerender(<MemoryRouter><ChatScreen /></MemoryRouter>);
+
+    const toolEl = screen.getByText("Đang xem lịch trống…");
+    const statusEl = screen.getByText("Đang đối chiếu dữ liệu…");
+    const confirmEl = screen.getByRole("group", { name: "Xác nhận đề xuất" });
+    expect(statusEl).toBeVisible();
+    expect(toolEl.compareDocumentPosition(statusEl) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    expect(statusEl.compareDocumentPosition(confirmEl) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+
+    stream.statusLabel = null;
+    view.rerender(<MemoryRouter><ChatScreen /></MemoryRouter>);
+    expect(document.querySelector(".thinking")).toBeNull();
+  });
+
+  it("renders live streaming MessageBubble when phase='streaming' and streamingText is non-empty, disabling ConfirmButtons", () => {
+    stream.interrupt = booking;
+    stream.phase = "streaming";
+    stream.streamingText = "Dạ mai 3 giờ";
+    stream.steps = [{ name: "find_free_slots", label: "Đang xem lịch trống…", done: true, ok: true }];
+    const view = renderChat();
+
+    const streamingBubble = screen.getByText("Dạ mai 3 giờ");
+    expect(streamingBubble).toHaveClass("bubble--bot");
+    expect(streamingBubble.querySelector(".bubble__caret")).not.toBeNull();
+    expect(document.querySelector(".thinking")).toBeNull();
+
+    const toolEl = screen.getByText("Đang xem lịch trống…");
+    const confirmEl = screen.getByRole("group", { name: "Xác nhận đề xuất" });
+    expect(toolEl.compareDocumentPosition(streamingBubble) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    expect(streamingBubble.compareDocumentPosition(confirmEl) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+
+    expect(screen.getByRole("button", { name: "Đồng ý" })).toBeDisabled();
+    expect(screen.getByRole("button", { name: "Chọn giờ khác" })).toBeDisabled();
+    expect(screen.getByRole("button", { name: "Không đặt" })).toBeDisabled();
+
+    stream.streamingText = "";
+    view.rerender(<MemoryRouter><ChatScreen /></MemoryRouter>);
+    expect(document.querySelector(".bubble--bot")).toBeNull();
+  });
+
+  it("passes animateReveal to committed MessageBubble and tolerates partial mock omitting streamingText", () => {
+    vi.useFakeTimers();
+    const fullText = "Dạ em đã đặt xong lịch rồi ạ.";
+    stream.messages = [{ id: "m1", role: "bot", text: fullText, animateReveal: true }];
+    stream.phase = "streaming";
+    stream.streamingText = undefined;
+    renderChat();
+
+    const bubbles = document.querySelectorAll(".bubble--bot");
+    expect(bubbles).toHaveLength(1);
+    expect(bubbles[0].textContent).not.toBe(fullText);
+    expect(bubbles[0].textContent!.length).toBeGreaterThan(0);
+
+    act(() => {
+      vi.advanceTimersByTime(600);
+    });
+    expect(bubbles[0].textContent).toBe(fullText);
+  });
+
+  it("skips forced auto-scroll when user scrolled more than 120px up from bottom", () => {
+    const view = renderChat();
+    const scrollIntoView = HTMLElement.prototype.scrollIntoView as ReturnType<typeof vi.fn>;
+    scrollIntoView.mockClear();
+
+    const logEl = document.querySelector("main.chat__log") as HTMLElement;
+    let scrollTopValue = 200;
+    Object.defineProperty(logEl, "scrollHeight", { value: 1000, configurable: true });
+    Object.defineProperty(logEl, "clientHeight", { value: 500, configurable: true });
+    Object.defineProperty(logEl, "scrollTop", {
+      get: () => scrollTopValue,
+      configurable: true,
+    });
+
+    stream.phase = "streaming";
+    stream.streamingText = "Dạ";
+    view.rerender(<MemoryRouter><ChatScreen /></MemoryRouter>);
+    expect(scrollIntoView).not.toHaveBeenCalled();
+
+    scrollTopValue = 400; // 100px from bottom (<= 120px)
+    stream.streamingText = "Dạ chào";
+    view.rerender(<MemoryRouter><ChatScreen /></MemoryRouter>);
+    expect(scrollIntoView).toHaveBeenCalledWith({ behavior: "auto" });
+
+    scrollIntoView.mockClear();
+    stream.phase = "idle";
+    stream.streamingText = "";
+    stream.messages = [{ id: "m1", role: "bot", text: "Dạ chào anh chị" }];
+    view.rerender(<MemoryRouter><ChatScreen /></MemoryRouter>);
+    expect(scrollIntoView).toHaveBeenCalledWith({ behavior: "smooth" });
+
+    // Also verify document.documentElement fallback when <main> is not scrollable
+    Object.defineProperty(logEl, "scrollHeight", { value: 0, configurable: true });
+    Object.defineProperty(logEl, "clientHeight", { value: 0, configurable: true });
+    const docEl = document.documentElement;
+    const origScrollHeight = Object.getOwnPropertyDescriptor(docEl, "scrollHeight");
+    const origClientHeight = Object.getOwnPropertyDescriptor(docEl, "clientHeight");
+    const origScrollTop = Object.getOwnPropertyDescriptor(docEl, "scrollTop");
+    try {
+      Object.defineProperty(docEl, "scrollHeight", { value: 1000, configurable: true });
+      Object.defineProperty(docEl, "clientHeight", { value: 500, configurable: true });
+      Object.defineProperty(docEl, "scrollTop", { value: 100, configurable: true });
+      scrollIntoView.mockClear();
+      stream.messages = [...stream.messages, { id: "m2", role: "user", text: "tiếp" }];
+      view.rerender(<MemoryRouter><ChatScreen /></MemoryRouter>);
+      expect(scrollIntoView).not.toHaveBeenCalled();
+    } finally {
+      for (const [prop, desc] of [
+        ["scrollHeight", origScrollHeight],
+        ["clientHeight", origClientHeight],
+        ["scrollTop", origScrollTop],
+      ] as const) {
+        if (desc) Object.defineProperty(docEl, prop, desc);
+        else delete (docEl as unknown as Record<string, unknown>)[prop];
+      }
+    }
+  });
+
+  it("scrolls into view when user is at bottom and ConfirmButtons or message grows scrollHeight by > 120px", () => {
+    const view = renderChat();
+    const scrollIntoView = HTMLElement.prototype.scrollIntoView as ReturnType<typeof vi.fn>;
+
+    const logEl = document.querySelector("main.chat__log") as HTMLElement;
+    let scrollHeightValue = 1000;
+    Object.defineProperty(logEl, "scrollHeight", {
+      get: () => scrollHeightValue,
+      configurable: true,
+    });
+    Object.defineProperty(logEl, "clientHeight", { value: 500, configurable: true });
+    Object.defineProperty(logEl, "scrollTop", { value: 500, configurable: true });
+
+    // Establish initial baseline height (1000) while user is at the bottom (scrollTop=500).
+    stream.messages = [{ id: "m0", role: "user", text: "đặt lịch mai 3h" }];
+    view.rerender(<MemoryRouter><ChatScreen /></MemoryRouter>);
+    scrollIntoView.mockClear();
+
+    // ConfirmButtons mounts via open_thread / complete, growing scrollHeight by 350px (> 120px)
+    // before useEffect measures it.
+    scrollHeightValue = 1350;
+    stream.interrupt = booking;
+    view.rerender(<MemoryRouter><ChatScreen /></MemoryRouter>);
+    expect(scrollIntoView).toHaveBeenCalledWith({ behavior: "smooth" });
+  });
+
+  it("skips auto-scroll when user scrolled up before a > 120px message grows scrollHeight", () => {
+    const view = renderChat();
+    const scrollIntoView = HTMLElement.prototype.scrollIntoView as ReturnType<typeof vi.fn>;
+
+    const logEl = document.querySelector("main.chat__log") as HTMLElement;
+    let scrollHeightValue = 1000;
+    let scrollTopValue = 500;
+    Object.defineProperty(logEl, "scrollHeight", {
+      get: () => scrollHeightValue,
+      configurable: true,
+    });
+    Object.defineProperty(logEl, "clientHeight", { value: 500, configurable: true });
+    Object.defineProperty(logEl, "scrollTop", {
+      get: () => scrollTopValue,
+      configurable: true,
+    });
+
+    // Establish baseline height=1000 at bottom.
+    stream.messages = [{ id: "m0", role: "user", text: "đặt lịch mai 3h" }];
+    view.rerender(<MemoryRouter><ChatScreen /></MemoryRouter>);
+    scrollIntoView.mockClear();
+
+    // User manually scrolls up to scrollTop=200 (300px from bottom), then a multi-line reply grows scrollHeight to 1350.
+    scrollTopValue = 200;
+    scrollHeightValue = 1350;
+    stream.messages = [
+      ...stream.messages,
+      { id: "m1", role: "bot", text: "Dạ em đã kiểm tra lịch trống.\nCô muốn giữ khung giờ nào ạ?" },
+    ];
+    view.rerender(<MemoryRouter><ChatScreen /></MemoryRouter>);
+    expect(scrollIntoView).not.toHaveBeenCalled();
   });
 });

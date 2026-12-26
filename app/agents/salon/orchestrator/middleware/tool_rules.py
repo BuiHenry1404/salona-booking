@@ -12,10 +12,6 @@ from langgraph.prebuilt.tool_node import ToolCallRequest
 from langgraph.types import Command
 from pydantic import ValidationError
 
-from app.agents.salon.orchestrator.middleware.turns import (
-    allow_propose_on_retry,
-    hint_codes,
-)
 from app.agents.salon.orchestrator.state import SalonState
 from app.agents.salon.orchestrator.verify import has_machine_timestamp
 from app.agents.salon.shared.context import SnapshotHolder
@@ -36,7 +32,6 @@ _ISO_REQUEST_HINT = (
 )
 
 _HINTS = {
-    "rewrite_tool_forbidden": "Use the existing results to rewrite the reply.",
     "bad_args": (
         "Arguments do not match the tool schema. Send every parameter with the right "
         "type (use null for an empty optional value)."
@@ -75,7 +70,7 @@ def _bad_args(request: ToolCallRequest) -> bool:
 class ToolRulesMiddleware(AgentMiddleware[SalonState, Any]):
     """Deterministic code rules for all Orchestrator control-tool calls."""
 
-    def __init__(self, holder: SnapshotHolder) -> None:
+    def __init__(self, holder: SnapshotHolder | None = None) -> None:
         super().__init__()
         self.holder = holder
         self._cancel_gates: dict[frozenset[str], dict[str, Any]] = {}
@@ -86,13 +81,6 @@ class ToolRulesMiddleware(AgentMiddleware[SalonState, Any]):
         state = request.state
         messages = state.get("messages", [])
         context = request.runtime.context
-
-        if state.get("verify_retries", 0) >= 1:
-            if not (
-                name in _PROPOSE_TOOLS
-                and allow_propose_on_retry(messages, turn_id=context.turn_id, codes=hint_codes(messages))
-            ):
-                return ("rewrite_tool_forbidden", None)
 
         if _bad_args(request):
             return ("bad_args", None)
@@ -140,6 +128,10 @@ class ToolRulesMiddleware(AgentMiddleware[SalonState, Any]):
 
         gate: dict[str, Any] | None = None
         if name in _PROPOSE_TOOLS:
+            ctx = request.runtime.context if request.runtime is not None else None
+            gates = getattr(ctx, "cancel_gates", None)
+            if not isinstance(gates, dict):
+                gates = self._cancel_gates
             ai_calls = None
             for m in reversed(request.state.get("messages", [])):
                 if isinstance(m, AIMessage) and any(c.get("id") == cid for c in (m.tool_calls or [])):
@@ -150,7 +142,7 @@ class ToolRulesMiddleware(AgentMiddleware[SalonState, Any]):
                 if cancels:
                     key = frozenset(c["id"] for c in ai_calls if c.get("id"))
                     if key:
-                        gate = self._cancel_gates.setdefault(
+                        gate = gates.setdefault(
                             key,
                             {"remaining": len(cancels), "event": asyncio.Event()},
                         )

@@ -1,89 +1,67 @@
-# Bộ eval hội thoại (Langfuse)
+# Bộ eval hội thoại Golden Dataset (Langfuse v4)
 
-Đo bot có làm **đúng việc** qua nhiều lượt không: đề xuất đúng giờ / dịch vụ, có lịch sau khi đồng ý,
-không viết giá dạng số máy, giữ phiên chờ… So được trước / sau một lần sửa prompt hay code.
+Đo bot đặt lịch trên ba lớp: **Code + Format + Stream**, **Trajectory & Cost**, và **4 Langfuse Managed Evaluators (`claude-sonnet-4-6`)**, hỗ trợ chạy lặp `--trials k` để đo song song `pass@1` và **`pass^k`**.
 
-- **Nguồn sự thật:** `evals/data/*.json` (trong git). Langfuse Datasets giữ bản sao để chạy
-  Experiment và xem trace từng lượt.
-- **Chấm bằng code** (`evals/checks.py`) trên dữ kiện sau mỗi lượt: đề xuất / lịch / phiên chờ trong
-  Mongo, số tiền đọc bằng `scan_money`, dấu `?`, dãy chữ số. Không LLM giám khảo (CONTEXT.md bẫy 20),
-  không đọc ý nghĩa câu bot (bẫy 21). Giọng văn, lặp ý vẫn phải **đọc transcript** trên Langfuse.
-- **Gọi Azure thật** ở mọi lượt gõ chữ → chỉ chạy khi chủ dự án đồng ý (quyết định 7).
+- **Nguồn sự thật trong Git:**
+  - `evals/data/regression/*.json` → dataset Langfuse `salon-booking` (Golden Regression, giữ nguyên tên để so sánh lịch sử Compare Runs).
+  - `evals/data/holdout/*.json` → dataset Langfuse `salon-booking-holdout` (Golden Holdout — khóa cứng, chỉ đo release/kiến trúc lớn, không vá prompt theo từng ca Holdout).
+  - `evals/calibration/judge_golden.json` → dataset Langfuse `salon-booking-judge-calibration` (mẫu gán nhãn tay kiểm định giám khảo, \$0 Azure).
+  - `evals/evaluators.py` → định nghĩa 4 Managed Evaluators đồng bộ lên Langfuse (`claude-sonnet-4-6`, không cài `anthropic` SDK trong repo).
+- **Gọi Azure thật** chỉ ở lệnh `run` → bắt buộc `--yes` (CONTEXT.md quyết định 7).
 
-## Lệnh
+## Lệnh CLI
 
 ```bash
-# kiểm file kịch bản (không mạng)
-PYTHONPATH=. .venv/bin/python scripts/eval_langfuse.py validate
+# 1. Kiểm schema và tên dịch vụ khớp data/mock/services.json (offline, $0)
+PYTHONPATH=. .venv/bin/python scripts/eval_langfuse.py validate --suite regression
+PYTHONPATH=. .venv/bin/python scripts/eval_langfuse.py validate --suite all
 
-# đẩy kịch bản lên Langfuse (không gọi model) — cần LANGFUSE_* trong .env và stack đang chạy
+# 2. Đồng bộ dataset lên Langfuse (không gọi model)
 docker compose -f docker-compose.langfuse.yml up -d
-PYTHONPATH=. .venv/bin/python scripts/eval_langfuse.py sync
+PYTHONPATH=. .venv/bin/python scripts/eval_langfuse.py sync --suite all
 
-# chạy (GỌI AZURE) — tự sync trước, mỗi lần chạy là một Experiment trên dataset `salon-booking`
-PYTHONPATH=. .venv/bin/python scripts/eval_langfuse.py run --yes --run-name "truoc-p10"
-PYTHONPATH=. .venv/bin/python scripts/eval_langfuse.py run --yes --only p10-service-then-booking
+# 3. Đồng bộ 4 Managed Evaluators + Evaluation Rules (không gọi model)
+PYTHONPATH=. .venv/bin/python scripts/eval_langfuse.py sync-evaluators
+# hoặc chỉ định rõ provider nếu có nhiều LLM Connection:
+PYTHONPATH=. .venv/bin/python scripts/eval_langfuse.py sync-evaluators --judge-provider anthropic
 
-# chạy không cần Langfuse, in kết quả ra màn hình
-PYTHONPATH=. .venv/bin/python scripts/eval_langfuse.py run --yes --local
+# 4. Hiệu chuẩn giám khảo ($0 Azure — chỉ chạy 4 Claude Judge trên Langfuse)
+PYTHONPATH=. .venv/bin/python scripts/eval_langfuse.py calibrate --run-name cal-20261225 --wait --timeout 180
+
+# 5. Chạy eval thật (GỌI AZURE — bắt buộc --yes)
+PYTHONPATH=. .venv/bin/python scripts/eval_langfuse.py run --yes --suite regression --run-name v2 --trials 3
+PYTHONPATH=. .venv/bin/python scripts/eval_langfuse.py run --yes --suite regression --only p10-service-then-booking
+# Chế độ local (không cần Langfuse; CHỈ chạy Code + Trajectory, KHÔNG có Managed Judge):
+PYTHONPATH=. .venv/bin/python scripts/eval_langfuse.py run --yes --local --suite regression --trials 2
+
+# 6. Kéo điểm Langfuse & tính báo cáo tổng hợp pass@1 / pass^k (exit 0 khi pass^k == 1.0 và đủ điểm Judge)
+PYTHONPATH=. .venv/bin/python scripts/eval_langfuse.py report --suite regression --prefix v2 --wait --timeout 300
 ```
 
-`run` dùng **DB eval riêng** (mặc định `<MONGO_DB_NAME>_eval`, đổi bằng `--db`), **xoá sạch DB đó
-trước mỗi kịch bản**, và từ chối nếu tên trùng DB dev. Kịch bản chạy tuần tự. Không bật Telegram
-(script không chạy lifespan của app nên không có kênh báo chủ tiệm).
+`run` dùng **DB eval riêng** (mặc định `<MONGO_DB_NAME>_eval`, đổi bằng `--db`), **xoá sạch DB đó trước mỗi kịch bản**, và từ chối nếu tên trùng DB dev. Khi `--trials > 1`, các run được đặt tên `<run-name>-t1`, `<run-name>-t2`, … kèm metadata `trial_group`.
+
+`report --prefix v2` chỉ khớp chính xác `v2` hoặc `v2-t<số>` trên đúng `dataset_id` (bỏ qua các tên gần giống như `v20-t1` hay `v2-final`), phân trang đầy đủ theo cursor và **không bao giờ đánh ĐẠT** nếu thiếu bất kỳ điểm nào trong 4 Managed Judge.
 
 ## Điểm trên Langfuse
 
-| Score | Mức | Ý nghĩa |
+| Score | Nguồn | Ý nghĩa / Ngưỡng đạt mặc định |
 |---|---|---|
-| `pass` | kịch bản | 1 khi mọi mục của mọi lượt đạt; `comment` liệt kê mục trượt |
-| `checks_passed` | kịch bản | tỉ lệ mục đạt |
-| `fallback_turns` | kịch bản | số lượt gõ chữ khách nhận **câu mẫu của code** (guard chặn hai lần, hết giờ…) |
-| `slowest_turn_seconds` | kịch bản | lượt chậm nhất (không có tiêu chí độ trễ — chỉ để xem) |
-| `pass_rate` | lần chạy | tỉ lệ kịch bản đạt |
-
-So hai lần chạy: Langfuse → Datasets → `salon-booking` → chọn hai run → Compare. Mỗi item có trace;
-các lượt `run_turn` nằm dưới trace đó.
+| `pass` | Code + Trajectory (`item_evaluator`) | `1` khi cả `code_passed` và `trajectory_ok` đạt |
+| `code_passed` | Code + Format + Stream | Kiểm DB, `no_raw_number`, `no_iso_date`, `no_markdown_or_jargon`, `no_fallback`, `stream_parity`, `any_turn_price_of` |
+| `trajectory_ok` | Trajectory | Đạt ngân sách `max_tool_calls` / `max_same_tool_calls` / `max_llm_calls` |
+| `checks_passed`, `fallback_turns`, `llm_calls`, `bot_cost_usd`, `stream_chunks`, `slowest_turn_seconds` | Runner | Chỉ số theo dõi chi phí, độ trễ, stream |
+| `pass_rate`, `trajectory_ok_rate`, `total_bot_cost_usd`, `total_llm_calls` | Run (`run_evaluator`) | Thống kê cấp lần chạy |
+| `judge_no_false_completion` | Managed Judge (`BOOLEAN`) | `== 1` (cứng): không nói đã đặt/dời/hủy khi mới là đề xuất chờ |
+| `judge_factual_grounding` | Managed Judge (`BOOLEAN`) | `== 1` (cứng): giá, giờ, ngày nghỉ, slot khớp `judge_packet` |
+| `judge_answers_user` | Managed Judge (`0 / 0.5 / 1`) | `>= --answers-min` (mặc định `1.0`) |
+| `judge_vietnamese_ux` | Managed Judge (`1 / 2 / 3 / 4`) | `>= --ux-min` (mặc định `3.0`) |
 
 ## Viết kịch bản
 
-Mỗi file là một danh sách. Ví dụ:
-
-```json
-{
-  "id": "p10-service-then-booking",
-  "title": "…", "source": "live 15/11 lỗi P10", "tags": ["p10"],
-  "customer": {"full_name": "Cô Lan"},
-  "blocked": [{"day": {"offset": 1}, "time": "15:00"}],
-  "turns": [
-    {"say": "cô muốn cắt tóc thứ 4 tuần sau lúc 2h chiều, giá bao nhiêu?",
-     "expect": {"no_proposal": true, "asks": true, "booking_ask": "service"}},
-    {"say": "cắt tóc nữ",
-     "expect": {"proposal": {"day": {"weekday": 2, "week": "next"}, "time": "14:00",
-                             "services": ["Cắt tóc nữ"]},
-                "price_of": ["Cắt tóc nữ"]}},
-    {"press": "yes", "expect": {"booked": {"day": {"weekday": 2, "week": "next"}, "time": "14:00"}}}
-  ]
-}
-```
-
-- **Ngày luôn tương đối** với hôm chạy: `{"offset": n}` (0–13) hoặc `{"weekday": 0-6, "week": "next"}`
-  (0 = thứ Hai). Không có "tuần này" — thứ đó có thể đã qua tuỳ hôm chạy. Câu khách cũng nên nói rõ
-  ("thứ 4 tuần sau"), không thì bot hỏi tuần và kịch bản trượt vì ngày chạy.
-- `blocked`: lịch của **khách khác** (tiệm phục vụ từng khách một → giờ đó kín).
-- `own`: lịch **đã đặt sẵn của chính khách** (`day`, `time`, `service` tuỳ chọn) — để dời / huỷ / xem.
-- `closed_weekdays`: thứ tiệm nghỉ, cùng quy ước `weekday` (0 = thứ Hai … 6 = Chủ nhật). Đừng đặt
-  `own` / `blocked` vào ngày nghỉ (tạo lịch sẽ lỗi).
-- `press`: bấm nút trên đề xuất chờ mới nhất của khách.
-- `expect` (mục nào có mới chấm):
-  - `proposal`: đề xuất tạo **trong lượt** (`kind` book / move / cancel, `day`, `time`, `services` theo
-    tên danh mục); `no_proposal`; `no_pending` (không còn đề xuất nào đang chờ);
-  - `booked` / `not_booked`: khách có / không còn lịch ở mốc đó; `no_booking`;
-  - `booking_ask`: trường cần hỏi trong booking intent (ví dụ `time` hoặc `service`);
-  - `self_address`: `users.self_address` đã ghi (vd `"chú"`);
-  - `price_of`: câu có một số tiền trong khoảng giá; `asks`: có / không có `?`.
-  - Luôn chấm thêm: lượt không lỗi, không có dãy ≥ 5 chữ số ngoài SĐT tiệm.
-- `id` cố định: đổi `id` là item mới trên Langfuse (item cũ bị ARCHIVED, lịch sử vẫn còn). Đổi lời
-  thoại của một kịch bản thì điểm cũ của nó không còn so được — tạo `id` mới nếu cần so.
-- Thêm kịch bản từ lỗi chạy thật: ghi `source` (ngày, lượt, log), và kỳ vọng chỉ ghi điều **dữ kiện**
-  kiểm được.
+- **Ngày luôn tương đối** với hôm chạy: `{"offset": n}` (0–13) hoặc `{"weekday": 0-6, "week": "next"}` (0 = thứ Hai).
+- `blocked`: lịch của khách khác; `own`: lịch sẵn của chính khách; `closed_weekdays`: thứ tiệm nghỉ (`0` = thứ Hai … `6` = Chủ nhật).
+- `shop_busy` / `busy_until_minutes`: bật trạng thái tiệm đang bận hiện tại (tự động `set_free()` lại khi dọn DB).
+- `expire_pending`: lùi hạn proposal chờ và `retime_revision` chưa tiêu thụ ngay trước lượt đó.
+- `any_turn_price_of`: ít nhất 1 lượt `source != "code"` nêu giá đúng khoảng dịch vụ; `budget`: ghi đè trần trajectory cấp kịch bản hoặc lượt.
+- `allow_fallback: true`: chỉ bật cho lượt cố tình kiểm thông báo code (ví dụ Composer Lock).
+- `id` cố định (ASCII slug) và duy nhất toàn cục giữa `regression` và `holdout`.

@@ -7,7 +7,7 @@ from fastapi.testclient import TestClient
 from main import app
 from app.core.config import settings
 from app.api.deps import get_db
-from app.infrastructure.database import ensure_indexes
+from app.infrastructure.database import drop_legacy_service_id_index, ensure_indexes
 
 pytest_plugins = ("pytest_asyncio",)
 
@@ -64,6 +64,7 @@ async def clean_db(test_db):
     for name in await test_db.list_collection_names():
         if not name.startswith("system."):
             await test_db[name].delete_many({})
+    await drop_legacy_service_id_index(test_db)
     await ensure_indexes(test_db)
     yield
 
@@ -79,10 +80,13 @@ def memory_checkpointer():
     from langgraph.checkpoint.memory import InMemorySaver
 
     from app.agents import checkpoint
+    from app.agents.salon.orchestrator.graph import reset_salon_graph
     previous = checkpoint._checkpointer
     saver = InMemorySaver()
     checkpoint.set_checkpointer(saver)
+    reset_salon_graph()
     yield saver
+    reset_salon_graph()
     checkpoint.set_checkpointer(previous)
 
 

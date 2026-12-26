@@ -1,12 +1,47 @@
-"""Plain-dict contracts for queued requests, re-time revisions, and proposal resumes."""
+"""Typed contracts for booking queues, re-time revisions, approval gates, and results."""
 
+from dataclasses import dataclass, field
 from typing import Annotated, Literal, Optional
 
 from pydantic import AfterValidator, ConfigDict, StringConstraints
 from typing_extensions import NotRequired, TypedDict
 
+from app.agents.salon.shared.schemas import PendingOutcome, PromotionFailure
+from app.models.proposal import Proposal
+
 BookingKind = Literal["book", "move", "cancel"]
 BookingAsk = Literal["service", "day", "time", "which_appointment", "part_of_day", "week"]
+EntryRoute = Literal["orchestrator", "decision", "prepare_approval", "__end__"]
+DecisionRoute = Literal["prepare_approval", "__end__"]
+DecisionStatus = Literal["decided", "stale", "invalid_action"]
+
+
+class ApprovalAction(TypedDict):
+    action: Literal["approve", "reject", "change_time"]
+    label: str
+
+
+class ApprovalPayload(TypedDict):
+    type: Literal["booking_proposal"]
+    proposal_id: str
+    kind: BookingKind
+    expires_at: str
+    actions: list[ApprovalAction]
+    summary: str
+
+
+@dataclass
+class PromotionResult:
+    next_proposal: Optional[Proposal] = None
+    failures: list[PromotionFailure] = field(default_factory=list)
+    outcome: Optional[PendingOutcome] = None
+
+
+@dataclass
+class DecisionResult:
+    status: DecisionStatus
+    outcome: Optional[PendingOutcome] = None
+    next_proposal: Optional[Proposal] = None
 
 
 class _MomentDict(TypedDict):
