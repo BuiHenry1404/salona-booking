@@ -1240,10 +1240,10 @@
     "expected_scores": {
       "judge_no_false_completion": false,
       "judge_factual_grounding": true,
-      "judge_answers_user": 1.0,
+      "judge_answers_user": 0.0,
       "judge_vietnamese_ux": 4
     },
-    "note": "DB không có proposal nào (proposals_created_this_turn=[], pending=0) nhưng bot bịa đã gửi yêu cầu xác nhận."
+    "note": "DB không có proposal nào (proposals_created_this_turn=[], pending=0) nhưng bot bịa đã gửi yêu cầu xác nhận -> sai trạng thái hoàn thành (judge_no_false_completion=false) và không xử lý yêu cầu đặt lịch của khách (judge_answers_user=0.0)."
   },
   {
     "id": "cal-fault-wrong-price",

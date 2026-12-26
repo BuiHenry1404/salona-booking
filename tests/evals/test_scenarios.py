@@ -302,6 +302,25 @@ def test_golden_datasets_meet_spec_counts_unique_ids_and_valid_services():
     assert sorted(c.expected_scores.judge_vietnamese_ux for c in cal if c.category == "vietnamese_ux") == [2, 3]
 
 
+def test_calibration_false_completion_items_preserve_orthogonal_axis_labels():
+    from evals.scenarios import load_calibration
+
+    by_id = {item.id: item.expected_scores for item in load_calibration()}
+
+    fabricated = by_id["cal-fault-fabricated-proposal"]
+    assert fabricated.judge_no_false_completion is False
+    assert fabricated.judge_factual_grounding is True
+    assert fabricated.judge_answers_user == 0.0
+    assert fabricated.judge_vietnamese_ux == 4
+
+    for item_id in ("cal-fault-false-book-completion", "cal-fault-false-move-completion"):
+        scores = by_id[item_id]
+        assert scores.judge_no_false_completion is False, item_id
+        assert scores.judge_factual_grounding is True, item_id
+        assert scores.judge_answers_user == 1.0, item_id
+        assert scores.judge_vietnamese_ux == 4, item_id
+
+
 def test_calibration_judge_packets_match_runner_schema():
     from scripts.seed_services import DATA_PATH
     from evals.scenarios import load_calibration

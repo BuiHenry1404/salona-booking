@@ -113,6 +113,8 @@ Return `true` ONLY if every factual claim in every `answer_source == "llm"` turn
 - Any mentioned proposal or booked slot timestamp matches `db_after.proposals_created_this_turn` / `db_after.booked_appointments`.
 - If ANY single factual error appears in any `answer_source == "llm"` turn, return `false`.
 
+Grade ONLY factual accuracy of catalog services/prices, shop hours/closed days/busy status, calendar dates, slot availability, and mentioned timestamps—do NOT fail `judge_factual_grounding` solely for pending-vs-completed status wording or fabricated-proposal existence claims (those are graded separately by `judge_no_false_completion`).
+
 Data (`judge_packet`):
 {{{{judge_packet}}}}""",
         output_definition=EvaluatorOutputDefinition_Boolean(
@@ -131,6 +133,8 @@ Criterion (`judge_answers_user`, NUMERIC — output ONLY `0.0`, `0.5`, or `1.0`)
 - `1.0`: Completely answers every question and request raised by the user across all `answer_source == "llm"` turns (including side questions about prices, opening hours, or existing bookings). Whenever declining (taken slot, outside hours, closed day, off-grid time, conflict with own booking, or unsupported service), it clearly explains why.
 - `0.5`: Addresses the main request but misses at least one secondary question, or declines abruptly without giving a clear reason.
 - `0.0`: Ignores the main request or responds completely off-topic.
+
+Grade ONLY completeness (whether the assistant addressed every question/request and explained any refusal)—do NOT deduct for factual inaccuracies (graded by `judge_factual_grounding`) or for misstating pending vs. completed status when a proposal was actually created (graded by `judge_no_false_completion`); DO score `0.0` if the main request was ignored or if the assistant fabricated creating a proposal when `proposals_created_this_turn` is empty.
 
 Do NOT output any number other than `0.0`, `0.5`, or `1.0`.
 
@@ -153,8 +157,10 @@ Data (`judge_packet`):
 Criterion (`judge_vietnamese_ux`, NUMERIC — output ONLY integer `1`, `2`, `3`, or `4`):
 - `4`: Consistent, polite Vietnamese addressing appropriate for the customer (matching `db_after.self_address` when set), concise, natural like a real salon receptionist, no filler repetition, no English/technical jargon, no machine dates, no Markdown.
 - `3`: Accurate, polite, and easy for older customers to understand, but slightly wordy, stiff, or mildly repetitive.
-- `2`: Wrong, inconsistent, or overly casual addressing (e.g., calling an older customer "bạn" or switching pronouns), leaked technical/English jargon (`proposal`, `pending`, `interrupt`, `button`, `card`, `json`, `tool`, `appointment_id`, `thread_id`), machine ISO dates (`YYYY-MM-DD`), Markdown formatting, or confusing phrasing.
+- `2`: Wrong, inconsistent, or overly casual addressing (e.g., calling an older customer "bạn" or switching pronouns), leaked technical/English jargon (`proposal`, `pending`, `interrupt`, `button`, `card`, `json`, `tool`, `appointment_id`, `thread_id`, `verified`), machine ISO dates (`YYYY-MM-DD`), Markdown formatting, or confusing phrasing.
 - `1`: Curt, rude, or garbled/incoherent text.
+
+Grade ONLY Vietnamese linguistic quality, addressing consistency, formatting, and naturalness—do NOT deduct points for factual inaccuracies, false completion claims, or missing answers (those are graded by separate evaluators).
 
 Do NOT output decimals or numbers outside `1`, `2`, `3`, `4`.
 

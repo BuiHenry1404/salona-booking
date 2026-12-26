@@ -47,6 +47,31 @@ def test_evaluator_specs_match_hybrid_schema_and_map_judge_packet():
     assert "pending_proposals_count > 0" in nfc_prompt
 
 
+def test_evaluator_prompts_enforce_orthogonal_axis_isolation_and_clean_template_vars():
+    by_name = {e.name: e.prompt for e in EVALUATOR_SPECS}
+
+    for name, prompt in by_name.items():
+        assert prompt.count("{{judge_packet}}") == 1, name
+        stripped = prompt.replace("{{judge_packet}}", "")
+        assert "{" not in stripped and "}" not in stripped, f"stray brace in {name}"
+
+    fg_prompt = by_name["judge_factual_grounding"]
+    assert "Grade ONLY factual accuracy" in fg_prompt
+    assert "judge_no_false_completion" in fg_prompt
+
+    ans_prompt = by_name["judge_answers_user"]
+    assert "Grade ONLY completeness" in ans_prompt
+    assert "judge_factual_grounding" in ans_prompt
+    assert "judge_no_false_completion" in ans_prompt
+    assert "proposals_created_this_turn" in ans_prompt
+
+    ux_prompt = by_name["judge_vietnamese_ux"]
+    assert "Grade ONLY Vietnamese linguistic quality" in ux_prompt
+    assert "separate evaluators" in ux_prompt
+    level_2_line = next(line for line in ux_prompt.splitlines() if line.startswith("- `2`:"))
+    assert "`verified`" in level_2_line
+
+
 def test_resolve_judge_provider_auto_selects_anthropic_and_errors_when_ambiguous():
     one = SimpleNamespace(
         api=SimpleNamespace(
