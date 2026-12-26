@@ -577,7 +577,7 @@ class TestCompleteProposalContract:
         offer_text = f"Dạ em đã tạo đề xuất đặt lịch {s15_short} để chị Lan xác nhận ạ."
 
         orchestrator = scripted([
-            tool_call("appointment_task", {"request": "HOLD exact requested slot tomorrow at 3pm."}),
+            tool_call("appointment_task", {"request": "HOLD exact requested slot tomorrow at 3pm.", "purpose": "book"}),
             tool_call("propose_book", {"start_at": iso15, "service_ids": []}),
             AIMessage(offer_text),
         ], tags=("orchestrate",))

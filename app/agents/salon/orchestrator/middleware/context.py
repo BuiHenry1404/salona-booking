@@ -213,7 +213,7 @@ def _render_verified_db_state(
         f"- PENDING PROPOSAL ONLY (NOT DONE YET): {card_line}",
         f"- QUEUED PROPOSAL (NOT SCHEDULED YET): {queue_line}",
         f"- Unavailable slots (NEVER claim free): {unavail_line}",
-        f"- Verified prices (ONLY quote these VND ranges): {price_line}",
+        f"- Prices (ONLY quote these VND ranges): {price_line}",
     ])
 
 

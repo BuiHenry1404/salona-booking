@@ -209,7 +209,7 @@ async def booked_starts(db, user) -> list[datetime]:
 
 # Kịch bản dựng sẵn ---------------------------------------------------------
 
-BOOK_15 = {"request": "HOLD exact requested slot tomorrow at 3pm."}
+BOOK_15 = {"request": "HOLD exact requested slot tomorrow at 3pm.", "purpose": "book"}
 SHOP = {"request": "Opening hours."}
 
 # Câu trả lời cuối của Orchestrator là plain-text Vietnamese reply.
@@ -468,7 +468,7 @@ async def open_two_bookings(db, user, monkeypatch):
         )
 
     model = orchestrator(monkeypatch, [
-        tool_call("appointment_task", {"request": "Hold 3pm and 4pm tomorrow"}),
+        tool_call("appointment_task", {"request": "Hold 3pm and 4pm tomorrow", "purpose": "book"}),
         queue,
         AIMessage(f"Dạ em đã tạo đề xuất đặt lịch {L15} để chị Lan xác nhận, sau đó sẽ gửi tiếp {L16} ạ."),
     ])
@@ -856,7 +856,7 @@ async def test_collecting_day_survives_an_inquiry_until_expiry(test_db, monkeypa
     orchestrator(monkeypatch, [
         tool_call("shop_info_task", SHOP),
         HOURS,
-        tool_call("appointment_task", {"request": "Hold 4pm."}),
+        tool_call("appointment_task", {"request": "Hold 4pm.", "purpose": "book"}),
         *([AIMessage(reply)] if expired else [tool_call("propose_book", {"start_at": ISO16, "service_ids": []}), AIMessage(reply)]),
     ])
     subagents(monkeypatch, shop_hours() + [
@@ -913,7 +913,7 @@ async def test_dye_booking_uses_current_service_evidence(test_db, monkeypatch, p
     replies = [tool_call("service_task", DYE_PRICE), DYE_PRICE_REPLY] if price_first else []
     orchestrator(monkeypatch, replies + [
         tool_call("service_task", DYE),
-        tool_call("appointment_task", {"request": "HOLD exact requested slot tomorrow at 9am."}),
+        tool_call("appointment_task", {"request": "HOLD exact requested slot tomorrow at 9am.", "purpose": "book"}),
         tool_call("propose_book", {"start_at": ISO9, "service_ids": [ids["Nhuộm"]]}),
         AIMessage(OFFER_9_DYE_TEXT),
     ])
@@ -941,7 +941,7 @@ async def test_named_but_unclear_service_is_asked_not_proposed(test_db, monkeypa
     user = await a_user(test_db)
     orchestrator(monkeypatch, [
         tool_call("service_task", {"request": "Find the nail service.", "purpose": "book"}),
-        tool_call("appointment_task", {"request": "HOLD exact requested slot tomorrow at 9am."}),
+        tool_call("appointment_task", {"request": "HOLD exact requested slot tomorrow at 9am.", "purpose": "book"}),
         AIMessage(ASK_NAIL_TEXT),
     ])
     subagents(monkeypatch, [tool_call("search_services", {"query": "sơn móng"}),
@@ -962,7 +962,7 @@ async def test_vague_nail_booking_blocked_by_check_4b_even_if_service_task_retur
     user = await a_user(test_db)
     orchestrator(monkeypatch, [
         tool_call("service_task", {"request": "Identify nail service for làm móng", "purpose": "book"}),
-        tool_call("appointment_task", {"request": "Check tomorrow 9am for booking."}),
+        tool_call("appointment_task", {"request": "Check tomorrow 9am for booking.", "purpose": "book"}),
         tool_call("propose_book", {"start_at": ISO9, "service_ids": []}),
         AIMessage(ASK_NAIL_TEXT),
     ])
@@ -1003,7 +1003,7 @@ async def test_move_after_a_price_question_keeps_its_length(test_db, monkeypatch
     move_text = f"Dạ vâng, em đã tạo đề xuất dời lịch 10 giờ sáng mai sang {S9} để chị Lan xác nhận ạ."
     orchestrator(monkeypatch, [
         tool_call("service_task", DYE_PRICE), DYE_PRICE_REPLY,
-        tool_call("appointment_task", {"request": "HOLD exact requested slot for a move tomorrow at 9am."}),
+        tool_call("appointment_task", {"request": "HOLD exact requested slot for a move tomorrow at 9am.", "purpose": "move"}),
         tool_call("propose_move", {"target_id": str(appt.id), "start_at": ISO9, "service_ids": []}),
         AIMessage(move_text),
     ])
@@ -1039,8 +1039,8 @@ async def test_list_and_cancel_after_a_price_list_are_allowed(test_db, monkeypat
     listed = AIMessage(listed_text)
     orchestrator(monkeypatch, [
         tool_call("service_task", HAIR_LIST), LISTED,
-        tool_call("appointment_task", {"request": "List the customer's appointments."}), listed,
-        tool_call("appointment_task", {"request": "Cancel the 10am appointment tomorrow."}),
+        tool_call("appointment_task", {"request": "List the customer's appointments.", "purpose": "inquiry"}), listed,
+        tool_call("appointment_task", {"request": "Cancel the 10am appointment tomorrow.", "purpose": "cancel"}),
         tool_call("propose_cancel", {"target_id": str(appt.id)}),
         AIMessage(CANCEL_10_TEXT),
     ])
@@ -1063,7 +1063,7 @@ async def test_booking_after_a_price_list_uses_the_default_length(test_db, monke
     user = await a_user(test_db)
     orchestrator(monkeypatch, [
         tool_call("service_task", HAIR_LIST), LISTED,
-        tool_call("appointment_task", {"request": "HOLD exact requested slot tomorrow at 9am."}),
+        tool_call("appointment_task", {"request": "HOLD exact requested slot tomorrow at 9am.", "purpose": "book"}),
         tool_call("propose_book", {"start_at": ISO9, "service_ids": []}),
         AIMessage(OFFER_9_TEXT),
     ])
@@ -1091,7 +1091,7 @@ async def test_cancel_replaces_incomplete_service_request(test_db, monkeypatch):
     orchestrator(monkeypatch, [
         tool_call("service_task", {"request": "Nail service.", "purpose": "book"}),
         AIMessage(ASK_NAIL_TEXT),
-        tool_call("appointment_task", {"request": "Cancel the 10am appointment tomorrow."}),
+        tool_call("appointment_task", {"request": "Cancel the 10am appointment tomorrow.", "purpose": "cancel"}),
         tool_call("propose_cancel", {"target_id": str(appt.id)}),
         AIMessage(CANCEL_10_TEXT),
     ])
@@ -1639,7 +1639,7 @@ async def test_unpublished_result_keeps_original_pause_after_a_later_turn(
         await keyed(test_db, user, run_module.ResumeAction("change_time"), "retime",
                     thread_id=opened["thread_id"], interrupt_id=opened["interrupt"]["id"])
         model = orchestrator(monkeypatch, [
-            tool_call("appointment_task", {"request": "Hold 3pm tomorrow"}),
+            tool_call("appointment_task", {"request": "Hold 3pm tomorrow", "purpose": "book"}),
             tool_call("propose_book", {"start_at": ISO15, "service_ids": []}),
             AIMessage(f"Dạ em đã tạo đề xuất đặt lịch {L15} để chị xác nhận ạ."),
             AIMessage("Dạ vâng ạ."),
@@ -1909,7 +1909,7 @@ async def test_collecting_intent_survives_a_mongo_saver_restart(test_db, monkeyp
     user = await a_user(test_db)
     orchestrator(monkeypatch, [
         tool_call("appointment_task", BOOK_15), AIMessage(ASK_OTHER_TIME_TEXT),
-        tool_call("appointment_task", {"request": "HOLD exact requested slot at 4pm."}),
+        tool_call("appointment_task", {"request": "HOLD exact requested slot at 4pm.", "purpose": "book"}),
         tool_call("propose_book", {"start_at": ISO16, "service_ids": []}),
         AIMessage(OFFER_16_TEXT),
     ])
@@ -2154,7 +2154,7 @@ async def test_propose_marks_running_turn_protected_synchronously(test_db, monke
     user = await a_user(test_db)
     slot_iso = ISO15
     model = scripted([
-        tool_call("appointment_task", {"request": "Hold 3pm tomorrow"}),
+        tool_call("appointment_task", {"request": "Hold 3pm tomorrow", "purpose": "book"}),
         tool_call("propose_book", {"start_at": slot_iso, "service_ids": []}),
         AIMessage("Dạ em đã tạo đề xuất đặt lịch lúc 3 giờ chiều mai để chị xác nhận ạ."),
     ], tags=("orchestrate",))

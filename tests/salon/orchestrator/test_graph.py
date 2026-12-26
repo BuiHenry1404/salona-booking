@@ -413,7 +413,7 @@ async def test_fallback_preserves_pending_after_guard_exception(test_db, monkeyp
     await default_hours(test_db)
     slot_iso = tomorrow_at(17).isoformat()
     model = recorder([
-        tool_call("appointment_task", {"request": "Validate 5pm tomorrow"}),
+        tool_call("appointment_task", {"request": "Validate 5pm tomorrow", "purpose": "book"}),
         tool_call("propose_book", {"start_at": slot_iso, "service_ids": []}),
         AIMessage("Dạ em đã đặt xong lịch lúc 5 giờ chiều mai rồi ạ."),
     ])
@@ -666,7 +666,7 @@ async def test_reentered_server_turn_keeps_its_successful_commit_fence(test_db, 
         result(status="ok"),
     ]))
     model.replies.extend([
-        tool_call("appointment_task", {"request": "Check 3pm and 4pm tomorrow"}),
+        tool_call("appointment_task", {"request": "Check 3pm and 4pm tomorrow", "purpose": "book"}),
         tool_call("propose_book", {"start_at": slot_15, "service_ids": []}),
         tool_call("propose_book", {"start_at": slot_16, "service_ids": []}),
         AIMessage("Dạ em đã tạo đề xuất đặt lịch lúc 3 giờ chiều mai và xếp tiếp lịch 4 giờ chiều mai ạ."),
@@ -1013,7 +1013,7 @@ async def test_salon_graph_finalize_reply_fallback_on_empty_or_invalid_tool_call
         result(status="ok"),
     ]))
     model.replies.extend([
-        tool_call("appointment_task", {"request": "Check 3pm tomorrow"}),
+        tool_call("appointment_task", {"request": "Check 3pm tomorrow", "purpose": "book"}),
         tool_call("propose_book", {"start_at": slot_iso, "service_ids": []}),
         broken_reply,
     ])
@@ -1060,7 +1060,7 @@ async def test_salon_graph_finalize_reply_streams_option_b_drop_notice(test_db, 
     ]))
     streamed_reply = "Dạ em đã tạo đề xuất đặt lịch lúc 3 giờ chiều mai để chị xác nhận ạ."
     model.replies.extend([
-        tool_call("appointment_task", {"request": "Check 3pm tomorrow"}),
+        tool_call("appointment_task", {"request": "Check 3pm tomorrow", "purpose": "book"}),
         tool_call("propose_book", {"start_at": start.isoformat(), "service_ids": []}),
         AIMessage(streamed_reply),
     ])

@@ -31,6 +31,8 @@ from app.repositories.user import UserRepository
 
 logger = get_logger(__name__)
 
+AppointmentPurpose = Literal["book", "move", "cancel", "inquiry"]
+
 _REQUEST_DESCRIPTION = (
     "Short English instruction for the agent: what the customer wants done. Never put ids, "
     "ISO times or computed dates here; the agent reads times itself."
@@ -103,6 +105,13 @@ def make_orchestrator_tools(
     @tool
     async def appointment_task(
         request: Annotated[str, Field(description=_APPOINTMENT_REQUEST_DESCRIPTION)],
+        purpose: Annotated[AppointmentPurpose, Field(
+            description=(
+                'Use "book" for a new booking; "move" to reschedule or change an existing appointment; '
+                '"cancel" to cancel an existing appointment; "inquiry" to list appointments or check '
+                'open slots without holding.'
+            ),
+        )],
         runtime: ToolRuntime[SalonContext, SalonState],
     ) -> ToolMessage:
         """Check availability, validate booking or move slots, resolve existing appointments, or list upcoming appointments."""
@@ -129,6 +138,7 @@ def make_orchestrator_tools(
             known_day=kd,
             snapshot=snapshot,
             retime_revision=active_rev,
+            purpose=purpose,
         )
 
     @tool

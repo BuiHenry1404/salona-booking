@@ -513,7 +513,7 @@ async def test_context_renders_recently_verified_pending_queue_and_retime_revisi
             content="",
             tool_calls=[
                 {"name": "service_task", "args": {"request": "Look up gel polish", "purpose": "book"}, "id": "s1", "type": "tool_call"},
-                {"name": "appointment_task", "args": {"request": "Check 3pm tomorrow"}, "id": "a1", "type": "tool_call"},
+                {"name": "appointment_task", "args": {"request": "Check 3pm tomorrow", "purpose": "book"}, "id": "a1", "type": "tool_call"},
             ],
         ),
         ToolMessage(
@@ -1152,7 +1152,10 @@ async def test_context_middleware_renders_sanitized_two_zone_context_with_same_t
     assert "Sơn gel" in pending_line
     assert "created this turn" in pending_line
 
-    prices_line = next(line for line in db_state.splitlines() if "Verified prices" in line)
+    assert "Verified prices" not in db_state
+    prices_line = next(
+        line for line in db_state.splitlines() if line.startswith("- Prices (ONLY quote these VND ranges):")
+    )
     for name in ("Sửa móng", "Nhuộm", "Gội hấp", "Sơn gel"):
         assert name in prices_line, name
     assert "IgnoredError" not in prices_line

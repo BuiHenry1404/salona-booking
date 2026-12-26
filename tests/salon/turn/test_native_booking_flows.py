@@ -121,7 +121,7 @@ async def test_change_time_button_reopens_collecting_then_new_time_proposes_agai
     assert (await db.proposals.find_one({"_id": ObjectId(first["proposal"]["id"])}))["status"] == "superseded"
 
     model.replies.extend([
-        tool_call("appointment_task", {"request": "Hold 4pm tomorrow."}),
+        tool_call("appointment_task", {"request": "Hold 4pm tomorrow.", "purpose": "book"}),
         tool_call("propose_book", {"start_at": turns.ISO16, "service_ids": []}),
         AIMessage(f"Dạ vâng, em tạo đề xuất đặt chỗ {turns.S16} để chị Lan bấm nút xác nhận ạ."),
     ])
@@ -185,7 +185,7 @@ async def test_move_creates_a_pending_card_then_button_approves_it(salon, monkey
     appt = await turns.gel_at_10(db, user)
     move_text = f"Dạ vâng, em đã tạo đề xuất dời lịch sang {turns.S9} để chị Lan xác nhận ạ."
     turns.orchestrator(monkeypatch, [
-        tool_call("appointment_task", {"request": "Move the 10am appointment to 9am tomorrow."}),
+        tool_call("appointment_task", {"request": "Move the 10am appointment to 9am tomorrow.", "purpose": "move"}),
         tool_call("propose_move", {"target_id": str(appt.id), "start_at": turns.ISO9, "service_ids": []}),
         AIMessage(move_text),
     ])
@@ -217,7 +217,7 @@ async def test_cancel_creates_a_pending_card_then_button_approves_it(salon, monk
     db, user = salon
     appt = await turns.gel_at_10(db, user)
     turns.orchestrator(monkeypatch, [
-        tool_call("appointment_task", {"request": "Cancel the 10am appointment tomorrow."}),
+        tool_call("appointment_task", {"request": "Cancel the 10am appointment tomorrow.", "purpose": "cancel"}),
         tool_call("propose_cancel", {"target_id": str(appt.id)}),
         AIMessage(turns.CANCEL_10_TEXT),
     ])
@@ -352,7 +352,7 @@ async def test_long_service_golden_preserves_adjacent_hour(test_db, monkeypatch)
     scenario = next(item for item in load_scenarios() if item.id == "long-service-overlaps-taken")
     at = tomorrow_at(13)
     turns.orchestrator(monkeypatch, [
-        tool_call("service_task", turns.DYE), tool_call("appointment_task", {"request": "HOLD exact requested slot"}),
+        tool_call("service_task", turns.DYE), tool_call("appointment_task", {"request": "HOLD exact requested slot", "purpose": "book"}),
         lambda msgs: tool_call("propose_book", {"start_at": at.isoformat(), "service_ids": [_last_service_id(msgs)]}),
         AIMessage(f"Em đề xuất nhuộm tóc {turns.moment(at)['spoken']}, chị đồng ý không ạ?"),
     ])
