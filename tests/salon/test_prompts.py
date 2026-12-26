@@ -194,7 +194,7 @@ def test_service_prompt_identifies_a_single_search_match():
     assert "Customer said" not in flat
     assert "Purpose" in flat
     assert 'finish need_info with question_fields ["service"]' in flat
-    assert "get_service" in flat
+    assert "get_service only per chosen id from partial/multiple/list candidates" in flat
     assert "inquiry" in flat
     assert "only part of a service name" not in flat
     assert "whole catalogue name" not in flat
@@ -242,7 +242,7 @@ def test_orchestrator_prompt_inputs_section_holds_no_behaviour_rules():
     inputs = _section(ORCHESTRATOR_PROMPT, "What you receive:")
     for token in ("<context>", "Recently verified", "Re-time available", "pending proposal", "Customer said (untrusted):", "summary"):
         assert token in inputs, token
-    for rule in ("Call every specialist", "Never claim", "Never mention"):
+    for rule in ("Call needed specialists", "Never claim", "Never mention"):
         assert rule not in inputs, rule
 
 

@@ -834,6 +834,23 @@ def test_normalize_service_allows_pinned_get_service_after_partial_or_list():
     assert out_bundled["question_text"] is None
 
 
+def test_normalize_service_unresolved_fallback_replaces_stale_question_text():
+    stale_day = {
+        "status": "need_info",
+        "summary": "Partial match only, asking for day",
+        "question_fields": ["day"],
+        "question_text": "Which day?",
+        "error_code": None,
+    }
+    partial_only = [
+        {"source_tool": "search_services", "result": {"services": [_svc_row("s2", "Gội hấp", match_type="partial")]}}
+    ]
+    out = _normalize_subagent_output("service", "book", stale_day, partial_only, None)
+    assert out["status"] == "need_info"
+    assert out["question_fields"] == ["service"]
+    assert out["question_text"] == "Ask which service the customer wants."
+
+
 def test_normalize_appointment_missing_ambiguous_confirmation_and_free_slots():
     ok_summary = {
         "status": "ok",
@@ -1061,6 +1078,90 @@ def test_normalize_appointment_preserves_ok_for_yours_slot():
         out = _normalize_subagent_output("appointment", purpose, ok_summary, yours_results, None)
         assert out["status"] == "ok", purpose
         assert out["question_fields"] == [], purpose
+
+
+def test_normalize_appointment_preserves_asked_status_across_unfocused_slot_checks():
+    ok_summary = {
+        "status": "ok",
+        "summary": "Checked slots for tomorrow.",
+        "question_fields": [],
+        "question_text": None,
+        "error_code": None,
+    }
+
+    # 1. asked_status="taken" followed by whole-day find_free_slots (no asked_status) -> still need_info ["time"]
+    taken_then_unfocused = [
+        {
+            "source_tool": "find_free_slots",
+            "result": {"day": "2026-12-27", "asked_status": "taken", "slots": []},
+        },
+        {
+            "source_tool": "find_free_slots",
+            "result": {"day": "2026-12-27", "slots": [{"iso": "2026-12-27T14:00:00+07:00", "spoken": "14h"}]},
+        },
+    ]
+    out_taken = _normalize_subagent_output("appointment", "book", ok_summary, taken_then_unfocused, None)
+    assert out_taken["status"] == "need_info"
+    assert out_taken["question_fields"] == ["time"]
+
+    # 2. asked_status="yours" (even after earlier incomplete parse_time) followed by whole-day find_free_slots -> keeps ok
+    yours_then_unfocused = [
+        {
+            "source_tool": "parse_time",
+            "result": {"status": "incomplete", "purpose": "booking_slot", "missing_fields": ["time"]},
+        },
+        {
+            "source_tool": "find_free_slots",
+            "result": {
+                "day": "2026-12-27",
+                "asked_status": "yours",
+                "yours": {"id": "a1", "at": {"iso": "2026-12-27T10:00:00+07:00", "spoken": "10h"}},
+                "slots": [],
+            },
+        },
+        {
+            "source_tool": "find_free_slots",
+            "result": {"day": "2026-12-27", "slots": [{"iso": "2026-12-27T14:00:00+07:00", "spoken": "14h"}]},
+        },
+    ]
+    for purpose in ("book", "move"):
+        out_yours = _normalize_subagent_output("appointment", purpose, ok_summary, yours_then_unfocused, None)
+        assert out_yours["status"] == "ok", purpose
+        assert out_yours["question_fields"] == [], purpose
+
+
+def test_normalize_appointment_promotion_clears_error_code_and_stray_ok_fields():
+    taken = [
+        {
+            "source_tool": "find_free_slots",
+            "result": {"day": "2026-12-27", "asked_status": "taken", "slots": []},
+        }
+    ]
+
+    failed_summary = {
+        "status": "failed",
+        "summary": "10:00 is taken; 11:00 is open.",
+        "question_fields": [],
+        "question_text": None,
+        "error_code": "slot_unavailable",
+    }
+    out_failed = _normalize_subagent_output("appointment", "book", failed_summary, taken, None)
+    assert out_failed["status"] == "need_info"
+    assert out_failed["question_fields"] == ["time"]
+    assert out_failed["error_code"] is None
+    assert out_failed["question_text"] == failed_summary["summary"]
+
+    ok_with_stray = {
+        "status": "ok",
+        "summary": "10:00 is taken; 11:00 is open.",
+        "question_fields": ["service"],
+        "question_text": None,
+        "error_code": None,
+    }
+    out_stray = _normalize_subagent_output("appointment", "move", ok_with_stray, taken, None)
+    assert out_stray["status"] == "need_info"
+    assert out_stray["question_fields"] == ["time"]
+    assert out_stray["error_code"] is None
 
 
 def test_normalize_appointment_inquiry_does_not_force_need_info():

@@ -460,14 +460,13 @@ def _normalize_subagent_output(
             else:
                 out["status"] = "need_info"
                 out["question_fields"] = ["service"]
-                if not (out.get("question_text") or "").strip():
-                    out["question_text"] = out.get("summary") or "Ask which service the customer wants."
+                out["question_text"] = "Ask which service the customer wants."
         return out
 
     if spec_name == "appointment" and purpose in {"book", "move"}:
         has_held = False
         last_parse: dict[str, Any] | None = None
-        last_free_slots: dict[str, Any] | None = None
+        last_asked_status: str | None = None
         for entry in results:
             if not isinstance(entry, dict):
                 continue
@@ -479,10 +478,10 @@ def _normalize_subagent_output(
                 has_held = True
             elif st == "parse_time" and res.get("purpose") != "target_booking":
                 last_parse = res
-            elif st == "find_free_slots":
-                last_free_slots = res
+            elif st == "find_free_slots" and res.get("asked_status"):
+                last_asked_status = res["asked_status"]
 
-        has_yours = last_free_slots is not None and last_free_slots.get("asked_status") == "yours"
+        has_yours = last_asked_status == "yours"
         if not has_held and not has_yours:
             inferred: list[QuestionField] = []
             if last_parse is not None:
@@ -496,19 +495,16 @@ def _normalize_subagent_output(
                     p_status == "invalid" and last_parse.get("reason") == "off_grid"
                 ):
                     inferred.append("time")
-            if (
-                last_free_slots is not None
-                and last_free_slots.get("asked_status") in _APPT_CONFLICT_STATUSES
-                and "time" not in inferred
-            ):
+            if last_asked_status in _APPT_CONFLICT_STATUSES and "time" not in inferred:
                 inferred.append("time")
             if inferred:
-                merged = list(out.get("question_fields") or [])
+                merged = list(out.get("question_fields") or []) if out.get("status") == "need_info" else []
                 for field in inferred:
                     if field not in merged:
                         merged.append(field)
                 out["status"] = "need_info"
                 out["question_fields"] = merged
+                out["error_code"] = None
                 if not (out.get("question_text") or "").strip():
                     out["question_text"] = (
                         out.get("summary") or "Ask the customer to clarify the booking date or time."
