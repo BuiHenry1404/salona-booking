@@ -17,6 +17,7 @@ Target production setup. Click the diagram to open it full size.
 - **Blue arrows**: traffic coming in from customers and the shop owner.
 - **Web UI**: nginx delivers the React files once; the UI then runs in the browser and calls the API and chat through nginx.
 - **Booking agent**: the orchestrator talks to the customer and delegates lookups to three read-only subagents. The AI only drafts a proposal; the booking is written by code after the customer confirms it.
+- **MongoDB** is one database; the collections are grouped by their main user. The AI reads schedules and prices through the business modules and never writes bookings itself.
 - **Redis** caches data that is read often and rarely changes (services and prices, shop hours, open/busy status). If it goes down, the app reads MongoDB directly.
 - The REST API also uses the Bookings and Shop modules directly; those arrows are left out for readability.
 - Customer chat messages are sent to Azure OpenAI.
