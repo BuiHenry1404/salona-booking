@@ -21,6 +21,7 @@
 - Câu cho người dùng: tiếng Việt, "Dạ … ạ", gọi "anh chị" / "chủ tiệm".
 - Mỗi task xong: `.venv/bin/ruff check --select F,E4,E7,E9,W,I <file đã sửa>` ra 0 lỗi (file cũ có lỗi sẵn thì sửa luôn trong file đó).
 - Lệnh pytest dùng `.venv/bin/python -m pytest`.
+- Các nhóm commit của spec được tách nhỏ hơn ở đây (1c → Task 1–2, 1d → Task 4–5, chặn seed prod → Task 7); đây là chủ ý, thứ tự không đổi.
 
 ## Review Focus
 
@@ -79,7 +80,7 @@ async def test_reset_kills_old_sessions(test_db, lan):
 @pytest.mark.parametrize("target", ["000000000000000000000000", "khong-phai-id", "<admin id>"])
 async def test_unknown_or_admin_target_is_404_and_changes_nothing(...): ...
 
-async def test_customer_cannot_call_it(...):        # 403
+async def test_customer_cannot_call_it(...):        # 403; không đăng nhập → 401
 async def test_password_is_never_logged(monkeypatch, ...):
     # thay app.services.auth.logger bằng bộ ghi; password không nằm trong repr của lời gọi nào;
     # có đúng một sự kiện "customer_password_reset" mang user_id và actor_id
@@ -144,6 +145,9 @@ async def test_rotation_copies_the_version_from_the_old_record(test_db):
 
 async def test_legacy_record_without_version_still_works(test_db):
     # $unset token_version trên bản ghi; user.token_version == 0 → consume thành công
+
+async def test_refresh_endpoint_rejects_a_stale_version(async_client, test_db):
+    # cookie refresh mang token `late` như trên → POST /api/v1/auth/refresh trả 401
 ```
 
 - [ ] **Step 2: Chạy, thấy đỏ:** `.venv/bin/python -m pytest tests/test_refresh_token.py -q`
@@ -191,7 +195,7 @@ async def test_unknown_phone_still_runs_one_bcrypt(test_db, monkeypatch, phone):
 ```
 
 - [ ] **Step 2: Chạy, thấy đỏ:** `.venv/bin/python -m pytest tests/test_rate_limit.py tests/test_auth_service.py -q`
-- [ ] **Step 3: Cài đặt.** `reserve`: insert, rồi đếm; `> limit` thì `delete_one({"_id": mark_id})` và ném. `authenticate`: giữ chỗ lần lượt từng khoá; khoá sau bị chặn thì release các khoá đã giữ. Luôn chạy đúng một `verify_password`, với `DUMMY_PASSWORD_HASH` khi không có user hoặc user bị khoá. Đúng → release hết; sai hoặc lỗi → để nguyên dấu.
+- [ ] **Step 3: Cài đặt.** `reserve` ghi bản ghi cùng dạng với `hit` (`key`, `created_at`, `expires_at`; thiếu `expires_at` thì TTL không dọn được, test đầu tiên assert trường này): insert, rồi đếm; `> limit` thì `delete_one({"_id": mark_id})` và ném. `authenticate`: giữ chỗ lần lượt từng khoá; khoá sau bị chặn thì release các khoá đã giữ. Request qua được hạn mức luôn chạy đúng một `verify_password`, request bị 429 không chạy lần nào; dùng `DUMMY_PASSWORD_HASH` khi không có user hoặc user bị khoá. Đúng → release hết; sai hoặc lỗi → để nguyên dấu.
 - [ ] **Step 4: Chạy xanh** lệnh Step 2 cùng `tests/test_api_flow.py`.
 - [ ] **Step 5: Commit** `fix(auth): reserve login attempts before checking the password`
 
@@ -208,9 +212,9 @@ Spec: mục 1b phần "Thiết bị quen", mục 1d.
 - Consumes: `reserve` / `release` (Task 4), `_hash_token` (có sẵn).
 - Produces:
   - `KnownDevice(BaseDocument)`: `user_id: str`, `token_hash: str`, `attempts: int = 0`, `last_used_at: datetime`, `expires_at: datetime`. Collection `known_devices`.
-  - `KnownDeviceRepository`: `create_device(user_id, token_hash, expires_at) -> KnownDevice`; `find_valid(user_id, token_hash) -> Optional[KnownDevice]` (lọc `expires_at > now` và `attempts < 5` trong truy vấn); `touch(device_id: str, expires_at) -> bool` (`attempts=0`, `last_used_at=now`); `trim(user_id, keep: int) -> None` (xoá theo `last_used_at` cũ nhất); `delete(device_id: str) -> None`; `delete_for_user(user_id, keep_token_hash: Optional[str] = None) -> None`.
+  - `KnownDeviceRepository`: `create_device(user_id, token_hash, expires_at) -> KnownDevice`; `find_valid(user_id, token_hash) -> Optional[KnownDevice]` (lọc `expires_at > now` và `attempts < 5` trong truy vấn); `touch(device_id: str, expires_at) -> bool` (`attempts=0`, `last_used_at=now`); `trim(user_id, keep: int) -> None` (xoá theo `last_used_at` cũ nhất); `delete` dùng hàm có sẵn của `BaseRepository`; `delete_for_user(user_id, keep_token_hash: Optional[str] = None) -> None`.
   - Hằng trong `app/services/auth.py`: `DEVICE_DAYS = 365`, `DEVICE_CAP = 5`; trong repository: `DEVICE_MAX_ATTEMPTS = 5`.
-  - `AuthService.find_known_device(user: User, device_token: Optional[str]) -> Optional[KnownDevice]`
+  - `AuthService.find_known_device(user: Optional[User], device_token: Optional[str]) -> Optional[KnownDevice]`; user `None` hoặc `is_active=False` → `None` (máy lạ)
   - `AuthService.authenticate(phone, password, ip, device_token: Optional[str] = None) -> Optional[User]`
   - `AuthService.remember_device(user: User, device_token: Optional[str]) -> Optional[str]`: trả token router phải đặt vào cookie (token cũ khi gia hạn, token mới khi cấp); `None` = không đặt cookie, vì `token_version` đã đổi giữa chừng.
   - Router: `DEVICE_COOKIE = "known_device"`.
@@ -282,6 +286,8 @@ async def test_locked_stranger_lane_does_not_block_the_owner_device(async_client
     assert fresh["recovery_code_attempts"] == 3              # không mở lại cho người lạ
 ```
 
+  Mọi client test đều là IP `127.0.0.1`, nên mỗi test gửi tối đa 5 request đường máy lạ; cần hơn thì parametrize hoặc xoá `rate_limits` giữa các ca.
+
   (Mã sai trong test phải khác mã thật; chọn bằng cách loại trừ.) Cùng file, mỗi dòng một test:
   - đúng mã từ máy lạ → 204; mật khẩu mới dùng được, cũ không; `token_version` tăng 1; refresh token cũ chết; `known_devices` của admin trống; attempts về 0; mã dùng lại được lần sau;
   - đúng mã từ máy quen → máy đó còn, `attempts == 0`, các máy khác bị xoá; đăng nhập được ngay khi `login:phone` đang đầy;
@@ -290,15 +296,15 @@ async def test_locked_stranger_lane_does_not_block_the_owner_device(async_client
   - `adminreset:phone` và `adminreset:ip` đầy: máy lạ 429, máy quen đúng mã 204;
   - SĐT khách, SĐT không tồn tại, admin bị khoá, admin chưa có mã, mã sai → cùng status và cùng `detail` "Không tìm thấy tài khoản với số này";
   - khách gửi cookie + SĐT của chính mình → ghi đủ hai dấu `adminreset:*`;
-  - cookie của admin A với SĐT admin B → đường máy lạ;
+  - cookie của admin A với SĐT admin B, và cookie rác → đường máy lạ, ghi đủ hai dấu `adminreset:*`;
   - `issue_recovery_code` chạy lại: mã cũ hết hiệu lực, khoá được mở; `claim_recovery_attempt` với hash cũ trả False;
   - mã thay sau khi máy quen trừ lượt → mã cũ bị từ chối;
   - mọi nhánh trả 404 hoặc 204 gọi `verify_password` đúng một lần; mọi nhánh, kể cả 429, không có header `Set-Cookie`;
   - SĐT gõ `+84 901 234 567` vẫn đổi được; SĐT sai dạng → 400; mã 5 số hoặc mật khẩu 11 ký tự → 422;
   - `reset_admin_password`: xoá hết máy quen, mã cũ chết, SĐT khách → `NotFoundError`;
-  - DB không chứa mã thô; `/auth/me` không có hai trường mới; `/openapi.json` không có đường này; log không chứa mã hay mật khẩu.
+  - DB không chứa mã thô; `/auth/me` không có hai trường mới; `/openapi.json` không có đường này; log không chứa mã hay mật khẩu, có sự kiện `admin_password_reset` mang SĐT.
 - [ ] **Step 2: Chạy, thấy đỏ:** `.venv/bin/python -m pytest tests/test_admin_recovery.py -q`
-- [ ] **Step 3: Cài đặt** theo đúng thứ tự 4 bước ở spec 1b "Endpoint". Hạn mức dùng `check_and_hit`. Máy quen: sau `claim_attempt` đọc lại user để lấy hash mã hiện tại; sai mà `attempts == 5` thì `delete`. Thành công: `set_password`, `revoke_all_refresh_tokens`, rồi `delete_for_user(user_id, keep_token_hash=…)` + `touch` cho máy quen, hoặc `delete_for_user(user_id)` + `clear_recovery_attempts` cho máy lạ.
+- [ ] **Step 3: Cài đặt** theo đúng thứ tự 4 bước ở spec 1b "Endpoint". Hạn mức dùng `check_and_hit`. Máy quen: sau `claim_attempt` đọc lại user để lấy hash mã hiện tại; sai mà `attempts == 5` thì `delete`. Thành công: `set_password`, `revoke_all_refresh_tokens`, rồi `delete_for_user(user_id, keep_token_hash=…)` + `touch` (truyền lại `expires_at` hiện có của bản ghi) cho máy quen, hoặc `delete_for_user(user_id)` + `clear_recovery_attempts` cho máy lạ.
 - [ ] **Step 4: Chạy xanh** lệnh Step 2 cùng `tests/test_regex_budget.py tests/test_known_device.py`.
 - [ ] **Step 5: Commit** `feat(auth): add owner recovery code endpoint`
 
@@ -317,7 +323,7 @@ Spec: mục 4 (hai gạch đầu dòng về script).
 
 - [ ] **Step 1: Viết test đỏ:** tạo admin rồi đăng nhập được và mã khớp hash trong DB; mật khẩu 11 ký tự bị từ chối ở `create_admin` và `reset_admin`; SĐT trùng, SĐT sai dạng bị từ chối; `reset_admin` / `new_code` từ chối SĐT khách; `new_code` mở khoá mà `hashed_password`, `token_version`, `known_devices` không đổi; `main` in "Mã khôi phục: NNNNNN. Ghi lại và cất kỹ." và trả 0, lỗi nghiệp vụ in câu tiếng Việt ra stderr và trả 1; `--reset` cùng `--new-code` → argparse báo lỗi; `seed_dev_users.main()` với `settings.env = "prod"` → `SystemExit(1)` và hàm mở kết nối không được gọi.
 - [ ] **Step 2: Chạy, thấy đỏ:** `.venv/bin/python -m pytest tests/test_create_admin.py -q`
-- [ ] **Step 3: Cài đặt.** Cờ: `--phone` (bắt buộc), `--name`, `--password-stdin`, `--reset` | `--new-code` (nhóm loại trừ). Không có cờ nhận mật khẩu. Không `--password-stdin` thì `getpass` hai lần và so khớp. `main` gọi `ensure_indexes` trước khi ghi.
+- [ ] **Step 3: Cài đặt.** Cờ: `--phone` (bắt buộc), `--name`, `--password-stdin`, `--reset` | `--new-code` (nhóm loại trừ). Không có cờ nhận mật khẩu. Không `--password-stdin` thì `getpass` hai lần và so khớp. `main` là hàm sync bọc `asyncio.run`, gọi `ensure_indexes` trước khi ghi. **Test của `main` là `def` thường và phải monkeypatch `settings.mongo_db_name` sang DB test**, nếu không sẽ tạo admin thật trong DB dev.
 - [ ] **Step 4: Chạy xanh** lệnh Step 2.
 - [ ] **Step 5: Commit** `feat(scripts): add create_admin and refuse dev seeding in prod`
 
@@ -418,7 +424,7 @@ Spec: mục 4 phần còn lại, "Ràng buộc nghiệm thu".
 - Modify: `requirements.txt`, `pyproject.toml`, `uv.lock`, `Dockerfile`, `.dockerignore`, `RUNBOOK.md`, `PROD_CHECKLIST.md`, `CONTEXT.md`, `docs/superpowers/specs/2026-08-15-admin-password-reset-telegram-design.md`
 - Test: `tests/test_docker_files.py` (mới)
 
-- [ ] **Step 1: Viết test đỏ** đọc file dạng text: dòng `CMD` có `--proxy-headers` và `--forwarded-allow-ips` với đúng `127.0.0.1,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16`, không có `*`, không có `--workers`; `.dockerignore` có đủ `frontend/`, `.agentbox/`, `.claude/`, `.gemini/`, `evals/`, `*.rar`, `*.tar.gz`, `*.gz`, `.playwright-mcp/`, `.superpowers/`, `.agents/`, `.codex/`, `tools/`; `uvicorn.__version__ == "0.35.0"`; `uvicorn.middleware.proxy_headers.ProxyHeadersMiddleware` với danh sách trên: client `172.18.0.5` gửi `X-Forwarded-For: 203.0.113.9` → app thấy `203.0.113.9`; client `203.0.113.7` gửi cùng header → app vẫn thấy `203.0.113.7`.
+- [ ] **Step 1: Viết test đỏ** đọc file dạng text: dòng bắt đầu bằng `CMD [` (không phải `CMD` của `HEALTHCHECK`) có `--proxy-headers` và `--forwarded-allow-ips` với đúng `127.0.0.1,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16`, không có `*`, không có `--workers`; `.dockerignore` có đủ `frontend/`, `.agentbox/`, `.claude/`, `.gemini/`, `evals/`, `*.rar`, `*.tar.gz`, `*.gz`, `.playwright-mcp/`, `.superpowers/`, `.agents/`, `.codex/`, `tools/`; `uvicorn.__version__ == "0.35.0"`; `uvicorn.middleware.proxy_headers.ProxyHeadersMiddleware` với danh sách trên: client `172.18.0.5` gửi `X-Forwarded-For: 203.0.113.9` → app thấy `203.0.113.9`; client `203.0.113.7` gửi cùng header → app vẫn thấy `203.0.113.7`.
 - [ ] **Step 2: Chạy, thấy đỏ:** `.venv/bin/python -m pytest tests/test_docker_files.py -q`
 - [ ] **Step 3: Cài đặt.** `uvicorn[standard]==0.35.0` ở `requirements.txt`, `>=0.32.0` ở `pyproject.toml` và dòng `specifier` tương ứng trong `uv.lock`. Cài vào venv: `.venv/bin/python -m pip install "uvicorn[standard]==0.35.0"` (`.venv/bin/pip` đang hỏng shebang). `CMD` giữ nguyên khối chú thích một worker.
 - [ ] **Step 4: Chạy xanh** lệnh Step 2.
@@ -427,7 +433,7 @@ Spec: mục 4 phần còn lại, "Ràng buộc nghiệm thu".
   - `PROD_CHECKLIST.md`: đánh dấu xong SEC-01, SEC-04, mục 1.6; bỏ dòng reset admin qua Telegram; thêm: admin có sẵn phải chạy `--new-code`, không publish cổng 8000 ra ngoài, compose prod không đè `command:`, web và API cùng tên miền gốc; ghi gói hạ tầng (nginx, compose prod, HTTPS, sao lưu) là việc kế tiếp.
   - `CONTEXT.md`: đổi mục "Gói vá bảo mật prod" từ "CHƯA code" sang đã làm; mục hạn mức nói thêm `reserve` / `release`. File này đang có sửa đổi chưa commit từ trước: xem `git diff CONTEXT.md` và hỏi chủ dự án trước khi stage.
   - Spec 2026-08-15: dòng trạng thái đổi thành "Không làm — thay bằng `2026-12-13-prod-security-hardening-design.md`".
-- [ ] **Step 6: Kiểm image:** `docker build -t salona-hardening-check .` rồi `docker run --rm --entrypoint ls salona-hardening-check -A /app` → không có `.agentbox`, `frontend`, `evals`, `tools`, `.env`. Xoá image vừa build: `docker image rm salona-hardening-check`.
+- [ ] **Step 6: Kiểm image:** `docker build -t salona-hardening-check .` rồi `docker run --rm --entrypoint ls salona-hardening-check -A /app` → không có `.agentbox`, `frontend`, `evals`, `tools`, và không có file tên đúng `.env` (`.env.example` thì được). Không chạy được Docker thì báo rõ, không bỏ qua im lặng. Xoá image vừa build: `docker image rm salona-hardening-check`.
 - [ ] **Step 7: Chạy toàn bộ:** `.venv/bin/python -m pytest -q` (khoảng 7 phút) và `cd frontend && npm test && npm run build` → xanh hết.
 - [ ] **Step 8: Commit** `build: trust private proxies, trim the image and document prod admin setup`
 
