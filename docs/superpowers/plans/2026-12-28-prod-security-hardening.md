@@ -442,3 +442,5 @@ Spec: mục 4 phần còn lại, "Ràng buộc nghiệm thu".
 ## Ngoài phạm vi
 
 nginx, `docker-compose.prod.yml`, HTTPS, sao lưu Mongo, CI, nâng `python-jose` / `python-multipart`. Xong plan này **chưa đủ để lên prod**; gói hạ tầng là bước kế tiếp.
+
+Nhớ danh mục dịch vụ trong Redis cũng làm sau plan này: [plan riêng](2026-12-28-redis-service-cache.md).
