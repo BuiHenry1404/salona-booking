@@ -28,7 +28,7 @@ Ví dụ: 10 khách hỏi giá trong 10 phút thì MongoDB được hỏi danh m
 
 ## Global Constraints
 
-- Khoá Redis: `services:all`. TTL: `600` giây.
+- Khoá Redis: `services:all:<tên database>`, lấy tên từ `db.name`. Script chạy trên database khác (`evals/runner.py`, `scripts/test_live_10_turns.py`) nhờ vậy không ghi đè danh mục của app thật. TTL: `600` giây.
 - Mongo là nguồn sự thật. Redis tắt, lỗi, hay chứa dữ liệu hỏng đều không được làm lỗi lượt chat.
 - Không cổng Redis nào được publish ra host.
 - `get_many`, `duration_for`, `price_range` và mọi chỗ gọi thẳng `catalog.repo` **không** đi qua bản nhớ.
@@ -49,27 +49,29 @@ Ví dụ: 10 khách hỏi giá trong 10 phút thì MongoDB được hỏi danh m
 **Files:**
 - Modify: `app/services/service_catalog.py`
 - Modify: `app/repositories/service.py`
-- Create: `tests/fake_redis.py` (chuyển `FakeAsyncRedis` từ `tests/test_shop_cache.py`, sửa import ở file đó)
+- Create: `tests/fake_redis.py` (chuyển `FakeAsyncRedis` từ `tests/test_shop_cache.py`; sửa import ở file đó và ở `tests/evals/test_runner.py`)
+- Modify: `tests/conftest.py` (fixture autouse đặt `settings.redis_url = None` và gọi `reset_redis_for_tests()`, để test không bao giờ chạm Redis thật trên máy dev)
 - Test: `tests/test_service_catalog_cache.py`
 
 **Interfaces:**
 - Consumes: `cache_get_or_load(key, ttl_s, loader, *, encode, decode)`, `cache_set(key, value, ttl_s, *, encode)` từ `app/infrastructure/redis.py`.
 - Produces:
-  - `SERVICES_CACHE_KEY = "services:all"`, `SERVICES_CACHE_TTL_SECONDS = 600`
+  - `services_cache_key(db_name: str) -> str` trả `f"services:all:{db_name}"`, `SERVICES_CACHE_TTL_SECONDS = 600`
+  - `ServiceCatalogService.refresh_cache() -> None`: đọc lại Mongo rồi ghi đè bản nhớ. `upsert_many` gọi nó; API sửa dịch vụ sau này cũng phải gọi
   - `ServiceRepository.find_all() -> list[Service]`: gồm cả `active=False`, cùng thứ tự `[("category", 1), ("name", 1)]` như `find_active`
   - `ServiceCatalogService.lookup_by_ids(ids: Sequence[str]) -> dict[str, Service]`: đọc qua bản nhớ, chỉ dùng để hiển thị và tra cứu
   - `find_by_ids`, `get`, `get_by_name`, `get_many`, `duration_for`, `price_range`: giữ nguyên, đọc thẳng Mongo
 
-- [ ] **Step 1: Viết test hỏng.** Fixture `fake_redis` và reset module như `tests/test_shop_cache.py`. Fixture `catalog` nạp ba dịch vụ bằng `upsert_many`: `Sơn gel` (nail, 150000–150000, 60 phút), `Cắt tóc` (toc, 100000–100000, 30 phút), `Đắp bột` (nail, `active=False`, 300000–300000, 90 phút). Helper `count_find(monkeypatch, repo)` bọc `repo.find_all` và `repo.find_by_ids`, trả về dict đếm số lần gọi.
+- [ ] **Step 1: Viết test hỏng.** Fixture `fake_redis` và reset module như `tests/test_shop_cache.py`. Fixture `catalog` nạp ba dịch vụ bằng `upsert_many`: `Sơn gel` (nail, 150000–150000, 60 phút), `Cắt tóc` (toc, 100000–100000, 30 phút), `Đắp bột` (nail, `active=False`, 300000–300000, 90 phút). Fixture `ids` là dict tên → id mà `upsert_many` trả về. Helper `gel(price=150000)` trả `Service` của `Sơn gel`. Helper `count_find(monkeypatch, repo)` bọc `repo.find_all`, `repo.find_by_ids` và `repo.find_by_service_id`, trả về dict đếm số lần gọi. Fixture `catalog` đã làm ấm bản nhớ, nên test đếm phải `fake_redis.store.clear()` trước.
 
 ```python
-async def test_ten_price_questions_read_mongo_once(catalog, fake_redis, monkeypatch):
+async def test_ten_price_questions_read_mongo_once(test_db, catalog, fake_redis, monkeypatch):
     fake_redis.store.clear()
     calls = count_find(monkeypatch, catalog.repo)
     for _ in range(10):
         assert [s.name for s in await catalog.search("sơn gel")] == ["Sơn gel"]
-    assert calls == {"find_all": 1, "find_by_ids": 0}
-    assert fake_redis.set_calls[-1][0] == "services:all"
+    assert calls == {"find_all": 1, "find_by_ids": 0, "find_by_service_id": 0}
+    assert fake_redis.set_calls[-1][0] == services_cache_key(test_db.name)
     assert fake_redis.set_calls[-1][2] == 600
 
 async def test_list_from_cache_matches_mongo_and_hides_inactive(catalog, fake_redis):
@@ -97,8 +99,8 @@ async def test_lookup_accepts_uppercase_id_and_ignores_invalid(catalog, fake_red
     assert list(found) == [ids["Sơn gel"]]
 
 @pytest.mark.parametrize("raw", ["{hỏng", '[{"name": "thiếu trường"}]', "null"])
-async def test_bad_cache_content_reads_mongo(catalog, fake_redis, raw):
-    fake_redis.store["services:all"] = raw
+async def test_bad_cache_content_reads_mongo(test_db, catalog, fake_redis, raw):
+    fake_redis.store[services_cache_key(test_db.name)] = raw
     assert len(await catalog.list()) == 2
 
 async def test_redis_down_reads_mongo(catalog, fake_redis):
@@ -120,13 +122,13 @@ async def test_booking_reads_ignore_stale_cache(catalog, fake_redis, ids):
         await catalog.duration_for([ids["Sơn gel"]])
 ```
 
-- [ ] **Step 2: Chạy, phải hỏng.** `pytest tests/test_service_catalog_cache.py -q` → lỗi thiếu `lookup_by_ids` và `find_all`.
+- [ ] **Step 2: Chạy, phải hỏng.** `pytest tests/test_service_catalog_cache.py -q` → lỗi import `services_cache_key`. Sau khi khai hằng và hàm đó, các test `ten_price_questions` và `lookup_*` phải còn đỏ. Các test còn lại xanh sẵn vì code cũ đọc thẳng Mongo; chúng canh để bản nhớ không làm hỏng hành vi cũ.
 
 - [ ] **Step 3: Viết code.**
   - `_load_all() -> list[Service]` (riêng tư) gọi `cache_get_or_load`; `encode`/`decode` là JSON của `list[Service]` với `_id` dạng chuỗi. `decode` dựng luôn `Service`, và ném lỗi nếu nội dung không phải list, để `cache_get_or_load` tự quay về Mongo.
   - `list` và `search_with_match` lọc `active` (và `category`) từ `_load_all`.
   - `lookup_by_ids` chuẩn hoá id bằng `canonical_service_id`, lấy từ `_load_all`, id nào thiếu thì gọi `find_by_ids` cho riêng các id đó.
-  - `upsert_many`: ghi Mongo xong thì `find_all` rồi `cache_set`. Nếu `repo.upsert_many` ném lỗi giữa chừng vẫn phải làm mới bản nhớ (`try/finally`), vì một phần dữ liệu có thể đã ghi.
+  - `upsert_many`: ghi Mongo xong thì gọi `refresh_cache`. Nếu `repo.upsert_many` ném lỗi giữa chừng vẫn phải làm mới, vì một phần dữ liệu có thể đã ghi; lỗi khi làm mới chỉ log cảnh báo, không được che lỗi gốc.
 
 - [ ] **Step 4: Chạy lại, phải qua.** `pytest tests/test_service_catalog_cache.py tests/test_service_catalog.py tests/test_shop_cache.py -q`
 
@@ -149,11 +151,11 @@ async def test_booking_reads_ignore_stale_cache(catalog, fake_redis, ids):
 Giữ nguyên, **không** chuyển: `booking/grounding.py` (kiểm trước khi tạo đề xuất), `proposal_validator.py`, `appointment.py`, `proposal.py`.
 
 - [ ] **Step 1: Viết test hỏng.**
-  - `test_service_tools_read_catalog_once`: dựng `make_service_tools(ctx)`, gọi lần lượt `search_services`, `get_service`, `list_services`; `calls == {"find_all": 1, "find_by_ids": 0}`.
-  - `test_get_service_hides_inactive`: `get_service` với id của `Đắp bột` trả `{"error": "service_not_found"}`.
-  - `test_proposal_refuses_service_disabled_after_cache_fill`: nạp bản nhớ, tắt `Sơn gel` bằng `repo.update`, rồi đi qua bước kiểm dịch vụ trong `booking/grounding.py`; kết quả từ chối có lý do `unknown_service`. Dùng fixture sẵn có của test grounding.
+  - `test_service_tools_read_catalog_once`: dựng `make_service_tools(ctx)`, gọi lần lượt `search_services`, `get_service`, `list_services`; trước đó `fake_redis.store.clear()`; `calls == {"find_all": 1, "find_by_ids": 0, "find_by_service_id": 0}`.
+  - `test_get_service_hides_inactive`: dựng tool xong mới tắt `Sơn gel` bằng `upsert_many(overwrite=True)`, rồi gọi `get_service` với id đó; trả `{"error": "service_not_found"}`. Không dùng id đã ngừng từ trước, vì args schema chỉ nhận id đang hoạt động.
+  - `test_proposal_refuses_service_disabled_after_cache_fill`: nạp bản nhớ, tắt `Sơn gel` bằng `repo.update`, rồi gọi `submit_proposal`; kết quả từ chối có lý do `unknown_service`. Đặt cạnh ca dịch vụ ngừng sẵn có trong `tests/salon/booking/test_submit_proposal.py` và dựng dữ liệu giống ca đó. Test này xanh sẵn, để canh.
 
-- [ ] **Step 2: Chạy, phải hỏng** ở test đầu (`find_by_ids` hoặc `find_one` còn bị gọi).
+- [ ] **Step 2: Chạy, phải hỏng** ở test đầu (`find_by_service_id` còn bị gọi).
 
 - [ ] **Step 3: Đổi** `catalog.find_by_ids` → `catalog.lookup_by_ids` ở ba file đầu; `get_service` lấy từ `lookup_by_ids([service_id])`, vẫn trả `service_not_found` khi không có hoặc `active=False`.
 
@@ -166,16 +168,32 @@ Giữ nguyên, **không** chuyển: `booking/grounding.py` (kiểm trước khi 
 ### Task 3: Bật Redis và sửa tài liệu
 
 **Files:**
-- Modify: `.env.docker`, `.env.example`, `docker-compose.yml`, `main.py`, `CONTEXT.md`, `RUNBOOK.md`
+- Modify: `.env.docker`, `.env.example`, `docker-compose.yml`, `main.py`, `app/core/config.py`, `CONTEXT.md`, `RUNBOOK.md`
 
 - [ ] **Step 1: Bật trong container.** `.env.docker` thêm `REDIS_URL=redis://redis:6379/0`. Service `app` trong `docker-compose.yml` thêm `redis: {condition: service_started}` vào `depends_on`. Không dùng `service_healthy`: Redis hỏng thì app vẫn phải lên. Không thêm `ports:` cho `redis`.
-- [ ] **Step 2: Sửa lời ghi đã cũ.** Comment ở `docker-compose.yml` và `main.py` còn nói Redis dùng để chống tin trùng; đổi thành nhớ tạm dịch vụ, giờ mở cửa, bận/rảnh. Log lúc khởi động bỏ `url=settings.redis_url`, vì URL có thể chứa mật khẩu.
+- [ ] **Step 2: Sửa lời ghi đã cũ.** Comment ở `docker-compose.yml` và `main.py` còn nói Redis dùng để chống tin trùng; đổi thành nhớ tạm dịch vụ, giờ mở cửa, bận/rảnh. Sửa cả cảnh báo `falling back to Mongo dedupe` trong `main.py`, comment cạnh `redis_url` trong `app/core/config.py` và comment `REDIS_URL` trong `.env.example`. Log lúc khởi động bỏ `url=settings.redis_url`, vì URL có thể chứa mật khẩu.
 - [ ] **Step 3: Tài liệu.** `CONTEXT.md` dòng Redis: đang bật trong Docker, nhớ gì, bao lâu, hỏng thì sao. `CONTEXT.md` đang có sửa đổi chưa commit của chủ dự án: chỉ stage đúng phần của task này, hỏi nếu chồng nhau. `RUNBOOK.md`: nạp dịch vụ bằng `docker compose exec app env PYTHONPATH=. python scripts/seed_services.py --overwrite`. Chạy từ máy host không tới được Redis, nên giá cũ có thể còn tối đa 10 phút. Sửa thẳng trong MongoDB cũng vậy.
 - [ ] **Step 4: Kiểm bằng tay, không gọi Azure.**
   1. `docker compose up -d`, log app có `Redis connected`.
-  2. Nạp dịch vụ bằng lệnh trên; `docker compose exec redis redis-cli TTL services:all` ra số từ 1 đến 600.
-  3. `docker compose port redis 6379` không in ra cổng nào.
-  4. `docker compose stop redis`, rồi trong container `app` gọi `ServiceCatalogService(db).list()`: vẫn ra đủ dịch vụ. `docker compose start redis` để trả lại.
+  2. Nạp dịch vụ bằng lệnh trên; `docker compose exec redis redis-cli --scan --pattern 'services:all:*'` ra đúng một khoá, `TTL` của khoá đó từ 1 đến 600.
+  3. `docker compose ps redis` không có mũi tên `->` ở cột PORTS, tức là không mở ra host.
+  4. `docker compose stop redis`, rồi chạy đoạn dưới; vẫn in ra số dịch vụ đang hoạt động. Xong thì `docker compose start redis`.
+
+```bash
+docker compose exec -T app python - <<'PY'
+import asyncio
+from app.core.config import settings
+from app.infrastructure.database import create_mongodb_connection
+from app.services.service_catalog import ServiceCatalogService
+
+async def main():
+    conn = await create_mongodb_connection(str(settings.mongo_uri), settings.mongo_db_name)
+    print(len(await ServiceCatalogService(conn.get_database()).list()))
+    await conn.disconnect()
+
+asyncio.run(main())
+PY
+```
 - [ ] **Step 5: Chạy toàn bộ test backend.** Phải qua hết.
 - [ ] **Step 6: Commit** `chore(redis): enable the cache in Docker and refresh docs`
 
@@ -183,3 +201,5 @@ Giữ nguyên, **không** chuyển: `booking/grounding.py` (kiểm trước khi 
 
 - Redis không trả lời đúng lúc app khởi động thì app bỏ qua Redis tới lần khởi động lại sau (`ping_redis` hiện hoạt động như vậy). Khách không bị ảnh hưởng.
 - Một lần đọc bắt đầu trước khi sửa giá nhưng xong sau đó có thể đưa giá cũ trở lại tối đa 10 phút. Hiếm, giống giờ mở cửa hiện nay. Lịch không bị ghi sai vì bước ghi đọc MongoDB.
+- Redis chết giữa chừng thì mỗi lần đọc danh mục chờ thêm tối đa khoảng 0,5 giây rồi mới sang MongoDB. Bản nhớ bị hỏng nội dung thì app đọc MongoDB tới khi hết 10 phút.
+- Sửa tên hoặc giá thẳng trong MongoDB: tối đa 10 phút, thẻ đề xuất và câu trả lời của AI có thể hiện tên khác nhau. Vì vậy luôn sửa qua lệnh nạp dịch vụ.
