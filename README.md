@@ -8,13 +8,15 @@ Chạy và dùng: [`RUNBOOK.md`](RUNBOOK.md) — có sẵn tài khoản test, c�
 <a href="docs/images/architecture-light.svg">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/images/architecture-dark.svg">
-    <img src="docs/images/architecture-light.svg" alt="Salona production architecture: browsers reach nginx, which serves the React build and proxies the API and chat to a single FastAPI app; data lives in MongoDB with a Redis cache; external services are Azure OpenAI, Telegram, Cloudflare R2 and Let's Encrypt">
+    <img src="docs/images/architecture-light.svg" alt="Salona production architecture: the React web UI runs in the browser and calls the API and chat through nginx into a single FastAPI app; data lives in MongoDB with a Redis cache; external services are Azure OpenAI, Telegram, Cloudflare R2 and Let's Encrypt">
   </picture>
 </a>
 
 Target production setup. Click the diagram to open it full size.
 
 - **Blue arrows**: traffic coming in from customers and the shop owner.
+- **Web UI**: nginx delivers the React files once; the UI then runs in the browser and calls the API and chat through nginx.
+- **Booking agent**: the orchestrator talks to the customer and delegates lookups to three read-only subagents. The AI only drafts a proposal; the booking is written by code after the customer confirms it.
 - **Redis** caches data that is read often and rarely changes (services and prices, shop hours, open/busy status). If it goes down, the app reads MongoDB directly.
 - The REST API also uses the Bookings and Shop modules directly; those arrows are left out for readability.
 - Customer chat messages are sent to Azure OpenAI.
