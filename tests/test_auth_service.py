@@ -1,6 +1,6 @@
 import pytest
 
-from app.core.errors import AppError, NotFoundError, RateLimitedError
+from app.core.errors import AppError, RateLimitedError
 from app.services.auth import AuthService
 
 pytestmark = pytest.mark.asyncio
@@ -45,35 +45,12 @@ async def test_duplicate_phone_is_rejected(test_db):
         await svc.create_user(phone="0912345678", password="x", full_name="Người khác")
 
 
-async def test_reset_password_changes_the_password(test_db):
+async def test_reset_customer_password_changes_the_password(test_db):
     svc = await _seed(test_db)
-    await svc.reset_password("0912345678", "matkhaumoi456", ip="1.2.3.4")
-    assert await svc.authenticate("0912345678", "matkhaumoi456", ip="1.2.3.4") is not None
+    user = await svc.user_repo.get_by_phone("0912345678")
+    new_password = await svc.reset_customer_password(str(user.id), actor_id="test")
+    assert await svc.authenticate("0912345678", new_password, ip="1.2.3.4") is not None
     assert await svc.authenticate("0912345678", "matkhau123", ip="1.2.3.4") is None
-
-
-async def test_reset_password_for_unknown_phone_raises(test_db):
-    svc = await _seed(test_db)
-    with pytest.raises(NotFoundError):
-        await svc.reset_password("0900000000", "x", ip="1.2.3.4")
-
-
-async def test_reset_password_is_rate_limited_per_phone(test_db):
-    svc = await _seed(test_db)
-    for i in range(5):
-        await svc.reset_password("0912345678", f"matkhau{i}xyz", ip=f"9.9.9.{i}")
-    with pytest.raises(RateLimitedError):
-        await svc.reset_password("0912345678", "lai_nua", ip="9.9.9.99")
-
-
-async def test_reset_password_is_rate_limited_per_ip(test_db):
-    svc = AuthService(test_db)
-    for i in range(5):
-        await svc.create_user(phone=f"09123456{i:02d}", password="x", full_name=None)
-        await svc.reset_password(f"09123456{i:02d}", "matkhaumoi123", ip="7.7.7.7")
-    await svc.create_user(phone="0999999999", password="x", full_name=None)
-    with pytest.raises(RateLimitedError):
-        await svc.reset_password("0999999999", "matkhaumoi123", ip="7.7.7.7")
 
 
 async def test_login_is_blocked_after_too_many_wrong_passwords(test_db):

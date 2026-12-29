@@ -129,7 +129,7 @@ async def test_changing_the_password_kills_every_refresh_token(test_db):
     svc, user = await _seed(test_db)
     raw = await svc.issue_refresh_token(str(user.id))
 
-    await svc.reset_password("0912345678", "matkhaumoi456", ip="1.2.3.4")
+    await svc.reset_customer_password(str(user.id), actor_id="test")
 
     with pytest.raises(InvalidRefreshTokenError):
         await svc.consume_refresh_token(raw)

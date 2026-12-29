@@ -4,9 +4,12 @@ from fastapi import APIRouter, Cookie, Depends, HTTPException, Request, Response
 from motor.motor_asyncio import AsyncIOMotorDatabase
 
 from app.api.deps import get_current_user, get_db, require_admin
-from app.api.v1.schemas import (CreateUserRequest, LoginRequest,
-                                ResetPasswordRequest, TokenResponse,
-                                UserResponse)
+from app.api.v1.schemas import (
+    CreateUserRequest,
+    LoginRequest,
+    TokenResponse,
+    UserResponse,
+)
 from app.core.config import settings
 from app.core.errors import InvalidRefreshTokenError
 from app.core.security import create_access_token_for
@@ -85,14 +88,6 @@ async def logout(
     if refresh_token:
         await AuthService(db).revoke_refresh_family(refresh_token)
     response.delete_cookie(REFRESH_COOKIE, path=COOKIE_PATH)
-
-
-@router.post("/reset-password", status_code=status.HTTP_204_NO_CONTENT)
-async def reset_password(
-    payload: ResetPasswordRequest, request: Request, db: AsyncIOMotorDatabase = Depends(get_db)
-):
-    ip = request.client.host if request.client else "unknown"
-    await AuthService(db).reset_password(payload.phone, payload.new_password, ip=ip)
 
 
 @router.post("/users", response_model=UserResponse, status_code=status.HTTP_201_CREATED)

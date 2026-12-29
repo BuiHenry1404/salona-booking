@@ -1,7 +1,7 @@
 from datetime import date, datetime
 from typing import List, Literal, Optional
 
-from pydantic import BaseModel, ConfigDict, EmailStr, Field, model_validator
+from pydantic import BaseModel, Field, model_validator
 
 from app.services.appointment import ServiceRef
 
@@ -31,9 +31,8 @@ class CreateUserRequest(BaseModel):
     role: Literal["user", "admin"] = "user"
 
 
-class ResetPasswordRequest(BaseModel):
-    phone: str
-    new_password: str = Field(..., min_length=4)
+class ResetCustomerPasswordResponse(BaseModel):
+    password: str
 
 
 class SetStaffNoteRequest(BaseModel):

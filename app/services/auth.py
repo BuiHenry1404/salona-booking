@@ -6,10 +6,13 @@ from typing import Optional, Tuple
 from motor.motor_asyncio import AsyncIOMotorDatabase
 
 from app.core.clock import now_utc
-from app.core.errors import (AppError, InvalidRefreshTokenError, NotFoundError,
-                             PhoneTakenError)
-from app.core.logging import get_logger
 from app.core.config import settings
+from app.core.errors import (
+    InvalidRefreshTokenError,
+    NotFoundError,
+    PhoneTakenError,
+)
+from app.core.logging import get_logger
 from app.core.phone import InvalidPhoneError, normalize_phone
 from app.core.security import get_password_hash, verify_password
 from app.models.user import Role, User
@@ -18,9 +21,6 @@ from app.repositories.user import UserRepository
 from app.services.rate_limit import RateLimitService
 
 logger = get_logger(__name__)
-
-RESET_LIMIT = 5
-RESET_WINDOW_SECONDS = 3600
 
 # Token đã xoay vẫn được chấp nhận thêm chừng này giây.
 #
@@ -86,27 +86,26 @@ class AuthService:
             role=role,
         )
 
-    async def reset_password(self, phone: str, new_password: str, ip: str) -> None:
-        """Đúng luồng trong spec: có SĐT trong DB thì cho đổi.
+    async def reset_customer_password(self, user_id: str, actor_id: str) -> str:
+        """Chủ tiệm cấp mật khẩu mới cho khách quên mật khẩu (mục 1c của spec).
 
-        Rủi ro đã được chủ dự án cân nhắc và chấp nhận (xem README spec): ai biết
-        SĐT cũng đổi được mật khẩu. Giảm thiểu bằng rate limit theo cả SĐT lẫn IP,
-        và ghi log mọi lần đổi.
+        Không đụng `known_devices` của khách: khách vẫn đăng nhập được trên
+        máy quen dù số đang bị spam.
         """
-        normalised = normalize_phone(phone)
-        await self.rate_limit.check_and_hit(f"pwreset:phone:{normalised}", RESET_LIMIT, RESET_WINDOW_SECONDS)
-        await self.rate_limit.check_and_hit(f"pwreset:ip:{ip}", RESET_LIMIT, RESET_WINDOW_SECONDS)
+        user = await self.user_repo.get_by_id(user_id)
+        if not user or user.role != "user":
+            raise NotFoundError("Không tìm thấy khách")
 
-        user = await self.user_repo.get_by_phone(normalised)
-        if not user:
-            raise NotFoundError("Không tìm thấy tài khoản với số này")
-
+        new_password = f"{secrets.randbelow(10**8):08d}"
         await self.user_repo.set_password(str(user.id), get_password_hash(new_password))
         # `token_version` chỉ giết access token. Không xoá refresh token thì kẻ
         # chiếm tài khoản vẫn tự cấp access token mới sau khi nạn nhân đổi mật
         # khẩu — thủng đúng lỗ vừa vá.
         await self.revoke_all_refresh_tokens(str(user.id))
-        logger.warning("password_reset", extra={"phone": normalised, "ip": ip})
+        logger.info(
+            "customer_password_reset", extra={"user_id": str(user.id), "actor_id": actor_id}
+        )
+        return new_password
 
     async def issue_refresh_token(self, user_id: str, family_id: Optional[str] = None) -> str:
         """Sinh token thô, lưu hash, trả token thô về cho client.

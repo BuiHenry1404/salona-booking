@@ -1,10 +1,15 @@
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Depends, HTTPException, Response, status
 from motor.motor_asyncio import AsyncIOMotorDatabase
 
 from app.api.deps import get_db, require_admin
-from app.api.v1.schemas import MonthlyCustomerStatsResponse, SetStaffNoteRequest
+from app.api.v1.schemas import (
+    MonthlyCustomerStatsResponse,
+    ResetCustomerPasswordResponse,
+    SetStaffNoteRequest,
+)
 from app.models.user import User
 from app.repositories.user import UserRepository
+from app.services.auth import AuthService
 from app.services.stats import StatsService
 
 router = APIRouter(prefix="/admin", tags=["admin"])
@@ -35,3 +40,18 @@ async def set_staff_note(
     ok = await UserRepository(db).set_staff_note(user_id, payload.staff_note)
     if not ok:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "Không tìm thấy khách")
+
+
+@router.post(
+    "/users/{user_id}/reset-password", response_model=ResetCustomerPasswordResponse
+)
+async def reset_customer_password(
+    user_id: str,
+    response: Response,
+    admin: User = Depends(require_admin),
+    db: AsyncIOMotorDatabase = Depends(get_db),
+):
+    """Chủ tiệm cấp mật khẩu mới cho khách quên mật khẩu (mục 1c của spec)."""
+    response.headers["Cache-Control"] = "no-store"
+    password = await AuthService(db).reset_customer_password(user_id, actor_id=str(admin.id))
+    return ResetCustomerPasswordResponse(password=password)

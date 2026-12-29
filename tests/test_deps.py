@@ -61,7 +61,8 @@ async def test_a_token_issued_before_the_password_changed_is_refused(test_db):
     user = await svc.create_user("0912345678", "matkhau123", "Cô Lan")
     token = create_access_token_for(user)
 
-    await svc.reset_password("0912345678", "matkhaumoi456", ip="1.2.3.4")
+    new_password = await svc.reset_customer_password(str(user.id), actor_id="test")
+    assert new_password
 
     with pytest.raises(HTTPException) as exc:
         await get_current_user(_creds(token), test_db)
@@ -70,10 +71,10 @@ async def test_a_token_issued_before_the_password_changed_is_refused(test_db):
 
 async def test_a_token_issued_after_the_password_changed_still_works(test_db):
     svc = AuthService(test_db)
-    await svc.create_user("0912345678", "matkhau123", "Cô Lan")
-    await svc.reset_password("0912345678", "matkhaumoi456", ip="1.2.3.4")
+    user = await svc.create_user("0912345678", "matkhau123", "Cô Lan")
+    new_password = await svc.reset_customer_password(str(user.id), actor_id="test")
 
-    fresh = await svc.authenticate("0912345678", "matkhaumoi456", ip="1.2.3.4")
+    fresh = await svc.authenticate("0912345678", new_password, ip="1.2.3.4")
     token = create_access_token_for(fresh)
     assert (await get_current_user(_creds(token), test_db)).phone == "0912345678"
 
@@ -81,10 +82,10 @@ async def test_a_token_issued_after_the_password_changed_still_works(test_db):
 async def test_changing_one_password_does_not_log_everyone_else_out(test_db):
     svc = AuthService(test_db)
     other = await svc.create_user("0987654321", "matkhau123", "Cô Hoa")
-    await svc.create_user("0912345678", "matkhau123", "Cô Lan")
+    lan = await svc.create_user("0912345678", "matkhau123", "Cô Lan")
     token = create_access_token_for(other)
 
-    await svc.reset_password("0912345678", "matkhaumoi456", ip="1.2.3.4")
+    await svc.reset_customer_password(str(lan.id), actor_id="test")
 
     assert (await get_current_user(_creds(token), test_db)).phone == "0987654321"
 
