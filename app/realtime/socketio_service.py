@@ -141,8 +141,15 @@ class SocketIOService:
             logger.exception("socket_disconnect_failed")
 
     async def _drop_invalid_sessions(self) -> None:
-        for sid in list(self.sid_to_session):
-            if await self._get_session_user(sid) is None:
+        """Ngắt socket trong phòng "admins" không còn quyền nhận tin của chủ tiệm.
+
+        Đọc thẳng từ phòng: đó đúng là danh sách sẽ nhận tin, và python-socketio
+        tự gỡ sid khi ngắt. Không đụng tới socket của khách: họ có thể đang giữa
+        một lượt chat, phiên của họ được kiểm ở đầu mỗi event.
+        """
+        for sid, _ in list(self.sio.manager.get_participants("/", "admins")):
+            user = await self._get_session_user(sid)
+            if user is None or user.role != "admin":
                 await self._end_session(sid)
 
     @staticmethod

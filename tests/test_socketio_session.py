@@ -231,6 +231,44 @@ class TestAdminNotices:
         assert stale not in service.sid_to_session
         assert live in service.sid_to_session
 
+    async def test_expired_customer_socket_is_left_alone(self, test_db, service, wire, admin):
+        """Khách có thể đang giữa lượt chat; phiên của họ chỉ kiểm ở event của chính họ."""
+        customer = await AuthService(test_db).create_user("0987654321", "matkhau123", "Cô Mai")
+        customer_sid = await wire.connect("customer", customer)
+        stale = await wire.connect("old", admin)
+        for sid in (customer_sid, stale):
+            service.sid_to_session[sid] = replace(service.sid_to_session[sid], exp=0)
+        await wire.connect("new", admin)
+
+        await service.emit_to_admins("appointment_created", {"phone": "0912345678"})
+
+        assert wire.sent == [("old", DISCONNECT_PACKET), ("new", NOTICE)]
+        assert customer_sid in service.sid_to_session
+        assert stale not in service.sid_to_session
+
+    async def test_socket_of_a_demoted_admin_gets_no_notice(self, test_db, service, wire, admin):
+        sid = await wire.connect("demoted", admin)
+        await _set(test_db, admin, role="user")
+
+        await service.emit_to_admins("appointment_created", {"phone": "0912345678"})
+
+        assert wire.sent == [("demoted", DISCONNECT_PACKET)]
+        assert sid not in service.sid_to_session
+
+    async def test_closed_admin_socket_is_not_checked_again(self, service, wire, admin, monkeypatch):
+        await wire.connect("gone", admin)
+        await service.sio._handle_disconnect("gone", "/")
+        checked = []
+
+        async def lookup(user_id):
+            checked.append(user_id)
+
+        monkeypatch.setattr(service.auth_service, "get_user_by_id", lookup)
+        await service.emit_to_admins("appointment_created", {"phone": "0912345678"})
+
+        assert checked == []
+        assert wire.sent == []
+
     async def test_one_broken_socket_neither_blocks_the_others_nor_gets_the_notice(
         self, test_db, service, wire, admin
     ):
