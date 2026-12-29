@@ -8,6 +8,7 @@ from app.agents.salon.turn.events import TOOL_LABELS
 from app.realtime import socketio_service
 from app.realtime.socketio_service import SocketIOService
 from app.services.auth import AuthService
+from tests.socket_helpers import session_for
 
 pytestmark = pytest.mark.asyncio
 
@@ -17,9 +18,16 @@ class Recorder:
 
     def __init__(self):
         self.sent = []
+        self.disconnected = []
 
     async def emit(self, event, data=None, room=None, **kwargs):
         self.sent.append((event, data, room))
+
+    async def leave_room(self, sid, room):
+        pass
+
+    async def disconnect(self, sid):
+        self.disconnected.append(sid)
 
     def events(self):
         return [e for e, _, _ in self.sent]
@@ -336,7 +344,7 @@ class TestConfirmProposalEvent:
         svc.sio = Recorder()
 
         user = await AuthService(test_db).create_user("0912345678", "matkhau123", "Cô Lan")
-        svc.sid_to_user["s1"] = str(user.id)
+        svc.sid_to_session["s1"] = session_for(user)
         called = []
 
         async def fake_turn(db, u, reply, **kwargs):
@@ -355,7 +363,7 @@ async def test_registered_chat_events_echo_their_request_id(test_db, monkeypatch
     user = await AuthService(test_db).create_user("0912345678", "matkhau123", "Cô Lan")
     service = SocketIOService(test_db)
     handlers = service.sio.handlers["/"]
-    service.sid_to_user["s1"] = str(user.id)
+    service.sid_to_session["s1"] = session_for(user)
     service.sio = Recorder()
     complete = {"answer": "Dạ được ạ", "client_message_id": "question", "turn_id": "turn",
                 "thread_id": "thread", "interrupt": None, "proposal": None}
@@ -398,7 +406,7 @@ async def test_registered_chat_replays_authoritative_thread_day_across_midnight(
     model = orchestrator(monkeypatch, [AIMessage("Dạ vâng ạ.")] * 3)
     service = SocketIOService(test_db)
     send = service.sio.handlers["/"]["send_message"]
-    service.sid_to_user["first"] = service.sid_to_user["remount"] = str(user.id)
+    service.sid_to_session["first"] = service.sid_to_session["remount"] = session_for(user)
     service.sio = Recorder()
     clock = datetime(2026, 11, 28, 16, 55, tzinfo=timezone.utc)  # 23:55 VN
     monkeypatch.setattr(run_module, "now_ms", lambda: clock)
@@ -453,7 +461,7 @@ async def test_registered_chat_reports_reordered_supersession_to_live_sockets(te
     handlers = service.sio.handlers["/"]
     send = handlers["send_message"]
     newer_sid = "s1" if still_connected else "s2"
-    service.sid_to_user["s1"] = service.sid_to_user[newer_sid] = str(user.id)
+    service.sid_to_session["s1"] = service.sid_to_session[newer_sid] = session_for(user)
     service.sio = Recorder()
     await send("s1", {"message_id": "opening", "message": "Chào"})
     thread_id = service.sio.sent[-1][1]["thread_id"]
@@ -510,7 +518,7 @@ async def test_cancelling_a_registered_chat_handler_does_not_emit_a_superseded_e
     model = orchestrator(monkeypatch, [Hang()])
     service = SocketIOService(test_db)
     handler = service.sio.handlers["/"]["send_message"]
-    service.sid_to_user["s1"] = str(user.id)
+    service.sid_to_session["s1"] = session_for(user)
     service.sio = Recorder()
     task = asyncio.create_task(handler("s1", {"message_id": "request", "message": "Chào"}))
     try:
@@ -662,7 +670,7 @@ async def test_registered_native_payload_uses_client_scope_and_replays(test_db, 
     model = orchestrator(monkeypatch, [AIMessage("Dạ vâng ạ.")])
     service = SocketIOService(test_db)
     handlers = service.sio.handlers["/"]
-    service.sid_to_user["first"] = service.sid_to_user["return"] = str(user.id)
+    service.sid_to_session["first"] = service.sid_to_session["return"] = session_for(user)
     service.sio = Recorder()
     await handlers["send_message"]("first", {id_field: "opening", "message": "Chào"})
     first = service.sio.sent[-1][1]
@@ -727,7 +735,7 @@ async def test_streaming_events_are_scoped_with_client_message_id(test_db, monke
 
     service = SocketIOService(test_db)
     send = service.sio.handlers["/"]["send_message"]
-    service.sid_to_user["s1"] = str(user.id)
+    service.sid_to_session["s1"] = session_for(user)
     service.sio = Recorder()
 
     await send("s1", {"client_message_id": "stream-1", "message": "Mấy giờ đóng cửa em?"})
