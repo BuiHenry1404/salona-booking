@@ -393,3 +393,10 @@ tạo câu trả lời. Với timeout hay lỗi model, xem `orchestrator_timeout
 | `307` khi gọi health | Thiếu dấu `/` cuối |
 | `ServerSelectionTimeoutError` nhắc tới `('mongo', 27017)` | `MONGO_URI` thiếu `?directConnection=true` (mục 3) |
 | `Transaction numbers are only allowed on a replica set member` | Container Mongo còn là standalone cũ — `docker compose up -d --wait mongo` |
+
+## 10. Ghi chú deploy
+
+- **Refresh token gắn `token_version` (vá 1e):** refresh token giờ chết ngay
+  khi mật khẩu của user đổi, kể cả token đã phát trước bản vá. Lần deploy
+  này, ai từng đổi mật khẩu trước đó sẽ phải đăng nhập lại một lần (access
+  token hiện có vẫn sống tới khi hết hạn như cũ, chỉ `/auth/refresh` bị chặn).

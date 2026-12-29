@@ -52,9 +52,8 @@ async def test_owner_issues_a_new_password(async_client, test_db, admin, lan):
 
 async def test_reset_kills_old_sessions(test_db, lan):
     svc = AuthService(test_db)
-    raw = await svc.issue_refresh_token(lan.id)
-
     before = (await svc.get_user_by_id(lan.id)).token_version
+    raw = await svc.issue_refresh_token(lan.id, before)
     await svc.reset_customer_password(lan.id, actor_id="admin-1")
 
     user = await svc.get_user_by_id(lan.id)

@@ -58,7 +58,7 @@ async def login(
     user = await svc.authenticate(payload.phone, payload.password, ip=ip)
     if not user:
         raise HTTPException(status.HTTP_401_UNAUTHORIZED, "Số điện thoại hoặc mật khẩu không đúng")
-    _set_refresh_cookie(response, await svc.issue_refresh_token(str(user.id)))
+    _set_refresh_cookie(response, await svc.issue_refresh_token(str(user.id), user.token_version))
     return TokenResponse(access_token=create_access_token_for(user), role=user.role)
 
 

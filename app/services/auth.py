@@ -107,11 +107,16 @@ class AuthService:
         )
         return new_password
 
-    async def issue_refresh_token(self, user_id: str, family_id: Optional[str] = None) -> str:
+    async def issue_refresh_token(
+        self, user_id: str, token_version: int, family_id: Optional[str] = None
+    ) -> str:
         """Sinh token thô, lưu hash, trả token thô về cho client.
 
         Không truyền `family_id` = mở phiên mới (một lần đăng nhập). Truyền vào
         = xoay tiếp trong phiên đang có.
+
+        `token_version` luôn chép từ object gọi hàm (user vừa `authenticate`,
+        hoặc bản ghi cũ lúc xoay) — không bao giờ đọc lại từ DB ở đây.
         """
         raw = secrets.token_urlsafe(32)
         await self.refresh_repo.create_token(
@@ -119,6 +124,7 @@ class AuthService:
             family_id=family_id or secrets.token_urlsafe(16),
             token_hash=_hash_token(raw),
             expires_at=now_utc() + timedelta(days=settings.refresh_token_days),
+            token_version=token_version,
         )
         return raw
 
@@ -147,8 +153,16 @@ class AuthService:
         if not user or not user.is_active:
             raise InvalidRefreshTokenError()
 
+        if record.token_version != user.token_version:
+            # Mật khẩu đã đổi sau khi token này được phát — chết cùng lúc với
+            # mọi token khác của user, không cần chờ `revoke_all_refresh_tokens`
+            # dọn dẹp.
+            raise InvalidRefreshTokenError()
+
         await self.refresh_repo.mark_used(str(record.id))
-        new_raw = await self.issue_refresh_token(record.user_id, family_id=record.family_id)
+        new_raw = await self.issue_refresh_token(
+            record.user_id, record.token_version, family_id=record.family_id
+        )
         return user, new_raw
 
     async def revoke_refresh_family(self, raw: str) -> None:

@@ -14,13 +14,19 @@ class RefreshTokenRepository(BaseRepository[RefreshToken]):
         super().__init__(db, RefreshToken, "refresh_tokens")
 
     async def create_token(
-        self, user_id: str, family_id: str, token_hash: str, expires_at: datetime
+        self,
+        user_id: str,
+        family_id: str,
+        token_hash: str,
+        expires_at: datetime,
+        token_version: int,
     ) -> RefreshToken:
         return await self.create({
             "user_id": user_id,
             "family_id": family_id,
             "token_hash": token_hash,
             "expires_at": expires_at,
+            "token_version": token_version,
             "used_at": None,
         })
 
