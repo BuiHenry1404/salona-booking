@@ -2,14 +2,13 @@ import os
 
 import pytest
 import pytest_asyncio
+from fastapi.testclient import TestClient
 from httpx import ASGITransport, AsyncClient
 from motor.motor_asyncio import AsyncIOMotorClient
-from fastapi.testclient import TestClient
 
-from main import app
-from app.core.config import settings
 from app.api.deps import get_db
 from app.infrastructure.database import drop_legacy_service_id_index, ensure_indexes
+from main import app
 
 pytest_plugins = ("pytest_asyncio",)
 
