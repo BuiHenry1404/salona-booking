@@ -235,6 +235,7 @@ export function CustomersScreen() {
               <div className="cust__reset-trigger">
                 <Button
                   variant="ghost"
+                  disabled={reset?.phase === "busy"}
                   onClick={() => setReset({ userId: user.id, phase: "confirm" })}
                 >
                   Cấp mật khẩu mới

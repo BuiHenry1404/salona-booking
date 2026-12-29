@@ -147,14 +147,17 @@ describe("CustomersScreen — Cấp mật khẩu mới", () => {
     return screen.getByText(name).closest("article") as HTMLElement;
   }
 
-  /** `resetImpl` quyết định cách POST reset-password trả lời; mọi GET trả `listed`. */
+  /** `resetImpl` quyết định cách POST reset-password trả lời (nhận URL để phân
+   * biệt khách nào, khi test cần hai khách trả lời khác nhau); mọi GET trả `listed`. */
   function mockApiWithReset(
-    resetImpl: () => Promise<{ ok: boolean; status: number; json: () => Promise<unknown> }>,
+    resetImpl: (
+      url: string,
+    ) => Promise<{ ok: boolean; status: number; json: () => Promise<unknown> }>,
     listed: unknown[] = users,
   ) {
     const fn = vi.fn().mockImplementation(async (url: string, init?: { method?: string }) => {
       if (init?.method === "POST" && String(url).includes("/reset-password")) {
-        return resetImpl();
+        return resetImpl(String(url));
       }
       return { ok: true, status: 200, json: async () => listed };
     });
@@ -335,5 +338,85 @@ describe("CustomersScreen — Cấp mật khẩu mới", () => {
         "Cấp mật khẩu mới cho khách số 0912345678? Mật khẩu cũ sẽ không dùng được nữa.",
       ),
     ).toBeInTheDocument();
+  });
+
+  it("blocks other password reissues while one is pending, then re-enables on success", async () => {
+    let resolveA: (() => void) | undefined;
+    const pendingA = new Promise<void>((resolve) => {
+      resolveA = resolve;
+    });
+    const fetchMock = mockApiWithReset(async (url) => {
+      if (url.includes("/u1/")) {
+        await pendingA;
+        return { ok: true, status: 200, json: async () => ({ password: "48291736" }) };
+      }
+      return { ok: true, status: 200, json: async () => ({ password: "99999999" }) };
+    });
+    renderScreen();
+    await screen.findByText("Cô Lan");
+
+    // Cô Lan (A): hỏi rồi đồng ý cấp — request treo.
+    await userEvent.click(
+      within(cardFor("Cô Lan")).getByRole("button", { name: /cấp mật khẩu mới/i }),
+    );
+    await userEvent.click(within(cardFor("Cô Lan")).getByRole("button", { name: /đồng ý cấp/i }));
+
+    // Cô Hoa (B): nút mở còn đó nhưng bị khoá trong lúc A còn treo.
+    const hoaTrigger = within(cardFor("Cô Hoa")).getByRole("button", {
+      name: /cấp mật khẩu mới/i,
+    });
+    expect(hoaTrigger).toBeDisabled();
+    await userEvent.click(hoaTrigger);
+    expect(
+      within(cardFor("Cô Hoa")).queryByText(/cấp mật khẩu mới cho/i),
+    ).not.toBeInTheDocument();
+    expect(
+      fetchMock.mock.calls.filter((c) => String(c[0]).includes("/reset-password")),
+    ).toHaveLength(1);
+
+    resolveA?.();
+    await waitFor(() =>
+      expect(
+        within(cardFor("Cô Lan")).getByText(
+          "Mật khẩu mới là 48291736 — anh chị đọc cho khách ghi nhớ ngay ạ.",
+        ),
+      ).toBeInTheDocument(),
+    );
+
+    // B được mở lại và dùng được bình thường sau khi A xong.
+    expect(
+      within(cardFor("Cô Hoa")).getByRole("button", { name: /cấp mật khẩu mới/i }),
+    ).not.toBeDisabled();
+    await userEvent.click(
+      within(cardFor("Cô Hoa")).getByRole("button", { name: /cấp mật khẩu mới/i }),
+    );
+    await userEvent.click(within(cardFor("Cô Hoa")).getByRole("button", { name: /đồng ý cấp/i }));
+    await waitFor(() =>
+      expect(
+        within(cardFor("Cô Hoa")).getByText(/mật khẩu mới là 99999999/i),
+      ).toBeInTheDocument(),
+    );
+  });
+
+  it("re-enables other password reissues after a failure", async () => {
+    mockApiWithReset(async () => ({
+      ok: false,
+      status: 500,
+      json: async () => ({ detail: "Lỗi máy chủ" }),
+    }));
+    renderScreen();
+    await screen.findByText("Cô Lan");
+
+    await userEvent.click(
+      within(cardFor("Cô Lan")).getByRole("button", { name: /cấp mật khẩu mới/i }),
+    );
+    await userEvent.click(within(cardFor("Cô Lan")).getByRole("button", { name: /đồng ý cấp/i }));
+
+    await waitFor(() =>
+      expect(within(cardFor("Cô Lan")).getByRole("alert")).toHaveTextContent("Lỗi máy chủ"),
+    );
+    expect(
+      within(cardFor("Cô Hoa")).getByRole("button", { name: /cấp mật khẩu mới/i }),
+    ).not.toBeDisabled();
   });
 });
