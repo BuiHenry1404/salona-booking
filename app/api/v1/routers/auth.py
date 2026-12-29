@@ -15,11 +15,12 @@ from app.core.errors import InvalidRefreshTokenError
 from app.core.security import create_access_token_for
 from app.models.user import User
 from app.repositories.user import UserRepository
-from app.services.auth import AuthService
+from app.services.auth import DEVICE_DAYS, AuthService
 
 router = APIRouter(prefix="/auth", tags=["auth"])
 
 REFRESH_COOKIE = "refresh_token"
+DEVICE_COOKIE = "known_device"
 # Cookie chỉ được gửi kèm khi gọi đúng nhóm endpoint này, không đính vào mọi
 # request tới API — bề mặt lộ ra càng hẹp càng tốt.
 COOKIE_PATH = "/api/v1/auth"
@@ -39,6 +40,20 @@ def _set_refresh_cookie(response: Response, raw: str) -> None:
     )
 
 
+def _set_device_cookie(response: Response, raw: str) -> None:
+    """Cùng kiểu với cookie refresh. Đăng xuất KHÔNG xoá cookie này: đăng xuất
+    mà thành máy lạ thì người khác lại spam khoá được."""
+    response.set_cookie(
+        DEVICE_COOKIE,
+        raw,
+        max_age=DEVICE_DAYS * 24 * 3600,
+        httponly=True,
+        secure=settings.cookie_secure,
+        samesite="strict",
+        path=COOKIE_PATH,
+    )
+
+
 def _to_response(user: User) -> UserResponse:
     return UserResponse(
         id=str(user.id), phone=user.phone, full_name=user.full_name,
@@ -51,14 +66,18 @@ async def login(
     payload: LoginRequest,
     request: Request,
     response: Response,
+    known_device: Optional[str] = Cookie(default=None, alias=DEVICE_COOKIE),
     db: AsyncIOMotorDatabase = Depends(get_db),
 ):
     ip = request.client.host if request.client else "unknown"
     svc = AuthService(db)
-    user = await svc.authenticate(payload.phone, payload.password, ip=ip)
+    user = await svc.authenticate(payload.phone, payload.password, ip=ip, device_token=known_device)
     if not user:
         raise HTTPException(status.HTTP_401_UNAUTHORIZED, "Số điện thoại hoặc mật khẩu không đúng")
     _set_refresh_cookie(response, await svc.issue_refresh_token(str(user.id), user.token_version))
+    device_token = await svc.remember_device(user, known_device)
+    if device_token:
+        _set_device_cookie(response, device_token)
     return TokenResponse(access_token=create_access_token_for(user), role=user.role)
 
 

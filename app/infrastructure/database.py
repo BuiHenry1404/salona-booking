@@ -120,6 +120,11 @@ async def ensure_indexes(db: AsyncIOMotorDatabase) -> None:
     await db["refresh_tokens"].create_index("family_id")
     await db["refresh_tokens"].create_index("user_id")
 
+    # Máy quen: một bản ghi mỗi máy, hết hạn thì TTL tự dọn.
+    await db["known_devices"].create_index("token_hash", unique=True)
+    await db["known_devices"].create_index("user_id")
+    await db["known_devices"].create_index("expires_at", expireAfterSeconds=0)
+
     # Mỗi khách đúng một document hội thoại.
     await db["conversations"].create_index("user_id", unique=True)
 

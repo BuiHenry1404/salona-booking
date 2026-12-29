@@ -42,6 +42,7 @@ async def test_login_with_wrong_password_returns_401(async_client, user_headers)
 
 async def test_repeated_wrong_passwords_end_in_429_not_401(async_client, user_headers):
     """Chốt phần đấu dây: service ném RateLimitedError, handler dịch thành 429."""
+    async_client.cookies.clear()  # máy lạ; máy quen: tests/test_known_device.py
     for _ in range(10):
         resp = await async_client.post(
             "/api/v1/auth/login", json={"phone": "0912345678", "password": "sai"}
@@ -56,6 +57,7 @@ async def test_repeated_wrong_passwords_end_in_429_not_401(async_client, user_he
 
 
 async def test_lockout_also_refuses_the_correct_password(async_client, user_headers):
+    async_client.cookies.clear()  # máy lạ; máy quen: tests/test_known_device.py
     for _ in range(10):
         await async_client.post(
             "/api/v1/auth/login", json={"phone": "0912345678", "password": "sai"}

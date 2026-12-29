@@ -17,7 +17,9 @@ from app.core.errors import (
 from app.core.logging import get_logger
 from app.core.phone import InvalidPhoneError, normalize_phone
 from app.core.security import DUMMY_PASSWORD_HASH, get_password_hash, verify_password
+from app.models.known_device import KnownDevice
 from app.models.user import Role, User
+from app.repositories.known_device import KnownDeviceRepository
 from app.repositories.refresh_token import RefreshTokenRepository
 from app.repositories.user import UserRepository
 from app.services.rate_limit import RateLimitService
@@ -35,6 +37,11 @@ logger = get_logger(__name__)
 # "rotation overlap period". Mạng 3G ở VN có thể chậm hơn 10 giây thật.
 REFRESH_GRACE_SECONDS = 30
 
+# Máy quen sống chừng này ngày kể từ lần đăng nhập đúng gần nhất.
+DEVICE_DAYS = 365
+# Mỗi tài khoản nhớ tối đa chừng này máy.
+DEVICE_CAP = 5
+
 
 def _hash_token(raw: str) -> str:
     return hashlib.sha256(raw.encode()).hexdigest()
@@ -44,25 +51,27 @@ class AuthService:
     def __init__(self, db: AsyncIOMotorDatabase):
         self.user_repo = UserRepository(db)
         self.refresh_repo = RefreshTokenRepository(db)
+        self.device_repo = KnownDeviceRepository(db)
         self.rate_limit = RateLimitService(db)
 
-    async def authenticate(self, phone: str, password: str, ip: str) -> Optional[User]:
+    async def authenticate(
+        self, phone: str, password: str, ip: str, device_token: Optional[str] = None
+    ) -> Optional[User]:
         """Trả về `None` nếu sai, ném `RateLimitedError` nếu đã bị khoá tạm.
 
         Giữ chỗ trong hạn mức TRƯỚC khi so mật khẩu, đúng mới trả lại. Nếu chỉ
         ghi dấu sau khi sai thì một loạt request bắn cùng lúc đều thấy bộ đếm
         còn trống và đều được đoán. Sai, hoặc lỗi giữa chừng, thì dấu ở lại.
 
-        SĐT không đúng định dạng vẫn tính vào hạn mức theo IP, nếu không kẻ dò
-        chỉ cần đổi SĐT mỗi lần là thoát giới hạn.
+        Máy quen chỉ tính hạn mức của chính nó: hạn mức theo SĐT và theo IP thì
+        người lạ đều bấm đầy được, và sẽ khoá luôn chủ của số đó.
         """
-        keys = [f"login:ip:{ip}"]
-        try:
-            keys.append(f"login:phone:{normalize_phone(phone)}")
-        except InvalidPhoneError:
-            pass
-
         user = await self.user_repo.get_by_phone(phone)
+        device = await self.find_known_device(user, device_token)
+        if device:
+            keys = [f"login:device:{device.token_hash}"]
+        else:
+            keys = self._stranger_login_keys(phone, ip)
         mark_ids = await self._reserve_login_attempt(keys)
 
         # Luôn chạy đúng một lần bcrypt, kể cả khi không có tài khoản để so.
@@ -74,6 +83,17 @@ class AuthService:
         for mark_id in mark_ids:
             await self.rate_limit.release(mark_id)
         return user
+
+    @staticmethod
+    def _stranger_login_keys(phone: str, ip: str) -> list[str]:
+        """SĐT không đúng định dạng vẫn tính vào hạn mức theo IP, nếu không kẻ
+        dò chỉ cần đổi SĐT mỗi lần là thoát giới hạn."""
+        keys = [f"login:ip:{ip}"]
+        try:
+            keys.append(f"login:phone:{normalize_phone(phone)}")
+        except InvalidPhoneError:
+            pass
+        return keys
 
     async def _reserve_login_attempt(self, keys: list[str]) -> list[ObjectId]:
         """Giữ chỗ trên mọi khoá; một khoá đã đầy thì trả lại các khoá đã giữ."""
@@ -88,6 +108,40 @@ class AuthService:
                 await self.rate_limit.release(mark_id)
             raise
         return mark_ids
+
+    async def find_known_device(
+        self, user: Optional[User], device_token: Optional[str]
+    ) -> Optional[KnownDevice]:
+        """`None` = máy lạ. Token của người này không mở đường quen cho SĐT của
+        người khác."""
+        if user is None or not user.is_active or not device_token:
+            return None
+        return await self.device_repo.find_valid(str(user.id), _hash_token(device_token))
+
+    async def remember_device(self, user: User, device_token: Optional[str]) -> Optional[str]:
+        """Gọi sau khi đăng nhập đúng. Trả token phải đặt vào cookie.
+
+        Máy quen thì gia hạn và trả lại token cũ, máy lạ thì cấp token mới.
+        `None` = không đặt cookie. `user` phải là object vừa `authenticate`.
+        """
+        user_id = str(user.id)
+        expires_at = now_utc() + timedelta(days=DEVICE_DAYS)
+
+        device = await self.find_known_device(user, device_token)
+        if device and await self.device_repo.touch(str(device.id), expires_at):
+            return device_token
+
+        raw = secrets.token_urlsafe(32)
+        created = await self.device_repo.create_device(user_id, _hash_token(raw), expires_at)
+        # Mật khẩu có thể vừa bị đổi sau lúc `authenticate` so. Không đọc lại
+        # thì người đăng nhập bằng mật khẩu cũ vẫn giữ được một máy quen.
+        current = await self.user_repo.get_by_id(user_id)
+        if current is None or current.token_version != user.token_version:
+            await self.device_repo.delete(str(created.id))
+            return None
+
+        await self.device_repo.trim(user_id, keep=DEVICE_CAP)
+        return raw
 
     async def create_user(
         self, phone: str, password: str, full_name: Optional[str], role: Role = "user"
