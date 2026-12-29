@@ -1,7 +1,22 @@
-# App đặt lịch nail–tóc
+# Salona Booking
 
-Thiết kế: [`docs/superpowers/specs/2026-08-06-booking-nail-toc/`](docs/superpowers/specs/2026-08-06-booking-nail-toc/README.md)
-Chạy và dùng: [`RUNBOOK.md`](RUNBOOK.md) — có sẵn tài khoản test, cấu hình Azure, Langfuse.
+Conversational booking platform for a nail & hair salon. Customers book and manage appointments through a real-time web chat powered by a LangGraph agent, while the shop owner oversees schedules, catalog, and notifications through an admin web UI and a Telegram bot.
+
+## Highlights
+
+- **Deterministic booking writes:** A LangGraph orchestrator delegates lookups to read-only subagents and only drafts booking proposals. Backend code validates availability and commits appointments inside a MongoDB transaction after explicit customer confirmation.
+- **Optional Redis hot cache:** Caches frequently read, rarely changing data (service catalog, shop hours/status, customer memory, 12-month admin stats) and per-user AI call quotas. MongoDB remains the source of truth with clean fallback if Redis is unavailable.
+- **Accessible customer UI:** React + TypeScript + Vite SPA built for everyday walk-in customers, with high-contrast large controls, resilient Socket.IO streaming, offline message queuing, and a direct call-the-shop fallback when AI is unavailable.
+- **Hardened auth & operations:** Phone + password authentication with `HttpOnly` refresh cookies, login/chat/booking rate limits, fail-fast production config validation, and a Telegram admin allowlist.
+
+## Tech Stack
+
+- **Backend:** Python 3.11, FastAPI, python-socketio, LangGraph / LangChain (Azure OpenAI, OpenAI, or any OpenAI-compatible endpoint)
+- **Data:** MongoDB 7 (single-node replica set for transactions), Redis 7 (optional hot cache)
+- **Frontend:** React 18, TypeScript, Vite, Socket.IO Client
+- **Operations & Observability:** Docker Compose, Nginx, Telegram Bot API (optional), Langfuse (optional)
+
+> **Additional docs (Vietnamese):** [Design Spec](docs/superpowers/specs/2026-08-06-booking-nail-toc/README.md) · [Runbook](RUNBOOK.md) · [Production Checklist](PROD_CHECKLIST.md)
 
 ## Architecture
 
@@ -14,86 +29,111 @@ Chạy và dùng: [`RUNBOOK.md`](RUNBOOK.md) — có sẵn tài khoản test, c�
 
 Target production setup. Click the diagram to open it full size.
 
-- **Arrows**: blue for incoming traffic from customers and the shop owner, teal for Redis cache and fallback, purple for Azure OpenAI, and grey for MongoDB and internal calls.
-- **Web UI**: nginx delivers the React files once; the UI then runs in the browser and calls the API and chat through nginx.
-- **Booking agent**: the orchestrator talks to the customer and delegates lookups to three read-only subagents. The AI only drafts a proposal; the booking is written by code after the customer confirms it.
+- **Arrows:** blue for incoming traffic from customers and the shop owner, teal for Redis cache and fallback, purple for Azure OpenAI, and grey for MongoDB and internal calls.
+- **Web UI:** nginx delivers the React files once; the UI then runs in the browser and calls the API and chat through nginx.
+- **Booking agent:** the orchestrator talks to the customer and delegates lookups to three read-only subagents. The AI only drafts a proposal; the booking is written by code after the customer confirms it.
 - **MongoDB** is one database; the collections are grouped by their main user. The AI reads schedules and prices through the business modules and never writes bookings itself.
 - **Redis** caches data that is read often and rarely changes (services and prices, shop hours, open/busy status, each customer's long-term memory, and 12-month admin stats) and counts each customer's AI calls per hour. MongoDB stays the source of truth (with LangGraph checkpoints saved on turn exit): if Redis goes down, the app uses MongoDB directly.
 - The REST API also uses the Bookings and Shop modules directly; those arrows are left out for readability.
 - Customer chat messages are sent to Azure OpenAI.
 
-## Chạy local
+## Quick Start (Local Development)
+
+### 1. Backend
 
 ```bash
-cp .env.example .env      # điền MONGO_URI, JWT_SECRET, API_KEY
+cp .env.example .env
+# Fill in MONGO_URI, JWT_SECRET, LLM provider keys, and set COOKIE_SECURE=false for local HTTP
+
 docker compose up -d mongo
+pip install -r requirements.txt
 uvicorn main:app --reload
 ```
 
-Swagger: http://localhost:8000/docs
+- **MongoDB URI for host processes:** `docker-compose.yml` runs MongoDB as a single-node replica set (`rs0`) to support multi-document transactions. Clients running on your host machine must include `directConnection=true`:
+  ```env
+  MONGO_URI=mongodb://localhost:27017/?directConnection=true
+  ```
+- **API docs (Swagger UI):** http://localhost:8000/docs
 
-## Giao diện web
-
-```bash
-cd frontend && npm install && npm run dev
-```
-
-Chi tiết xem [`frontend/README.md`](frontend/README.md). Nhớ thêm
-`http://localhost:5173` vào `ALLOWED_ORIGINS` trong `.env`, nếu không mọi
-request từ giao diện đều bị CORS chặn.
-
-## Tạo tài khoản chủ tiệm đầu tiên
-
-Không có đăng ký tự do. Tài khoản admin đầu tiên phải tạo bằng tay:
+### 2. Web UI
 
 ```bash
-python -c "
-import asyncio
-from app.infrastructure.database import create_mongodb_connection, ensure_indexes
-from app.services.auth import AuthService
-from app.core.config import settings
-
-async def main():
-    conn = await create_mongodb_connection(str(settings.mongo_uri), settings.mongo_db_name)
-    db = conn.get_database()
-    await ensure_indexes(db)
-    await AuthService(db).create_user('0901234567', 'doi-mat-khau-nay', 'Chủ tiệm', role='admin')
-    print('Đã tạo admin 0901234567')
-
-asyncio.run(main())
-"
+cd frontend
+npm install
+npm run dev
 ```
 
-## Chạy production
+The dev server starts at http://localhost:5173. Add `http://localhost:5173` to `ALLOWED_ORIGINS` in `.env`, otherwise API and Socket.IO requests will be blocked by CORS.
+
+See [`frontend/README.md`](frontend/README.md) *(Vietnamese)* for UI accessibility invariants and static deployment requirements.
+
+### 3. Create the First Admin Account
+
+Public admin registration is disabled. Create the initial shop owner account via CLI (prompts securely for a ≥12-character password and prints a 6-digit recovery code):
 
 ```bash
-uvicorn main:app --host 0.0.0.0 --port 8000
+PYTHONPATH=. python scripts/create_admin.py --phone 0901234567 --name "Shop Owner"
 ```
 
-**Đúng 1 worker.** Không truyền `--workers`, không dùng `gunicorn -w N`, không scale container lên nhiều replica: bot Telegram (Plan 3) dùng long polling, và Telegram chỉ chấp nhận một kết nối `getUpdates` cho mỗi bot token — nhiều tiến trình sẽ đá nhau và nhận 409 Conflict liên tục.
+Inside the Docker container (`PYTHONPATH=/app` is preconfigured):
 
-Nếu về sau thật sự cần nhiều worker, phương án là tách bot thành tiến trình riêng và thêm cờ `RUN_TELEGRAM_POLLER` để lifespan của web không khởi động vòng lặp poll.
-
-### Lấy chat_id của chủ tiệm
-
-Tạo bot qua [@BotFather](https://t.me/BotFather), lấy token, điền vào `TELEGRAM_BOT_TOKEN` trong `.env`. Nhắn bot một câu bất kỳ, rồi mở:
-
-```
-https://api.telegram.org/bot<TOKEN>/getUpdates
+```bash
+docker exec -it <app-container> python scripts/create_admin.py --phone 0901234567 --name "Shop Owner"
 ```
 
-Số trong `result[0].message.chat.id` chính là chat_id. Điền vào `TELEGRAM_ADMIN_CHAT_IDS` (nhiều người thì phân cách bằng dấu phẩy). Bot **chỉ** trả lời những chat_id trong danh sách này — nó đọc được tên và số điện thoại khách, nên đây là ranh giới bảo mật, không phải tiện ích. Thiếu `TELEGRAM_BOT_TOKEN` thì bot không khởi động, app vẫn chạy bình thường.
+Pass `--reset` to reset an existing admin's password or `--new-code` to issue a new recovery code.
 
+## Configuration
 
-## Cấu hình
+- `app/core/config.py` reads **only** `.env` (and `/run/config/env.docker` inside Docker). Shell environment variables are intentionally ignored so exported variables from other projects cannot silently override settings.
+- Leave optional keys commented out rather than assigning empty strings (`KEY=` parses as `""`, not `None`).
+- When `ENV=prod`, startup fails fast unless:
+  - `JWT_SECRET` is at least 32 characters and not a weak placeholder
+  - `COOKIE_SECURE=true` and `DEBUG=false`
+  - `ALLOWED_ORIGINS` lists explicit `https://` origins (no `*`)
+  - `SHOP_PHONE` is non-empty
 
-`app/core/config.py` **không giữ giá trị mặc định nào** — mọi thiết lập nằm ở `.env`. Thiếu một khoá bắt buộc thì app không khởi động được, kèm tên trường bị thiếu. Thêm thiết lập mới phải thêm vào cả `config.py`, `.env.example` và `.env`.
+## Production Notes
 
-## Test
+```bash
+uvicorn main:app --host 0.0.0.0 --port 8000 \
+  --proxy-headers --forwarded-allow-ips "127.0.0.1,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16"
+```
+
+**Run strictly 1 worker.** Do not pass `--workers N`, switch to `gunicorn -w N`, or scale the container to multiple replicas. The Telegram bot uses `getUpdates` long polling, and Telegram permits only one active poller per bot token — multiple processes will contend and trigger continuous `409 Conflict` errors. If horizontal scaling is ever required, extract the Telegram poller into a separate process and gate web-lifespan polling with a feature flag.
+
+### Telegram Admin Bot (Optional)
+
+1. Create a bot via [@BotFather](https://t.me/BotFather) and set `TELEGRAM_BOT_TOKEN` in `.env`.
+2. Send any message to the bot, then open:
+   ```
+   https://api.telegram.org/bot<TOKEN>/getUpdates
+   ```
+3. Copy `result[0].message.chat.id` into `TELEGRAM_ADMIN_CHAT_IDS` (comma-separated for multiple owners).
+
+The bot **only** responds to chat IDs in `TELEGRAM_ADMIN_CHAT_IDS`. Because it can access customer names and phone numbers, this allowlist is a security boundary rather than a convenience filter. Leaving `TELEGRAM_BOT_TOKEN` unset disables the bot without affecting the rest of the app.
+
+## Testing
+
+### Backend
 
 ```bash
 docker compose up -d mongo
-pytest -v
+pytest
 ```
 
-Cần MongoDB chạy ở `localhost:27017`. Test dùng database riêng `chatbot_test_db` và tự dọn sau mỗi test.
+Requires MongoDB on `localhost:27017` (`rs0` replica set). Tests use an isolated `chatbot_test_db` database and clean up after each test. Live LLM tests (`-m llm`) are excluded by default in `pyproject.toml`, so running `pytest` makes zero billable LLM API calls.
+
+### Frontend
+
+```bash
+cd frontend
+npm test
+npm run lint
+npm run build
+```
+
+## License
+
+[MIT](LICENSE)
