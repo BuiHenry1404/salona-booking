@@ -6,12 +6,16 @@ monkeypatch `settings.mongo_db_name` (và `mongo_uri`) sang DB test trước.
 import io
 
 import pytest
+from pymongo import MongoClient
+from pymongo.errors import AutoReconnect
 
 from app.core.config import settings
 from app.core.errors import AppError, NotFoundError, PhoneTakenError
 from app.core.phone import InvalidPhoneError
 from app.core.security import verify_password
 from app.repositories.known_device import KnownDeviceRepository
+from app.repositories.refresh_token import RefreshTokenRepository
+from app.repositories.user import UserRepository
 from app.services.auth import AuthService
 from scripts import create_admin, seed_dev_users
 from tests.conftest import TEST_DB_NAME, TEST_MONGO_URI
@@ -158,6 +162,72 @@ def test_main_refuses_an_unusable_password(
     assert rc == 1
     assert captured.err.strip() == message
     assert captured.out == ""
+
+
+NEW_PASSWORD = "matkhau-moi-4567"
+
+
+@pytest.fixture
+def run(on_test_db, monkeypatch):
+    def _run(*args, password=NEW_PASSWORD):
+        monkeypatch.setattr("sys.stdin", io.StringIO(password + "\n"))
+        return create_admin.main([*args, "--password-stdin"])
+    return _run
+
+
+@pytest.fixture
+def seeded_admin(run, capsys):
+    assert run("--phone", ADMIN_PHONE, "--name", "Chủ tiệm", password=PASSWORD) == 0
+    capsys.readouterr()
+
+
+@pytest.mark.parametrize("command", ["--reset", "--new-code"])
+@pytest.mark.parametrize("phone, rc, err", [
+    ("090 123 4567", 0, ""),
+    ("+84 901 234 567", 0, ""),
+    ("123", 1, "Không tìm thấy tài khoản với số này"),
+])
+def test_reset_and_new_code_accept_every_phone_format(
+    run, seeded_admin, capsys, command, phone, rc, err
+):
+    assert run("--phone", phone, command) == rc
+    captured = capsys.readouterr()
+    assert captured.err.strip() == err
+    assert captured.out.startswith("Mã khôi phục: ") is (rc == 0)
+
+
+def test_reset_that_fails_midway_tells_the_operator_to_run_it_again(
+    run, seeded_admin, monkeypatch, capsys
+):
+    async def mongo_down(self, user_id):
+        raise AutoReconnect(f"mất kết nối khi ghi {NEW_PASSWORD}")
+
+    with monkeypatch.context() as broken:
+        broken.setattr(RefreshTokenRepository, "delete_for_user", mongo_down)
+        rc = run("--phone", ADMIN_PHONE, "--reset")
+
+    captured = capsys.readouterr()
+    assert rc == 1
+    assert captured.out == ""
+    assert captured.err == (
+        "Dạ đặt lại mật khẩu bị lỗi giữa chừng (AutoReconnect). Mật khẩu có thể đã "
+        "đổi rồi, anh chị chạy lại đúng lệnh vừa rồi giúp em ạ.\n"
+    )
+    with MongoClient(TEST_MONGO_URI) as client:
+        admin = client[TEST_DB_NAME]["users"].find_one({"phone": ADMIN_PHONE})
+    assert verify_password(NEW_PASSWORD, admin["hashed_password"])
+
+    assert run("--phone", ADMIN_PHONE, "--reset") == 0
+    assert capsys.readouterr().out.startswith("Mã khôi phục: ")
+
+
+def test_unexpected_error_outside_reset_is_not_swallowed(run, seeded_admin, monkeypatch):
+    async def mongo_down(self, user_id, code_hash):
+        raise AutoReconnect("mất kết nối")
+
+    monkeypatch.setattr(UserRepository, "set_recovery_code", mongo_down)
+    with pytest.raises(AutoReconnect):
+        run("--phone", ADMIN_PHONE, "--new-code")
 
 
 def test_main_rejects_reset_and_new_code_together(on_test_db):

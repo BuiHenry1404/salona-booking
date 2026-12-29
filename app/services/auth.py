@@ -195,12 +195,17 @@ class AuthService:
         await self.user_repo.set_recovery_code(user_id, get_password_hash(code))
         return code
 
-    async def reset_admin_password(self, phone: str, new_password: str) -> str:
-        """Chỉ `create_admin.py --reset` gọi (qua SSH). Trả mã khôi phục mới."""
+    async def get_active_admin(self, phone: str) -> User:
+        """Chỉ cho `create_admin.py` (qua SSH): endpoint công khai không được
+        dừng sớm thế này, thời gian trả lời sẽ lộ SĐT của chủ tiệm."""
         user = await self.user_repo.get_by_phone(phone)
         if user is None or user.role != "admin" or not user.is_active:
             raise NotFoundError("Không tìm thấy tài khoản với số này")
+        return user
 
+    async def reset_admin_password(self, phone: str, new_password: str) -> str:
+        """Chỉ `create_admin.py --reset` gọi (qua SSH). Trả mã khôi phục mới."""
+        user = await self.get_active_admin(phone)
         user_id = str(user.id)
         await self._change_admin_password(user, new_password)
         await self.device_repo.delete_for_user(user_id)

@@ -19,7 +19,7 @@ from typing import Optional
 from motor.motor_asyncio import AsyncIOMotorDatabase
 
 from app.core.config import settings
-from app.core.errors import AppError, NotFoundError
+from app.core.errors import AppError
 from app.core.security import MAX_PASSWORD_LENGTH
 from app.infrastructure.database import create_mongodb_connection, ensure_indexes
 from app.services.auth import AuthService
@@ -50,14 +50,6 @@ def _check_password(password: str) -> None:
         raise UnusablePasswordError()
 
 
-async def _find_admin(db: AsyncIOMotorDatabase, phone: str):
-    svc = AuthService(db)
-    user = await svc.user_repo.get_by_phone(phone)
-    if user is None or user.role != "admin" or not user.is_active:
-        raise NotFoundError("Không tìm thấy tài khoản với số này")
-    return svc, user
-
-
 async def create_admin(
     db: AsyncIOMotorDatabase, phone: str, name: Optional[str], password: str
 ) -> str:
@@ -77,7 +69,8 @@ async def reset_admin(db: AsyncIOMotorDatabase, phone: str, password: str) -> st
 
 async def new_code(db: AsyncIOMotorDatabase, phone: str) -> str:
     """Chỉ cấp lại mã khôi phục, không đụng mật khẩu hay thiết bị quen."""
-    svc, user = await _find_admin(db, phone)
+    svc = AuthService(db)
+    user = await svc.get_active_admin(phone)
     return await svc.issue_recovery_code(str(user.id))
 
 
@@ -125,6 +118,16 @@ def main(argv: Optional[list[str]] = None) -> int:
         code = asyncio.run(_run(args))
     except AppError as err:
         print(err.message, file=sys.stderr)
+        return 1
+    except Exception as err:
+        if not args.reset:
+            raise
+        # Chỉ in tên lỗi: nội dung lỗi có thể mang theo dữ liệu đang ghi.
+        print(
+            f"Dạ đặt lại mật khẩu bị lỗi giữa chừng ({type(err).__name__}). Mật khẩu có thể đã "
+            "đổi rồi, anh chị chạy lại đúng lệnh vừa rồi giúp em ạ.",
+            file=sys.stderr,
+        )
         return 1
     print(f"Mã khôi phục: {code}. Ghi lại và cất kỹ.")
     return 0
