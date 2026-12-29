@@ -1,0 +1,123 @@
+"""Tạo tài khoản admin, đặt lại mật khẩu admin, hoặc cấp lại mã khôi phục.
+
+Chạy qua SSH trên máy chủ, không qua HTTP:
+
+    .venv/bin/python scripts/create_admin.py --phone 0901234567 --name "Chủ tiệm"
+    .venv/bin/python scripts/create_admin.py --phone 0901234567 --reset
+    .venv/bin/python scripts/create_admin.py --phone 0901234567 --new-code
+
+Không có cờ nào nhận mật khẩu trực tiếp (tránh lưu lại trong lịch sử shell):
+dùng `--password-stdin` để đọc từ stdin, hoặc bỏ cờ đó để gõ bằng `getpass`
+hai lần.
+"""
+import argparse
+import asyncio
+import getpass
+import sys
+from typing import Optional
+
+from motor.motor_asyncio import AsyncIOMotorDatabase
+
+from app.core.config import settings
+from app.core.errors import AppError, NotFoundError
+from app.infrastructure.database import create_mongodb_connection, ensure_indexes
+from app.services.auth import AuthService
+
+MIN_PASSWORD_LENGTH = 12
+
+
+class WeakPasswordError(AppError):
+    message = f"Mật khẩu phải có ít nhất {MIN_PASSWORD_LENGTH} ký tự"
+
+
+class PasswordMismatchError(AppError):
+    message = "Hai lần nhập mật khẩu không khớp"
+
+
+def _check_password_length(password: str) -> None:
+    if len(password) < MIN_PASSWORD_LENGTH:
+        raise WeakPasswordError()
+
+
+async def _find_admin(db: AsyncIOMotorDatabase, phone: str):
+    svc = AuthService(db)
+    user = await svc.user_repo.get_by_phone(phone)
+    if user is None or user.role != "admin" or not user.is_active:
+        raise NotFoundError("Không tìm thấy tài khoản với số này")
+    return svc, user
+
+
+async def create_admin(
+    db: AsyncIOMotorDatabase, phone: str, name: Optional[str], password: str
+) -> str:
+    """Tạo admin mới, trả mã khôi phục 6 số."""
+    _check_password_length(password)
+    svc = AuthService(db)
+    user = await svc.create_user(phone, password, name, role="admin")
+    return await svc.issue_recovery_code(str(user.id))
+
+
+async def reset_admin(db: AsyncIOMotorDatabase, phone: str, password: str) -> str:
+    """Đặt lại mật khẩu của admin đã có, trả mã khôi phục mới."""
+    _check_password_length(password)
+    svc = AuthService(db)
+    return await svc.reset_admin_password(phone, password)
+
+
+async def new_code(db: AsyncIOMotorDatabase, phone: str) -> str:
+    """Chỉ cấp lại mã khôi phục, không đụng mật khẩu hay thiết bị quen."""
+    svc, user = await _find_admin(db, phone)
+    return await svc.issue_recovery_code(str(user.id))
+
+
+def _build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        description="Tạo admin / đặt lại mật khẩu admin / cấp lại mã khôi phục"
+    )
+    parser.add_argument("--phone", required=True)
+    parser.add_argument("--name")
+    parser.add_argument("--password-stdin", action="store_true")
+    group = parser.add_mutually_exclusive_group()
+    group.add_argument("--reset", action="store_true")
+    group.add_argument("--new-code", action="store_true")
+    return parser
+
+
+def _read_password(password_stdin: bool) -> str:
+    if password_stdin:
+        return sys.stdin.readline().rstrip("\n")
+    first = getpass.getpass("Mật khẩu: ")
+    second = getpass.getpass("Nhập lại mật khẩu: ")
+    if first != second:
+        raise PasswordMismatchError()
+    return first
+
+
+async def _run(args: argparse.Namespace) -> str:
+    conn = await create_mongodb_connection(str(settings.mongo_uri), settings.mongo_db_name)
+    try:
+        db = conn.get_database()
+        await ensure_indexes(db)
+        if args.new_code:
+            return await new_code(db, args.phone)
+        password = _read_password(args.password_stdin)
+        if args.reset:
+            return await reset_admin(db, args.phone, password)
+        return await create_admin(db, args.phone, args.name, password)
+    finally:
+        await conn.disconnect()
+
+
+def main(argv: Optional[list[str]] = None) -> int:
+    args = _build_parser().parse_args(argv)
+    try:
+        code = asyncio.run(_run(args))
+    except AppError as err:
+        print(err.message, file=sys.stderr)
+        return 1
+    print(f"Mã khôi phục: {code}. Ghi lại và cất kỹ.")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

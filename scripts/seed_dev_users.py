@@ -6,6 +6,7 @@ Không có đăng ký tự do trong app, nên tài khoản đầu tiên phải s
 Mật khẩu ở đây là mật khẩu dev — đừng chạy script này lên database thật.
 """
 import asyncio
+import sys
 
 from app.core.config import settings
 from app.core.errors import PhoneTakenError
@@ -25,6 +26,10 @@ DEV_USERS = [
 
 
 async def main() -> None:
+    if settings.env == "prod":
+        print("Không chạy script seed dữ liệu dev trên môi trường prod", file=sys.stderr)
+        sys.exit(1)
+
     conn = await create_mongodb_connection(str(settings.mongo_uri), settings.mongo_db_name)
     db = conn.get_database()
     await ensure_indexes(db)
