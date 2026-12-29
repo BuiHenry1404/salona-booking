@@ -14,11 +14,11 @@ Chạy và dùng: [`RUNBOOK.md`](RUNBOOK.md) — có sẵn tài khoản test, c�
 
 Target production setup. Click the diagram to open it full size.
 
-- **Blue arrows**: traffic coming in from customers and the shop owner.
+- **Arrows**: blue for incoming traffic from customers and the shop owner, teal for Redis cache and fallback, purple for Azure OpenAI, and grey for MongoDB and internal calls.
 - **Web UI**: nginx delivers the React files once; the UI then runs in the browser and calls the API and chat through nginx.
 - **Booking agent**: the orchestrator talks to the customer and delegates lookups to three read-only subagents. The AI only drafts a proposal; the booking is written by code after the customer confirms it.
 - **MongoDB** is one database; the collections are grouped by their main user. The AI reads schedules and prices through the business modules and never writes bookings itself.
-- **Redis** caches data that is read often and rarely changes (services and prices, shop hours, open/busy status). If it goes down, the app reads MongoDB directly.
+- **Redis** caches data that is read often and rarely changes (services and prices, shop hours, open/busy status, each customer's long-term memory, and 12-month admin stats) and counts each customer's AI calls per hour. MongoDB stays the source of truth (with LangGraph checkpoints saved on turn exit): if Redis goes down, the app uses MongoDB directly.
 - The REST API also uses the Bookings and Shop modules directly; those arrows are left out for readability.
 - Customer chat messages are sent to Azure OpenAI.
 
