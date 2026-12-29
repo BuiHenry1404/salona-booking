@@ -1,18 +1,19 @@
-from contextlib import asynccontextmanager
 import asyncio
+from contextlib import asynccontextmanager
+
+import structlog
 from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, ORJSONResponse
 from fastapi.staticfiles import StaticFiles
 from pymongo.errors import PyMongoError
-import structlog
 
-from app.core.config import settings
+from app.api.v1.routers import api_router
+from app.core.config import Settings, settings
 from app.core.errors import AppError
 from app.core.logging import configure_logging
-from app.api.v1.routers import api_router
-from app.realtime.socketio_service import SocketIOService
 from app.infrastructure.database import create_mongodb_connection
+from app.realtime.socketio_service import SocketIOService
 
 # Configure structured logging
 configure_logging()
@@ -23,14 +24,14 @@ logger = structlog.get_logger(__name__)
 async def lifespan(app: FastAPI):
     """Application lifespan manager."""
     logger.info("Starting up application", app_name=settings.app_name, env=settings.env)
-    
+
     # Initialize database connection
     try:
         mongo_db = await create_mongodb_connection(
-            uri=str(settings.mongo_uri), 
+            uri=str(settings.mongo_uri),
             db_name=settings.mongo_db_name
         )
-        
+
         # Store database instances in app state for dependency injection
         app.state.mongo_db = mongo_db
         app.state.mongo = mongo_db.get_client()
@@ -129,7 +130,8 @@ async def lifespan(app: FastAPI):
     # Kênh Telegram của chỗ tỏa tin — chỉ đăng ký khi có token. Thiếu token thì
     # app chạy bình thường, không bot, không kênh Telegram rác. Phải đăng ký
     # TRƯỚC start_bot để bot đổi bận/rảnh có kênh để tỏa tin.
-    from app.telegram.client import TelegramClient, is_configured as telegram_is_configured
+    from app.telegram.client import TelegramClient
+    from app.telegram.client import is_configured as telegram_is_configured
     from app.telegram.notify import TelegramNotifier
     if telegram_is_configured():
         notifications.register(TelegramNotifier(TelegramClient(), app.state.db))
@@ -143,10 +145,10 @@ async def lifespan(app: FastAPI):
     app.state.telegram_task = start_bot(app.state.db)
 
     yield
-    
+
     # Shutdown
     logger.info("Shutting down application")
-    
+
     # Dừng bot Telegram trước khi đóng các kênh tỏa tin
     if getattr(app.state, 'telegram_task', None):
         app.state.telegram_task.cancel()
@@ -188,137 +190,149 @@ async def lifespan(app: FastAPI):
         logger.info("Database connections closed")
 
 
-# Create FastAPI application
-app = FastAPI(
-    title="Chatbot API",
-    description="A FastAPI template for managing chatbot tasks and conversations with MongoDB and real-time Socket.IO chat",
-    version="1.0.0",
-    lifespan=lifespan,
-    default_response_class=ORJSONResponse,
-    docs_url="/docs" if settings.env != "prod" else None,
-    redoc_url="/redoc" if settings.env != "prod" else None,
-)
+def create_app(cfg: Settings = settings) -> FastAPI:
+    """Dựng app. Ở production: tắt `/docs`, `/redoc`, `/openapi.json`, `/static`
+    và `/socket-info` — không lộ nội bộ cho người lạ dò (spec mục 3)."""
+    is_prod = cfg.env == "prod"
 
-# Add CORS middleware
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=settings.allowed_origins,
-    allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
-)
-
-
-@app.exception_handler(AppError)
-async def app_error_handler(request: Request, exc: AppError):
-    """Người dùng không bao giờ thấy lỗi kỹ thuật — mọi lỗi thành một câu tiếng Việt."""
-    return JSONResponse(status_code=exc.status_code, content={"detail": exc.message})
-
-
-@app.exception_handler(PyMongoError)
-async def mongo_error_handler(request: Request, exc: PyMongoError):
-    """Mongo chết → 503 kèm SĐT tiệm. Traceback chỉ vào log, không ra màn hình.
-
-    `PyMongoError` là lớp cha của `ServerSelectionTimeoutError`, `AutoReconnect`
-    và `NetworkTimeout` — bắt lớp cha để không phải liệt kê thiếu.
-
-    Cạm bẫy: `DuplicateKeyError` cũng là lớp con của `PyMongoError`. Repository
-    đã bắt nó và đổi thành `SlotTakenError`, nên trùng giờ vẫn ra 409. Chỗ ghi
-    Mongo mới nào quên bắt sẽ khiến khách thấy "máy của tiệm đang trục trặc" trong
-    khi thật ra chỉ là trùng giờ.
-    """
-    logger.exception("mongo_unavailable", path=request.url.path)
-    # Xưng "em", gọi khách "anh chị" (không đoán tuổi/giới). Thiếu SĐT trong .env
-    # thì không ghép chữ "tiệm" làm số điện thoại.
-    if settings.shop_phone:
-        detail = (
-            "Dạ máy của tiệm đang trục trặc ạ. "
-            f"Anh chị gọi giúp em số {settings.shop_phone} nhé."
-        )
-    else:
-        detail = "Dạ máy của tiệm đang trục trặc ạ. Anh chị gọi điện cho tiệm giúp em nhé."
-    return JSONResponse(
-        status_code=503,
-        content={
-            "detail": detail,
-            "shop_phone": settings.shop_phone,
-        },
+    app = FastAPI(
+        title="Chatbot API",
+        description="A FastAPI template for managing chatbot tasks and conversations with MongoDB and real-time Socket.IO chat",
+        version="1.0.0",
+        lifespan=lifespan,
+        default_response_class=ORJSONResponse,
+        docs_url=None if is_prod else "/docs",
+        redoc_url=None if is_prod else "/redoc",
+        openapi_url=None if is_prod else "/openapi.json",
     )
 
-
-# Request logging middleware
-@app.middleware("http")
-async def log_requests(request: Request, call_next):
-    """Log all requests."""
-    logger.info(
-        "Request received",
-        method=request.method,
-        url=str(request.url),
-        client_ip=request.client.host if request.client else None
+    # Add CORS middleware
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=cfg.allowed_origins,
+        allow_credentials=True,
+        allow_methods=["*"],
+        allow_headers=["*"],
     )
-    
-    response = await call_next(request)
-    
-    logger.info(
-        "Request completed",
-        method=request.method,
-        url=str(request.url),
-        status_code=response.status_code
-    )
-    
-    return response
 
+    @app.exception_handler(AppError)
+    async def app_error_handler(request: Request, exc: AppError):
+        """Người dùng không bao giờ thấy lỗi kỹ thuật — mọi lỗi thành một câu tiếng Việt."""
+        return JSONResponse(status_code=exc.status_code, content={"detail": exc.message})
 
-# Include routers
-app.include_router(api_router, prefix="/api/v1")
+    @app.exception_handler(PyMongoError)
+    async def mongo_error_handler(request: Request, exc: PyMongoError):
+        """Mongo chết → 503 kèm SĐT tiệm. Traceback chỉ vào log, không ra màn hình.
 
-# Mount static files for the test client
-app.mount("/static", StaticFiles(directory="static"), name="static")
+        `PyMongoError` là lớp cha của `ServerSelectionTimeoutError`, `AutoReconnect`
+        và `NetworkTimeout` — bắt lớp cha để không phải liệt kê thiếu.
 
-
-@app.get("/", tags=["root"])
-async def root():
-    """Root endpoint."""
-    return {
-        "message": "Welcome to Chatbot API with Real-time Chat",
-        "version": "1.0.0",
-        "docs": "/docs",
-        "health": "/api/v1/health",
-        "socketio": "/socket.io",
-        "test_client": "/static/socketio_test.html"
-    }
-
-
-# Add Socket.IO info endpoint
-@app.get("/socket-info", tags=["socketio"])
-async def socket_info():
-    """Get Socket.IO connection information."""
-    return {
-        "socket_url": "/socket.io",
-        "test_client": "/static/socketio_test.html",
-        "events": {
-            "client_to_server": {
-                "chat": "Send a chat message",
-                "join_conversation": "Join a specific conversation room",
-                "leave_conversation": "Leave a conversation room"
+        Cạm bẫy: `DuplicateKeyError` cũng là lớp con của `PyMongoError`. Repository
+        đã bắt nó và đổi thành `SlotTakenError`, nên trùng giờ vẫn ra 409. Chỗ ghi
+        Mongo mới nào quên bắt sẽ khiến khách thấy "máy của tiệm đang trục trặc" trong
+        khi thật ra chỉ là trùng giờ.
+        """
+        logger.exception("mongo_unavailable", path=request.url.path)
+        # Xưng "em", gọi khách "anh chị" (không đoán tuổi/giới). Thiếu SĐT trong .env
+        # thì không ghép chữ "tiệm" làm số điện thoại.
+        if cfg.shop_phone:
+            detail = (
+                "Dạ máy của tiệm đang trục trặc ạ. "
+                f"Anh chị gọi giúp em số {cfg.shop_phone} nhé."
+            )
+        else:
+            detail = "Dạ máy của tiệm đang trục trặc ạ. Anh chị gọi điện cho tiệm giúp em nhé."
+        return JSONResponse(
+            status_code=503,
+            content={
+                "detail": detail,
+                "shop_phone": cfg.shop_phone,
             },
-            "server_to_client": {
-                "connected": "Connection established successfully",
-                "conversation": "Chat response received",
-                "error": "Error occurred",
-                "joined_conversation": "Successfully joined conversation",
-                "left_conversation": "Successfully left conversation"
+        )
+
+    # Request logging middleware
+    @app.middleware("http")
+    async def log_requests(request: Request, call_next):
+        """Log all requests."""
+        logger.info(
+            "Request received",
+            method=request.method,
+            url=str(request.url),
+            client_ip=request.client.host if request.client else None
+        )
+
+        response = await call_next(request)
+
+        logger.info(
+            "Request completed",
+            method=request.method,
+            url=str(request.url),
+            status_code=response.status_code
+        )
+
+        return response
+
+    # Include routers
+    app.include_router(api_router, prefix="/api/v1")
+
+    # Mount static files for the test client — không có ở production
+    if not is_prod:
+        app.mount("/static", StaticFiles(directory="static"), name="static")
+
+    @app.get("/", tags=["root"])
+    async def root():
+        """Root endpoint."""
+        if is_prod:
+            return {
+                "message": "Welcome to Chatbot API with Real-time Chat",
+                "version": "1.0.0",
+                "health": "/api/v1/health",
             }
-        },
-        "authentication": "Include JWT token in auth object during connection",
-        "example_connection": {
-            "auth": {"token": "your_jwt_token_here"},
-            "events": {
-                "chat": {"message": "Hello!", "conversation_id": "optional"},
-                "join_conversation": {"conversation_id": "conversation_id_here"}
-            }
+        return {
+            "message": "Welcome to Chatbot API with Real-time Chat",
+            "version": "1.0.0",
+            "docs": "/docs",
+            "health": "/api/v1/health",
+            "socketio": "/socket.io",
+            "test_client": "/static/socketio_test.html"
         }
-    }
+
+    # Add Socket.IO info endpoint — không có ở production
+    if not is_prod:
+        @app.get("/socket-info", tags=["socketio"])
+        async def socket_info():
+            """Get Socket.IO connection information."""
+            return {
+                "socket_url": "/socket.io",
+                "test_client": "/static/socketio_test.html",
+                "events": {
+                    "client_to_server": {
+                        "chat": "Send a chat message",
+                        "join_conversation": "Join a specific conversation room",
+                        "leave_conversation": "Leave a conversation room"
+                    },
+                    "server_to_client": {
+                        "connected": "Connection established successfully",
+                        "conversation": "Chat response received",
+                        "error": "Error occurred",
+                        "joined_conversation": "Successfully joined conversation",
+                        "left_conversation": "Successfully left conversation"
+                    }
+                },
+                "authentication": "Include JWT token in auth object during connection",
+                "example_connection": {
+                    "auth": {"token": "your_jwt_token_here"},
+                    "events": {
+                        "chat": {"message": "Hello!", "conversation_id": "optional"},
+                        "join_conversation": {"conversation_id": "conversation_id_here"}
+                    }
+                }
+            }
+
+    return app
+
+
+app = create_app()
 
 
 if __name__ == "__main__":
@@ -329,4 +343,4 @@ if __name__ == "__main__":
         port=8000,
         reload=settings.debug,
         log_level=settings.log_level.lower()
-    ) 
+    )
