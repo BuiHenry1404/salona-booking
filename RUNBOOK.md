@@ -400,3 +400,36 @@ tạo câu trả lời. Với timeout hay lỗi model, xem `orchestrator_timeout
   khi mật khẩu của user đổi, kể cả token đã phát trước bản vá. Lần deploy
   này, ai từng đổi mật khẩu trước đó sẽ phải đăng nhập lại một lần (access
   token hiện có vẫn sống tới khi hết hạn như cũ, chỉ `/auth/refresh` bị chặn).
+
+- **Tạo admin ở prod:** qua SSH, không qua HTTP:
+
+  ```bash
+  .venv/bin/python scripts/create_admin.py --phone 0901234567 --name "Chủ tiệm"
+  ```
+
+  Không có cờ nào nhận mật khẩu trực tiếp — gõ bằng `getpass` hai lần, hoặc
+  dùng `--password-stdin`. Tạo xong lệnh in ra **mã khôi phục 6 số**: đưa
+  trực tiếp cho chủ tiệm, không gửi qua kênh có thể bị đọc lại (chat lưu
+  lịch sử, email), vì đây là cách duy nhất mở khoá quên mật khẩu admin.
+
+  - `--reset` (admin **đã có**, quên mật khẩu hoặc nghi lộ): đặt mật khẩu
+    mới, thu hồi toàn bộ refresh token, xoá hết thiết bị quen, in mã khôi
+    phục mới. Dùng khi phải coi phiên và máy quen cũ là không còn tin được.
+  - `--new-code` (chỉ mã khôi phục bị dùng hết hoặc bị người lạ cố tình
+    khoá — mục 1b/1d): cấp mã mới, **không** đổi mật khẩu, không đá phiên
+    đang đăng nhập, không đụng thiết bị quen. Dùng khi chỉ cần mở khoá mã,
+    không có dấu hiệu mật khẩu bị lộ.
+
+  Nếu `--reset` dừng giữa chừng kèm lỗi (mất kết nối Mongo, Ctrl-C...), cứ
+  chạy lại y nguyên lệnh: mã khôi phục **cũ** vẫn còn dùng được cho tới khi
+  lệnh in ra mã **mới**, nên không có khoảng hở admin bị khoá hẳn.
+
+  **Admin tạo trước đợt vá này** (và admin tạo qua `POST /auth/users`) chưa
+  có mã khôi phục nào — phải chạy `--new-code` cho từng admin đó trước khi
+  dựa vào tính năng quên mật khẩu, nếu không sẽ không có cách tự phục hồi.
+
+- **Cấp mật khẩu mới cho khách quên mật khẩu:** màn hình Khách hàng (admin),
+  nút "Cấp mật khẩu mới" trên thẻ đúng khách. Luật bắt buộc trước khi đọc
+  mật khẩu: **gọi lại đúng số điện thoại đã đăng ký của khách đó rồi mới
+  đọc** — không đọc qua tin nhắn, không đọc cho người gọi tới xưng tên mà
+  chưa xác minh số. Mật khẩu mới chỉ hiện một lần trên màn hình lúc cấp.

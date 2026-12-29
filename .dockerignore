@@ -40,3 +40,18 @@ docs/
 # Compose không dùng trong image
 docker-compose*.yml
 Dockerfile
+
+# Không cần để chạy app: frontend build riêng, evals, công cụ agent nội bộ
+frontend/
+evals/
+tools/
+.agentbox/
+.claude/
+.gemini/
+.playwright-mcp/
+.superpowers/
+.agents/
+.codex/
+*.rar
+*.tar.gz
+*.gz

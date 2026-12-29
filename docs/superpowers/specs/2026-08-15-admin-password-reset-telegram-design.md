@@ -1,6 +1,6 @@
 # Đặt lại mật khẩu admin qua Telegram
 
-**Trạng thái: phần rate limit đăng nhập ĐÃ LÀM (2026-08-15). Phần còn lại hoãn tới sau Plan 3** — xem mục "Khi nào làm" ở cuối.
+**Trạng thái: Không làm — thay bằng `2026-12-13-prod-security-hardening-design.md`.**
 
 ## Vì sao làm
 
