@@ -47,6 +47,24 @@ Năm tình huống spec ngầm đòi hỏi, dễ cắn người dùng thật nh�
 
 ---
 
+### Task 0: Đổi `python-jose` sang `PyJWT` (thêm 2026-12-29)
+
+Chủ dự án chốt 2026-12-29, **làm đầu tiên**. `python-jose` 3.3.0 dính CVE-2024-33663 và CVE-2024-33664; Salona chỉ dùng HS256 và cố định kiểu ký nên khó bị khai thác, nhưng đây là phần giữ cửa đăng nhập. Làm trước Task 9 vì mốc hết hạn thay đổi: jose từ chối khi `now > exp`, PyJWT từ chối khi `now >= exp`.
+
+**Files:**
+- Modify: `app/core/security.py`, `requirements.txt`, `pyproject.toml`, `uv.lock`
+- Test: `tests/test_access_token.py` (mới)
+
+**Interfaces:**
+- Produces: `create_access_token`, `create_access_token_for`, `verify_token` giữ nguyên chữ ký; token sai mọi kiểu đều ném `HTTPException` 401.
+
+- [x] **Step 1: Viết test đỏ:** token do jose 3.3.0 ký vẫn đọc được; `sub` là chuỗi; hết hạn đúng giây `exp`; token hỏng, sai chữ ký, không phải chuỗi, `alg` `HS512` hoặc `none` → 401; không file khai báo thư viện nào còn `jose`.
+- [x] **Step 2: Cài đặt.** `PyJWT==2.15.1` ở `requirements.txt`, `>=2.15.1` ở `pyproject.toml`, `uv lock`. Không cần extra `crypto`: HS256 không dùng `cryptography`.
+- [x] **Step 3: Chạy** test đăng nhập, rồi toàn bộ test backend.
+- [x] **Step 4: Commit** `fix(auth): replace python-jose with PyJWT`
+
+---
+
 ### Task 1: Chủ tiệm cấp mật khẩu cho khách, xoá đường công khai (backend)
 
 Spec: mục 1 (đoạn đầu), 1c phần Backend.
@@ -356,7 +374,7 @@ Spec: mục 2.
 **Interfaces:**
 - Produces: `SocketSession(user_id: str, token_version: int, exp: int)` (frozen dataclass); `SocketIOService.sid_to_session: Dict[str, SocketSession]` thay `sid_to_user`; `_authenticate(auth) -> Optional[tuple[User, SocketSession]]`; `_get_session_user(sid) -> Optional[User]`; `_drop_invalid_sessions() -> None`; helper test `session_for(user, *, exp: int | None = None) -> SocketSession` (mặc định `exp` = giờ hiện tại + 3600).
 
-- [ ] **Step 1: Viết test đỏ:** `_authenticate` từ chối `tv` cũ, token thiếu `exp`, user bị khoá; mỗi event trong `open_thread` / `send_message` / `confirm_proposal` × mỗi lý do trong {hết `exp`, `token_version` tăng, `is_active=False`} → `sio.disconnect(sid)` đúng một lần, sid biến khỏi `sid_to_session`, `run_turn` không chạy, không emit gì, `open_thread` trả `{"error": "unauthorized"}`; `now == exp` vẫn hợp lệ, `now == exp + 1` thì không; `emit_to_admins`: socket admin mang `token_version` cũ bị ngắt **trước** khi emit, socket hợp lệ không bị; `disconnect` ném lỗi cho một sid → các sid khác vẫn được kiểm và event vẫn được phát; `broadcast` không ngắt ai.
+- [ ] **Step 1: Viết test đỏ:** `_authenticate` từ chối `tv` cũ, token thiếu `exp`, user bị khoá; mỗi event trong `open_thread` / `send_message` / `confirm_proposal` × mỗi lý do trong {hết `exp`, `token_version` tăng, `is_active=False`} → `sio.disconnect(sid)` đúng một lần, sid biến khỏi `sid_to_session`, `run_turn` không chạy, không emit gì, `open_thread` trả `{"error": "unauthorized"}`; `now == exp - 1` vẫn hợp lệ, `now == exp` thì không (cùng mốc với PyJWT, Task 0); `emit_to_admins`: socket admin mang `token_version` cũ bị ngắt **trước** khi emit, socket hợp lệ không bị; `disconnect` ném lỗi cho một sid → các sid khác vẫn được kiểm và event vẫn được phát; `broadcast` không ngắt ai.
 - [ ] **Step 2: Chạy, thấy đỏ:** `.venv/bin/python -m pytest tests/test_socketio_session.py -q`
 - [ ] **Step 3: Cài đặt.** `_drop_invalid_sessions` duyệt bản chụp `list(self.sid_to_session)`; lỗi `disconnect` thì log và đi tiếp. Lỗi Mongo khi kiểm thì để nổi lên: không phát SĐT khách khi chưa kiểm được phiên.
 - [ ] **Step 4: Chuyển test cũ** sang `session_for(user)`; `Recorder` thêm `async def disconnect(self, sid)` ghi vào `self.disconnected`.
@@ -441,6 +459,6 @@ Spec: mục 4 phần còn lại, "Ràng buộc nghiệm thu".
 
 ## Ngoài phạm vi
 
-nginx, `docker-compose.prod.yml`, HTTPS, sao lưu Mongo, CI, nâng `python-jose` / `python-multipart`. Xong plan này **chưa đủ để lên prod**; gói hạ tầng là bước kế tiếp.
+nginx, `docker-compose.prod.yml`, HTTPS, sao lưu Mongo, CI, nâng `python-multipart`. Xong plan này **chưa đủ để lên prod**; gói hạ tầng là bước kế tiếp.
 
 Nhớ danh mục dịch vụ trong Redis cũng làm sau plan này: [plan riêng](2026-12-28-redis-service-cache.md).

@@ -94,7 +94,7 @@ hết hạn.
 
 - [ ] **CI** — chưa có `.github/` nào. Chạy pytest + `npm test` + `npm run build`
       + `pip-audit` mỗi lần push
-- [ ] **DEP-01** — `python-jose` đã bỏ hoang và có CVE → thay bằng `PyJWT`; nâng
+- [ ] **DEP-01** — ~~thay `python-jose` bằng `PyJWT`~~ (xong 2026-12-29); còn lại: nâng
       FastAPI/uvicorn/httpx theo minor
 - [ ] **Throttle toàn cục theo IP** — để nginx làm, tốt hơn tầng ứng dụng. Nếu
       làm ở app thì đọc kỹ 4 điều kiện trong `CONTEXT.md` (đặc biệt:

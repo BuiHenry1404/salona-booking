@@ -191,7 +191,7 @@ class SocketSession:
 
 - **`_authenticate(auth)`** trả `(user, session)` hoặc `None`. Từ chối khi: thiếu token, token sai/hết hạn, thiếu `sub`, thiếu `exp`, user không tồn tại, `is_active` false, hoặc `payload.get("tv", 0) != user.token_version` (cùng luật với `app/api/deps.py::get_current_user`).
 - **`connect`** lưu session theo `sid`; **`disconnect`** xoá.
-- **`_get_session_user(sid) -> Optional[User]`**: không có session, đã quá `exp` (so cùng kiểu với python-jose: theo giây nguyên, hết hạn khi `now > exp` — lệch một giây so với jose thì socket bị ngắt rồi nối lại bằng chính token cũ trong giây đó), user không tồn tại, `is_active` false, hoặc `user.token_version != session.token_version` → trả `None`. Ngược lại trả `user`.
+- **`_get_session_user(sid) -> Optional[User]`**: không có session, đã quá `exp` (so cùng kiểu với PyJWT: hết hạn khi `now >= exp` — lệch với PyJWT thì socket bị ngắt rồi nối lại bằng chính token cũ trong giây đó; *sửa 2026-12-29 khi bỏ python-jose*), user không tồn tại, `is_active` false, hoặc `user.token_version != session.token_version` → trả `None`. Ngược lại trả `user`.
 - Cả ba event gọi helper này trước mọi việc khác. Khi `None`:
   - `open_thread` trả `{"error": "unauthorized"}`
   - `send_message` / `confirm_proposal` **không emit gì**, chỉ ngắt. Lý do: `useAgentStream.ts` xoá tin đang chờ khi nhận `error`, còn nếu chỉ bị ngắt thì nó tự gửi lại đúng tin đó sau khi nối lại. (Khác yêu cầu gốc; chủ dự án đã đồng ý.)

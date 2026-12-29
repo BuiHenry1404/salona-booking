@@ -1,8 +1,10 @@
 from datetime import timedelta
 from typing import Any, Optional
-from jose import JWTError, jwt
-from passlib.context import CryptContext
+
+import jwt
 from fastapi import HTTPException, status
+from passlib.context import CryptContext
+
 from app.core.clock import now_utc
 from app.core.config import settings
 
@@ -16,11 +18,11 @@ def create_access_token(data: dict[str, Any], expires_delta: Optional[timedelta]
         expire = now_utc() + expires_delta
     else:
         expire = now_utc() + timedelta(minutes=settings.jwt_expire_minutes)
-    
+
     to_encode.update({"exp": expire})
     encoded_jwt = jwt.encode(
-        to_encode, 
-        settings.jwt_secret.get_secret_value(), 
+        to_encode,
+        settings.jwt_secret.get_secret_value(),
         algorithm=settings.jwt_algorithm
     )
     return encoded_jwt
@@ -41,12 +43,12 @@ def verify_token(token: str) -> dict[str, Any]:
     """Verify and decode JWT token."""
     try:
         payload = jwt.decode(
-            token, 
-            settings.jwt_secret.get_secret_value(), 
+            token,
+            settings.jwt_secret.get_secret_value(),
             algorithms=[settings.jwt_algorithm]
         )
         return payload
-    except JWTError:
+    except jwt.PyJWTError:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Could not validate credentials",
