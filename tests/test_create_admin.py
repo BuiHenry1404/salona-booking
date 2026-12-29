@@ -84,22 +84,29 @@ async def test_new_code_unlocks_without_touching_password_version_or_devices(tes
     user = await svc.user_repo.get_by_phone(ADMIN_PHONE)
 
     device_repo = KnownDeviceRepository(test_db)
-    await device_repo.create_device(str(user.id), "somehash", user.created_at)
+    device = await device_repo.create_device(str(user.id), "somehash", user.created_at)
+    await test_db["known_devices"].update_one(
+        {"_id": device.id}, {"$set": {"attempts": 4}}
+    )
     await test_db["users"].update_one(
         {"_id": user.id}, {"$set": {"recovery_code_attempts": 3}}
     )
 
     before = await svc.user_repo.get_by_id(str(user.id))
     devices_before = await test_db["known_devices"].count_documents({"user_id": str(user.id)})
+    device_before = await test_db["known_devices"].find_one({"_id": device.id})
 
     new = await create_admin.new_code(test_db, ADMIN_PHONE)
 
     after = await svc.user_repo.get_by_id(str(user.id))
     devices_after = await test_db["known_devices"].count_documents({"user_id": str(user.id)})
+    device_after = await test_db["known_devices"].find_one({"_id": device.id})
 
     assert after.hashed_password == before.hashed_password
     assert after.token_version == before.token_version
     assert devices_after == devices_before
+    assert device_after == device_before
+    assert device_after["attempts"] == 4
     assert after.recovery_code_attempts == 0
     assert verify_password(new, after.recovery_code_hash)
     assert not verify_password(new, before.recovery_code_hash or "")
@@ -228,6 +235,58 @@ def test_unexpected_error_outside_reset_is_not_swallowed(run, seeded_admin, monk
     monkeypatch.setattr(UserRepository, "set_recovery_code", mongo_down)
     with pytest.raises(AutoReconnect):
         run("--phone", ADMIN_PHONE, "--new-code")
+
+
+def test_create_that_fails_issuing_first_code_tells_operator_to_use_new_code(
+    run, monkeypatch, capsys
+):
+    async def mongo_down(self, user_id, code_hash):
+        raise AutoReconnect("mất kết nối")
+
+    monkeypatch.setattr(UserRepository, "set_recovery_code", mongo_down)
+    rc = run("--phone", ADMIN_PHONE, "--name", "Chủ tiệm", password=PASSWORD)
+
+    captured = capsys.readouterr()
+    assert rc == 1
+    assert captured.out == ""
+    assert captured.err == (
+        "Dạ tài khoản đã tạo xong nhưng cấp mã khôi phục bị lỗi (AutoReconnect). Anh "
+        "chị chạy lại đúng lệnh vừa rồi, thêm --new-code, giúp em ạ.\n"
+    )
+    with MongoClient(TEST_MONGO_URI) as client:
+        admin = client[TEST_DB_NAME]["users"].find_one({"phone": ADMIN_PHONE})
+    assert admin is not None
+    assert verify_password(PASSWORD, admin["hashed_password"])
+
+
+def test_create_that_fails_before_user_exists_does_not_claim_account_created(
+    run, monkeypatch, capsys
+):
+    async def mongo_down(self, **kwargs):
+        raise AutoReconnect("mất kết nối")
+
+    monkeypatch.setattr(UserRepository, "create_user", mongo_down)
+    with pytest.raises(AutoReconnect):
+        run("--phone", ADMIN_PHONE, "--name", "Chủ tiệm", password=PASSWORD)
+
+    assert capsys.readouterr().err == ""
+    with MongoClient(TEST_MONGO_URI) as client:
+        admin = client[TEST_DB_NAME]["users"].find_one({"phone": ADMIN_PHONE})
+    assert admin is None
+
+
+def test_password_stdin_strips_trailing_crlf_only(on_test_db, monkeypatch, capsys):
+    monkeypatch.setattr("sys.stdin", io.StringIO(f"{PASSWORD} \r\n"))
+
+    rc = create_admin.main(
+        ["--phone", ADMIN_PHONE, "--name", "Chủ tiệm", "--password-stdin"]
+    )
+
+    assert rc == 0
+    with MongoClient(TEST_MONGO_URI) as client:
+        admin = client[TEST_DB_NAME]["users"].find_one({"phone": ADMIN_PHONE})
+    assert verify_password(f"{PASSWORD} ", admin["hashed_password"])
+    capsys.readouterr()
 
 
 def test_main_rejects_reset_and_new_code_together(on_test_db):

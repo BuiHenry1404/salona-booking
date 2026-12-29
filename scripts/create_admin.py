@@ -39,6 +39,14 @@ class UnusablePasswordError(AppError):
     message = "Dạ mật khẩu có ký tự không dùng được, anh chị chọn mật khẩu khác giúp em ạ"
 
 
+class AccountCreatedButCodeFailedError(Exception):
+    """Tài khoản đã tạo xong nhưng cấp mã khôi phục đầu tiên bị lỗi."""
+
+    def __init__(self, cause_name: str) -> None:
+        self.cause_name = cause_name
+        super().__init__(cause_name)
+
+
 def _check_password(password: str) -> None:
     if len(password) < MIN_PASSWORD_LENGTH:
         raise WeakPasswordError()
@@ -57,7 +65,10 @@ async def create_admin(
     _check_password(password)
     svc = AuthService(db)
     user = await svc.create_user(phone, password, name, role="admin")
-    return await svc.issue_recovery_code(str(user.id))
+    try:
+        return await svc.issue_recovery_code(str(user.id))
+    except Exception as err:
+        raise AccountCreatedButCodeFailedError(type(err).__name__) from err
 
 
 async def reset_admin(db: AsyncIOMotorDatabase, phone: str, password: str) -> str:
@@ -89,7 +100,8 @@ def _build_parser() -> argparse.ArgumentParser:
 
 def _read_password(password_stdin: bool) -> str:
     if password_stdin:
-        return sys.stdin.readline().rstrip("\n")
+        line = sys.stdin.readline()
+        return line[:-2] if line.endswith("\r\n") else line.rstrip("\n")
     first = getpass.getpass("Mật khẩu: ")
     second = getpass.getpass("Nhập lại mật khẩu: ")
     if first != second:
@@ -116,6 +128,14 @@ def main(argv: Optional[list[str]] = None) -> int:
     args = _build_parser().parse_args(argv)
     try:
         code = asyncio.run(_run(args))
+    except AccountCreatedButCodeFailedError as err:
+        # Chỉ in tên lỗi: nội dung lỗi có thể mang theo dữ liệu đang ghi.
+        print(
+            f"Dạ tài khoản đã tạo xong nhưng cấp mã khôi phục bị lỗi ({err.cause_name}). Anh "
+            "chị chạy lại đúng lệnh vừa rồi, thêm --new-code, giúp em ạ.",
+            file=sys.stderr,
+        )
+        return 1
     except AppError as err:
         print(err.message, file=sys.stderr)
         return 1
