@@ -55,3 +55,10 @@ tools/
 *.rar
 *.tar.gz
 *.gz
+
+# Chứa credential thật (.project-auth) và cấu hình IDE — không phải thứ app chạy cần
+.genesis/
+.vscode/
+
+# Dữ liệu mock cho script seed dev (scripts/seed_services.py), app không đọc lúc chạy
+data/

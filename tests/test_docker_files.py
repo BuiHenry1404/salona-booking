@@ -41,6 +41,9 @@ def test_dockerignore_excludes_dev_only_paths():
         ".agents/",
         ".codex/",
         "tools/",
+        ".genesis/",
+        ".vscode/",
+        "data/",
     ]
     for entry in entries:
         assert entry in text, f"missing {entry} in .dockerignore"
