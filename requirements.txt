@@ -41,7 +41,7 @@ bandit==1.7.5
 pip-audit==2.6.1
 
 # Real-time
-python-socketio[asyncio]>=5.13.0
+python-socketio[asyncio]==5.13.0
 
 # Agent
 # Pinned to match bench ref A's resolved versions (docs/arch-security-review,

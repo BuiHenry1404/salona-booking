@@ -407,6 +407,14 @@ tạo câu trả lời. Với timeout hay lỗi model, xem `orchestrator_timeout
   .venv/bin/python scripts/create_admin.py --phone 0901234567 --name "Chủ tiệm"
   ```
 
+  Lệnh trên chỉ chạy được khi có `.venv` ngoài Docker. Chạy bên trong
+  container app thì dùng `docker exec` (image đã có `WORKDIR /app` và
+  `PYTHONPATH=/app`, không cần set lại):
+
+  ```bash
+  docker exec -it <app> python scripts/create_admin.py --phone 0901234567 --name "Chủ tiệm"
+  ```
+
   Không có cờ nào nhận mật khẩu trực tiếp — gõ bằng `getpass` hai lần, hoặc
   dùng `--password-stdin`. Tạo xong lệnh in ra **mã khôi phục 6 số**: đưa
   trực tiếp cho chủ tiệm, không gửi qua kênh có thể bị đọc lại (chat lưu

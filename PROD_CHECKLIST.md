@@ -70,6 +70,9 @@ sao lưu Mongo: ba việc này nằm ở Bước 1 dưới đây (1.1–1.3) và
 - [ ] Chứng chỉ Let's Encrypt, tự gia hạn
 - [ ] Proxy WebSocket cho `/socket.io/` (`Upgrade` + `Connection` header) —
       thiếu là chat chết, REST vẫn chạy nên rất dễ bỏ sót
+- [ ] **Bắt buộc `proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;`**
+      — app đọc IP khách từ header này (qua `--forwarded-allow-ips` của
+      uvicorn, mục 1.1); thiếu dòng này thì hạn mức đăng nhập theo IP tính sai
 - [ ] Kiểm nút micro hoạt động sau khi có HTTPS
 
 ### 1.3 Sao lưu Mongo
