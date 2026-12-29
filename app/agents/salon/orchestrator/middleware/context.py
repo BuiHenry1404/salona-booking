@@ -27,6 +27,7 @@ from app.agents.salon.shared.artifacts import (
     recent_artifacts,
 )
 from app.agents.salon.shared.context import (
+    MAX_UPCOMING,
     UNTRUSTED_LABEL,
     SnapshotHolder,
     TurnSnapshot,
@@ -168,6 +169,20 @@ def _render_queued_line(snapshot: TurnSnapshot, next_requests: Sequence[dict]) -
     )
 
 
+def _confirmed_bookings_line(snapshot: TurnSnapshot) -> str:
+    """Lịch khách đã duyệt. Thiếu dòng này thì model trả lời "chưa có lịch nào" ngay
+    sau khi khách đặt xong: prompt chỉ cho dựa vào khối này, không dựa vào Zone B."""
+    if not snapshot.upcoming:
+        return "NONE"
+    line = "; ".join(
+        f"{appt.at.spoken} — {', '.join(appt.service_names) or 'unspecified'}"
+        for appt in snapshot.upcoming
+    )
+    if len(snapshot.upcoming) >= MAX_UPCOMING:
+        line += " (nearest ones only, there may be more: list bookings before counting)"
+    return line
+
+
 def _render_verified_db_state(
     snapshot: TurnSnapshot,
     *,
@@ -210,6 +225,8 @@ def _render_verified_db_state(
     return "\n".join([
         "- Approved action this turn: NONE — NOTHING is booked, moved, or cancelled yet; "
         "customer MUST tap a confirmation button.",
+        "- CONFIRMED BOOKINGS (customer already approved, done): "
+        f"{_confirmed_bookings_line(snapshot)}",
         f"- PENDING PROPOSAL ONLY (NOT DONE YET): {card_line}",
         f"- QUEUED PROPOSAL (NOT SCHEDULED YET): {queue_line}",
         f"- Unavailable slots (NEVER claim free): {unavail_line}",

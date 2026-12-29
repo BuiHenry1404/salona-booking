@@ -1244,3 +1244,48 @@ async def test_context_middleware_rechecks_wall_clock_expiry_mid_turn(test_db, m
     db_state = captured[0].content.split("<verified_db_state>", 1)[1].split("</verified_db_state>", 1)[0]
     assert "PENDING PROPOSAL ONLY (NOT DONE YET): NONE" in db_state
     assert "QUEUED PROPOSAL (NOT SCHEDULED YET): NONE" in db_state
+
+
+async def test_verified_state_lists_confirmed_bookings_apart_from_pending(test_db):
+    """Khách vừa đặt xong hỏi lại: lịch phải nằm trong khối model được phép dựa vào."""
+    from app.core.vi_format import format_vi_datetime
+    from app.services.appointment import AppointmentService
+    from tests.salon.subagents import seed_services
+
+    await default_hours(test_db)
+    ids = await seed_services(test_db)
+    user = await a_user(test_db)
+    asked_at = now_utc()
+
+    async def confirmed_line() -> str:
+        snapshot = await SnapshotHolder(
+            test_db, user, asked_at=asked_at, thread_id=THREAD_ID, turn_id="t-confirmed",
+        ).current()
+        content = context_module.build_orchestrator_context(
+            snapshot, messages=[], turn_id="t-confirmed", asked_at=asked_at, now=asked_at,
+            memory_text=None,
+        )
+        zone_a = content.split("<internal_tool_inputs>", 1)[0]
+        assert all(raw_id not in zone_a for raw_id in ids.values())
+        db_state = zone_a.split("<verified_db_state>", 1)[1].split("</verified_db_state>", 1)[0]
+        assert "- PENDING PROPOSAL ONLY (NOT DONE YET): NONE" in db_state
+        return next(line for line in db_state.splitlines() if line.startswith("- CONFIRMED BOOKINGS"))
+
+    assert (await confirmed_line()).endswith(": NONE")
+
+    service = AppointmentService(test_db)
+    first = await service.create(user, tomorrow_at(9), "ghi chú riêng", service_ids=[ids["Sơn gel"]])
+    await service.create(user, tomorrow_at(14), None, service_ids=[ids["Nhuộm"]])
+    line = await confirmed_line()
+    assert f"{format_vi_datetime(tomorrow_at(9))} — Sơn gel" in line
+    assert f"{format_vi_datetime(tomorrow_at(14))} — Nhuộm" in line
+    assert "ghi chú riêng" not in line and str(first.id) not in line
+
+    await service.cancel(user, str(first.id))
+    line = await confirmed_line()
+    assert "Sơn gel" not in line and "Nhuộm" in line
+    assert "there may be more" not in line
+
+    for day in range(2, 6):
+        await service.create(user, tomorrow_at(9) + timedelta(days=day), None, service_ids=[ids["Sơn gel"]])
+    assert "there may be more" in await confirmed_line()
