@@ -7,7 +7,7 @@ const BASE = import.meta.env.VITE_API_BASE ?? "";
 
 let shared: Socket | null = null;
 let refCount = 0;
-let sharedConnectErrorHandler: ((err: Error) => void) | null = null;
+let disposeAuthRecovery: (() => void) | null = null;
 
 /**
  * Gắn cơ chế phục hồi auth cho RIÊNG một socket instance.
@@ -23,16 +23,17 @@ let sharedConnectErrorHandler: ((err: Error) => void) | null = null;
  * không loop vô hạn.
  *
  * `recoveryInFlight` nằm trong closure của TỪNG socket: socket cũ bị release
- * giữa lúc recovery còn treo không được chặn Recovery của socket mới.
+ * giữa lúc recovery còn treo không được chặn Recovery của socket mới. Dùng
+ * chung cho cả hai đường vào recovery: `connect_error` (handshake bị từ chối)
+ * và `disconnect` lý do "io server disconnect" (server chủ động disconnect(sid)
+ * vì phiên hết hạn — xem app/realtime/socketio_service.py).
  *
- * Trả về handler để caller giữ lại và off CHÍNH XÁC handler đó khi release.
+ * Trả về hàm gỡ CẢ HAI handler nội bộ, để caller gọi đúng một lần khi release.
  */
-function installAuthRecovery(socket: Socket): (err: Error) => void {
+function installAuthRecovery(socket: Socket): () => void {
   let recoveryInFlight = false;
 
-  const handler = (): void => {
-    if (socket.active) return; // Socket.IO đang tự lo phần reconnect
-
+  const recover = (): void => {
     if (recoveryInFlight) return;
     recoveryInFlight = true;
 
@@ -52,8 +53,25 @@ function installAuthRecovery(socket: Socket): (err: Error) => void {
       });
   };
 
-  socket.on("connect_error", handler);
-  return handler;
+  const onConnectError = (): void => {
+    if (socket.active) return; // Socket.IO đang tự lo phần reconnect
+    recover();
+  };
+
+  const onDisconnect = (reason: string): void => {
+    // Mọi lý do khác ("transport close", "ping timeout", ...) đã nằm trong
+    // phạm vi reconnection tự động của Socket.IO.
+    if (reason !== "io server disconnect") return;
+    recover();
+  };
+
+  socket.on("connect_error", onConnectError);
+  socket.on("disconnect", onDisconnect);
+
+  return () => {
+    socket.off("connect_error", onConnectError);
+    socket.off("disconnect", onDisconnect);
+  };
 }
 
 /**
@@ -78,7 +96,7 @@ export function acquireSocket(): Socket {
       reconnectionDelay: 1000,
       reconnectionDelayMax: 5000,
     });
-    sharedConnectErrorHandler = installAuthRecovery(shared);
+    disposeAuthRecovery = installAuthRecovery(shared);
   }
   refCount += 1;
   return shared;
@@ -88,11 +106,11 @@ export function releaseSocket(): void {
   refCount -= 1;
   if (refCount <= 0 && shared) {
     const s = shared;
-    // Gỡ ĐÚNG handler nội bộ mình đã đăng ký — không wildcard off(event),
+    // Gỡ ĐÚNG hai handler nội bộ mình đã đăng ký — không wildcard off(event),
     // để không vô tình gỡ listener của consumer khác cùng nghe sự kiện này.
-    if (sharedConnectErrorHandler) {
-      s.off("connect_error", sharedConnectErrorHandler);
-      sharedConnectErrorHandler = null;
+    if (disposeAuthRecovery) {
+      disposeAuthRecovery();
+      disposeAuthRecovery = null;
     }
     s.disconnect();
     shared = null;

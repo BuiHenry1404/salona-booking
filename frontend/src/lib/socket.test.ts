@@ -224,6 +224,59 @@ describe("connect_error auth recovery", () => {
     release();
   });
 
+  it("J. disconnect reason='io server disconnect', active=false → /auth/me rồi connect() đúng 1 lần", async () => {
+    session.save("tokcu", "user");
+    meSpy.mockResolvedValue({ id: "u1" });
+    const s = acquire();
+
+    s.active = false;
+    s.fire("disconnect", "io server disconnect");
+    await vi.waitFor(() => expect(s.connect).toHaveBeenCalledTimes(1));
+
+    expect(meSpy).toHaveBeenCalledTimes(1);
+    expect(String(meSpy.mock.calls[0][0])).toBe("/api/v1/auth/me");
+    release();
+  });
+
+  it("K. disconnect reason='transport close' → không gọi /auth/me, không connect", async () => {
+    session.save("tokcu", "user");
+    meSpy.mockResolvedValue({ id: "u1" });
+    const s = acquire();
+
+    s.fire("disconnect", "transport close");
+    await new Promise((r) => setTimeout(r, 30));
+
+    expect(meSpy).not.toHaveBeenCalled();
+    expect(s.connect).not.toHaveBeenCalled();
+    release();
+  });
+
+  it("L. disconnect và connect_error bắn liền nhau → đúng 1 lần /auth/me", async () => {
+    session.save("tokcu", "user");
+    meSpy.mockResolvedValue({ id: "u1" });
+    const s = acquire();
+
+    s.active = false;
+    s.fire("disconnect", "io server disconnect");
+    s.fire("connect_error", new Error("rejected"));
+
+    await vi.waitFor(() => expect(s.connect).toHaveBeenCalledTimes(1));
+    expect(meSpy).toHaveBeenCalledTimes(1);
+    release();
+  });
+
+  it("M. releaseSocket gỡ cả hai handler nội bộ, không gỡ handler disconnect của consumer khác", () => {
+    const s = acquire();
+    const consumerHandler = vi.fn();
+    s.on("disconnect", consumerHandler);
+
+    release();
+
+    // Handler của consumer khác vẫn còn nguyên trên socket đã release.
+    expect(s.handlers.get("disconnect")).toEqual([consumerHandler]);
+    expect(s.handlers.get("connect_error")).toBeUndefined();
+  });
+
   it("REGRESSION: OLD recovery pending → release OLD → NEW phải recovery RIÊNG, không bị chặn", async () => {
     session.save("tokcu", "user");
 
