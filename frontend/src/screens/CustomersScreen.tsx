@@ -33,8 +33,18 @@ export function CustomersScreen() {
   const [error, setError] = useState<string | null>(null);
   const [note, setNote] = useState<string | null>(null);
   const [reset, setReset] = useState<ResetState | null>(null);
-  // Chặn bấm đúp: state chưa kịp render lại giữa hai lần click liên tiếp.
-  const resetInFlight = useRef<string | null>(null);
+  // Khoá CHUNG cho toàn màn hình, không theo từng khách: `disabled` trên nút
+  // chỉ có tác dụng SAU khi React render lại; hai click (kể cả của hai thẻ
+  // khác nhau) tới trước lúc đó vẫn chạy xong handler đồng bộ của mình. Ref
+  // đọc/ghi ngay trong tick hiện tại nên chặn được cả trường hợp đó.
+  const resetLocked = useRef(false);
+
+  /** Mọi thao tác đổi `reset` từ một click đều phải qua đây: khi có một yêu
+   * cầu đang treo, bấm ở bất kỳ thẻ nào (kể cả thẻ khác) cũng không làm gì. */
+  function guardedSetReset(next: ResetState | null) {
+    if (resetLocked.current) return;
+    setReset(next);
+  }
 
   const load = useCallback(async () => {
     try {
@@ -94,8 +104,8 @@ export function CustomersScreen() {
   }
 
   async function issueReset(user: UserResponse) {
-    if (resetInFlight.current === user.id) return;
-    resetInFlight.current = user.id;
+    if (resetLocked.current) return;
+    resetLocked.current = true;
     setReset({ userId: user.id, phase: "busy" });
     try {
       const { password } = await api.postNoBody<ResetCustomerPasswordResponse>(
@@ -114,7 +124,7 @@ export function CustomersScreen() {
         message: err instanceof Error ? err.message : "Cấp mật khẩu không được ạ.",
       });
     } finally {
-      resetInFlight.current = null;
+      resetLocked.current = false;
     }
   }
 
@@ -207,7 +217,7 @@ export function CustomersScreen() {
 
             {cardReset ? (
               cardReset.phase === "done" ? (
-                <Button variant="ghost" onClick={() => setReset(null)}>
+                <Button variant="ghost" onClick={() => guardedSetReset(null)}>
                   Đã đọc cho khách
                 </Button>
               ) : (
@@ -225,7 +235,7 @@ export function CustomersScreen() {
                   <Button
                     variant="ghost"
                     disabled={cardReset.phase === "busy"}
-                    onClick={() => setReset(null)}
+                    onClick={() => guardedSetReset(null)}
                   >
                     Không cấp nữa
                   </Button>
@@ -236,7 +246,7 @@ export function CustomersScreen() {
                 <Button
                   variant="ghost"
                   disabled={reset?.phase === "busy"}
-                  onClick={() => setReset({ userId: user.id, phase: "confirm" })}
+                  onClick={() => guardedSetReset({ userId: user.id, phase: "confirm" })}
                 >
                   Cấp mật khẩu mới
                 </Button>
