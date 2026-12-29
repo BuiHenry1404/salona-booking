@@ -121,6 +121,11 @@ class Settings(BaseSettings):
         return values
 
     @model_validator(mode="after")
+    def _validate_production(self):
+        validate_production_settings(self)
+        return self
+
+    @model_validator(mode="after")
     def _summary_keep_covers_a_turn(self):
         """Ruling R11: `SummarizationMiddleware` giữ `salon_summary_keep_messages`
         message cuối — phải nhiều hơn số message tối đa của một lượt (mỗi tool
@@ -137,7 +142,10 @@ class Settings(BaseSettings):
     # khoá khác biệt trong container.
     model_config = {
         "env_file": (".env", DOCKER_ENV_FILE),
-        "case_sensitive": False
+        "case_sensitive": False,
+        # `ValidationError` của pydantic tự in `input_value` khi validator ném lỗi —
+        # tắt để JWT_SECRET/mật khẩu yếu không lọt ra message/log.
+        "hide_input_in_errors": True,
     }
 
     @classmethod
@@ -158,6 +166,42 @@ class Settings(BaseSettings):
         chỗ nào cần khác `.env` thì ghi vào `DOCKER_ENV_FILE`.
         """
         return (init_settings, dotenv_settings)
+
+
+_WEAK_JWT_SECRETS = {"change-me", "changeme", "secret", "dev", "test", "your-secret-key"}
+
+
+def validate_production_settings(cfg: Settings) -> None:
+    """Chặn cấu hình yếu trước khi lên production (spec mục 3).
+
+    `stg` xử sự như `dev` — quyết định của tác giả, đúng phạm vi brief.
+    Gom hết vi phạm vào một `ValueError` duy nhất, nêu tên biến chứ không in
+    giá trị, để JWT_SECRET/mật khẩu không lọt ra log hay báo lỗi.
+    """
+    if cfg.env != "prod":
+        return
+
+    errors = []
+
+    secret = cfg.jwt_secret.get_secret_value()
+    if not secret or len(secret) < 32 or secret.strip().lower() in _WEAK_JWT_SECRETS:
+        errors.append("JWT_SECRET rỗng, quá ngắn, hoặc là giá trị mặc định yếu")
+
+    if cfg.cookie_secure is not True:
+        errors.append("COOKIE_SECURE phải bật (true) ở production")
+
+    if cfg.debug:
+        errors.append("DEBUG phải tắt (false) ở production")
+
+    origins = cfg.allowed_origins
+    if not origins or "*" in origins or any(not origin.startswith("https://") for origin in origins):
+        errors.append("ALLOWED_ORIGINS phải là danh sách origin https:// cụ thể, không được rỗng hay \"*\"")
+
+    if not cfg.shop_phone.strip():
+        errors.append("SHOP_PHONE không được để trống ở production")
+
+    if errors:
+        raise ValueError("; ".join(errors))
 
 
 settings = Settings()

@@ -1,4 +1,5 @@
 import asyncio
+from dataclasses import dataclass
 from typing import Dict, Optional
 from uuid import uuid4
 
@@ -12,6 +13,7 @@ from app.agents.salon import (
     open_booking_thread,
     run_turn,
 )
+from app.core.clock import now_utc
 from app.core.config import settings
 from app.core.logging import get_logger
 from app.core.security import verify_token
@@ -22,6 +24,15 @@ logger = get_logger(__name__)
 
 # Hai giá trị `decision` hợp lệ của nút Đồng ý / Không.
 BUTTON_DECISIONS = ("yes", "no")
+
+
+@dataclass(frozen=True)
+class SocketSession:
+    """Danh tính của một socket, chụp từ access token lúc nối."""
+
+    user_id: str
+    token_version: int
+    exp: int  # epoch giây, từ claim `exp`
 
 
 class SocketIOService:
@@ -38,31 +49,38 @@ class SocketIOService:
             logger=False,
             engineio_logger=False,
         )
-        self.sid_to_user: Dict[str, str] = {}
+        self.sid_to_session: Dict[str, SocketSession] = {}
         self._register_handlers()
 
     def _register_handlers(self) -> None:
         @self.sio.event
         async def connect(sid, environ, auth):
-            user = await self._authenticate(auth)
-            if user is None:
+            authenticated = await self._authenticate(auth)
+            if authenticated is None:
                 return False
-            self.sid_to_user[sid] = str(user.id)
-            await self.sio.enter_room(sid, self._room(str(user.id)))
-            if user.role == "admin":
-                await self.sio.enter_room(sid, "admins")
+            user, self.sid_to_session[sid] = authenticated
+            # Ghi phiên trước khi vào phòng: ai ở trong "admins" cũng phải có phiên.
+            try:
+                await self.sio.enter_room(sid, self._room(str(user.id)))
+                if user.role == "admin":
+                    await self.sio.enter_room(sid, "admins")
+            except (KeyError, ValueError):
+                # Khách đã rời trong lúc chờ `_authenticate`: `disconnect` chạy
+                # rồi, không còn ai dọn phiên vừa ghi.
+                self.sid_to_session.pop(sid, None)
+                return False
             await self.sio.emit("connected", {"full_name": user.full_name}, room=sid)
             return True
 
         @self.sio.event
         async def disconnect(sid):
-            self.sid_to_user.pop(sid, None)
+            self.sid_to_session.pop(sid, None)
 
         @self.sio.event
         async def open_thread(sid, data):
-            user_id = self.sid_to_user.get(sid)
-            user = await self.auth_service.get_user_by_id(user_id) if user_id else None
-            if not user or not user.is_active:
+            user = await self._get_session_user(sid)
+            if user is None:
+                await self._end_session(sid)
                 return {"error": "unauthorized"}
             if not isinstance(data, dict):
                 return {"error": "invalid_request"}
@@ -70,36 +88,76 @@ class SocketIOService:
 
         @self.sio.event
         async def send_message(sid, data):
-            user_id = self.sid_to_user.get(sid)
-            if not user_id:
+            user = await self._get_session_user(sid)
+            if user is None:
+                # Không emit `error`: frontend sẽ bỏ tin đang chờ. Chỉ bị ngắt thì
+                # nó nối lại rồi tự gửi lại đúng tin đó.
+                await self._end_session(sid)
                 return
-            user = await self.auth_service.get_user_by_id(user_id)
-            if user:
-                payload = data if isinstance(data, dict) else {}
-                await self.handle_message(sid, user, payload.get("message", ""), self._message_id(payload),
-                                          thread_id=payload.get("thread_id"), interrupt_id=payload.get("interrupt_id"))
+            payload = data if isinstance(data, dict) else {}
+            await self.handle_message(sid, user, payload.get("message", ""), self._message_id(payload),
+                                      thread_id=payload.get("thread_id"), interrupt_id=payload.get("interrupt_id"))
 
         @self.sio.event
         async def confirm_proposal(sid, data):
-            user_id = self.sid_to_user.get(sid)
-            if not user_id:
+            user = await self._get_session_user(sid)
+            if user is None:
+                await self._end_session(sid)
                 return
-            user = await self.auth_service.get_user_by_id(user_id)
-            if user:
-                payload = data if isinstance(data, dict) else {}
-                await self.handle_button(sid, user, payload, self._message_id(payload))
+            payload = data if isinstance(data, dict) else {}
+            await self.handle_button(sid, user, payload, self._message_id(payload))
 
-    async def _authenticate(self, auth) -> Optional[User]:
+    async def _authenticate(self, auth) -> Optional[tuple[User, SocketSession]]:
         if not auth or "token" not in auth:
             return None
         try:
-            user_id = verify_token(auth["token"]).get("sub")
+            payload = verify_token(auth["token"])
         except Exception:
             return None
-        if not user_id:
+        user_id, exp = payload.get("sub"), payload.get("exp")
+        if not user_id or exp is None:
             return None
         user = await self.auth_service.get_user_by_id(user_id)
-        return user if user and user.is_active else None
+        # Cùng luật với `app/api/deps.py::get_current_user`.
+        if not user or not user.is_active or payload.get("tv", 0) != user.token_version:
+            return None
+        return user, SocketSession(user_id=str(user.id), token_version=user.token_version, exp=int(exp))
+
+    async def _get_session_user(self, sid: str) -> Optional[User]:
+        """User của socket nếu phiên còn sống; `None` thì phải ngắt socket.
+
+        Hết hạn khi `now >= exp`, đúng mốc của PyJWT: lệch nhau thì socket vừa
+        bị ngắt lại nối được bằng chính token cũ.
+        """
+        session = self.sid_to_session.get(sid)
+        if session is None or now_utc().timestamp() >= session.exp:
+            return None
+        user = await self.auth_service.get_user_by_id(session.user_id)
+        if not user or not user.is_active or user.token_version != session.token_version:
+            return None
+        return user
+
+    async def _end_session(self, sid: str) -> None:
+        self.sid_to_session.pop(sid, None)
+        try:
+            # Rời phòng trước: `disconnect` hỏng giữa chừng để sid nằm lại trong
+            # phòng, mà phiên đã xoá thì không lần kiểm nào sau này gỡ nó ra nữa.
+            await self.sio.leave_room(sid, "admins")
+            await self.sio.disconnect(sid)
+        except Exception:
+            logger.exception("socket_disconnect_failed")
+
+    async def _drop_invalid_sessions(self) -> None:
+        """Ngắt socket trong phòng "admins" không còn quyền nhận tin của chủ tiệm.
+
+        Đọc thẳng từ phòng: đó đúng là danh sách sẽ nhận tin, và python-socketio
+        tự gỡ sid khi ngắt. Không đụng tới socket của khách: họ có thể đang giữa
+        một lượt chat, phiên của họ được kiểm ở đầu mỗi event.
+        """
+        for sid, _ in list(self.sio.manager.get_participants("/", "admins")):
+            user = await self._get_session_user(sid)
+            if user is None or user.role != "admin":
+                await self._end_session(sid)
 
     @staticmethod
     def _room(user_id: str) -> str:
@@ -128,7 +186,7 @@ class SocketIOService:
         except asyncio.CancelledError:
             # run_turn also propagates a replaced worker's cancellation to its still-live subscriber.
             task = asyncio.current_task()
-            if not scope or sid not in self.sid_to_user or (task is not None and task.cancelling()):
+            if not scope or sid not in self.sid_to_session or (task is not None and task.cancelling()):
                 raise
             await self.sio.emit("error", {
                 "code": "superseded",
@@ -164,6 +222,10 @@ class SocketIOService:
         await self.sio.emit(event, data)
 
     async def emit_to_admins(self, event: str, data: dict) -> None:
+        """Tin mang tên và SĐT khách. Socket của chủ tiệm chỉ nghe, không gửi
+        event nào để bị kiểm, nên phải kiểm ở đây. Lỗi khi kiểm để nổi lên:
+        chưa kiểm được phiên thì không phát."""
+        await self._drop_invalid_sessions()
         await self.sio.emit(event, data, room="admins")
 
     def get_asgi_app(self):

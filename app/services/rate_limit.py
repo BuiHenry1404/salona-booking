@@ -1,5 +1,6 @@
 from datetime import timedelta
 
+from bson import ObjectId
 from motor.motor_asyncio import AsyncIOMotorDatabase
 
 from app.core.clock import now_utc
@@ -71,16 +72,36 @@ class RateLimitService:
         return max(int(remaining.total_seconds()) + 1, 1)
 
     async def check(self, key: str, limit: int, window_seconds: int, *, session=None) -> None:
-        """Kiểm mà KHÔNG ghi dấu — dùng cho đăng nhập.
+        """Kiểm mà KHÔNG ghi dấu — dùng cho trần gọi LLM (`budget.py`).
 
-        Đăng nhập phải chặn TRƯỚC khi so mật khẩu. Nếu chỉ đếm sau mỗi lần sai
-        thì mật khẩu vẫn được kiểm ở mọi lần thử: kẻ dò nhận 429 thay vì 401,
-        nhưng lần đoán trúng vẫn lấy được token. Ngược lại, lần đăng nhập đúng
-        không được tính vào hạn mức, nếu không người dùng thật đăng nhập nhiều
-        lần trong ngày sẽ tự khoá mình.
+        Có khoảng hở giữa lúc kiểm và lúc ghi, nên nhiều request song song có
+        thể cùng lọt. Chỗ nào không chấp nhận được thì dùng `reserve`.
         """
         if await self._count(key, window_seconds, session=session) >= limit:
             raise RateLimitedError()
+
+    async def reserve(self, key: str, limit: int, window_seconds: int) -> ObjectId:
+        """Giữ một chỗ trong hạn mức, trả về id của dấu để `release` về sau.
+
+        Ghi trước rồi mới đếm, cùng lý do với `check_and_hit`. Khác ở chỗ bị
+        chặn thì xoá dấu vừa ghi, nên bấm hoài lúc đang khoá không làm khoá lâu
+        thêm. Các request song song sát trần có thể cùng bị chặn: chấp nhận.
+        """
+        now = now_utc()
+        result = await self.collection.insert_one({
+            "key": key,
+            "created_at": now,
+            "expires_at": now + timedelta(seconds=window_seconds),
+        })
+        mark_id = result.inserted_id
+        if await self._count(key, window_seconds) > limit:
+            await self.release(mark_id)
+            raise RateLimitedError()
+        return mark_id
+
+    async def release(self, mark_id: ObjectId) -> None:
+        """Trả lại đúng dấu đã giữ, không đụng dấu khác cùng khoá."""
+        await self.collection.delete_one({"_id": mark_id})
 
     async def check_and_hit(self, key: str, limit: int = 5, window_seconds: int = 3600,
                             *, session=None, turn_id: str | None = None) -> None:

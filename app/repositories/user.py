@@ -15,6 +15,9 @@ _HONORIFIC_MIGRATION = "self_address_honorific_prefix"
 # Tiền tố tên mà luật seed cũ đổi sang "anh" / "chị" (hoặc bỏ trống).
 _HONORIFIC_PREFIXES = frozenset({"cô", "chú", "bác", "ông", "bà"})
 
+# Máy lạ được thử mỗi mã khôi phục chừng này lần, rồi khoá tới khi cấp mã mới.
+RECOVERY_MAX_ATTEMPTS = 3
+
 
 class UserRepository(BaseRepository[User]):
     def __init__(self, db: AsyncIOMotorDatabase):
@@ -56,6 +59,34 @@ class UserRepository(BaseRepository[User]):
             {"$set": {"hashed_password": hashed_password}, "$inc": {"token_version": 1}},
         )
         return result.matched_count == 1
+
+    async def set_recovery_code(self, user_id: str, code_hash: str) -> None:
+        """Thay mã khôi phục và mở lại đủ lượt thử cho mã mới."""
+        await self.collection.update_one(
+            {"_id": ObjectId(user_id)},
+            {"$set": {"recovery_code_hash": code_hash, "recovery_code_attempts": 0}},
+        )
+
+    async def claim_recovery_attempt(self, user_id: str, code_hash: str) -> bool:
+        """Trừ một lượt thử của máy lạ. `False` = đã hết lượt.
+
+        Lọc và tăng trong cùng một lệnh để các request song song không cùng
+        lọt. Lọc cả hash để mã vừa bị thay giữa chừng không còn được chấp nhận.
+        """
+        result = await self.collection.update_one(
+            {
+                "_id": ObjectId(user_id),
+                "recovery_code_hash": code_hash,
+                "recovery_code_attempts": {"$lt": RECOVERY_MAX_ATTEMPTS},
+            },
+            {"$inc": {"recovery_code_attempts": 1}},
+        )
+        return result.matched_count == 1
+
+    async def clear_recovery_attempts(self, user_id: str) -> None:
+        await self.collection.update_one(
+            {"_id": ObjectId(user_id)}, {"$set": {"recovery_code_attempts": 0}}
+        )
 
     async def list_all(self) -> List[User]:
         docs = await self.collection.find().sort("full_name", 1).to_list(length=500)

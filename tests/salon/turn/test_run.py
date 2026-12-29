@@ -65,6 +65,7 @@ from tests.salon.subagents import (
     tomorrow_at,
     use_model,
 )
+from tests.socket_helpers import session_for
 
 S15 = moment(tomorrow_at(15))["spoken"]
 S16 = moment(tomorrow_at(16))["spoken"]
@@ -1941,7 +1942,7 @@ async def test_authenticated_open_races_first_input_on_same_gate(test_db, monkey
     p = await a_proposal(test_db, owner)
     await test_db.proposals.update_one({"_id": p.id}, {"$unset": {"assembly_key": "", "recovery": "", "intent_id": ""}})
     svc = SocketIOService(test_db)
-    svc.sid_to_user = {"owner-sid": str(owner.id), "other-sid": str(other.id)}
+    svc.sid_to_session = {"owner-sid": session_for(owner), "other-sid": session_for(other)}
     open_thread = svc.sio.handlers["/"]["open_thread"]
     assert (await open_thread("unconnected", {}))["error"] == "unauthorized"
     assert (await open_thread("other-sid", {"thread_id": p.thread_id}))["error"] == "invalid_thread"
@@ -2000,7 +2001,7 @@ async def test_authenticated_open_only_prepares_migrated_interrupt(test_db, monk
     await test_db.proposals.update_one({"_id": p.id}, {"$unset": {"assembly_key": "", "recovery": "", "intent_id": ""}})
     model = orchestrator(monkeypatch, [])
     svc = SocketIOService(test_db)
-    svc.sid_to_user = {"s": str(user.id)}
+    svc.sid_to_session = {"s": session_for(user)}
     op = svc.sio.handlers["/"]["open_thread"]
     before = await test_db.conversation_threads.find_one({})
     gate = await op("s", {})

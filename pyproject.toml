@@ -11,11 +11,11 @@ authors = [
 ]
 dependencies = [
     "fastapi>=0.104.1",
-    "uvicorn[standard]>=0.24.0",
+    "uvicorn[standard]>=0.32.0",
     "motor>=3.3.2",
     "pydantic>=2.5.0",
     "pydantic-settings>=2.1.0",
-    "python-jose[cryptography]>=3.3.0",
+    "PyJWT>=2.15.1",
     "passlib[bcrypt]>=1.7.4",
     "python-multipart>=0.0.6",
     "orjson>=3.9.10",
@@ -100,7 +100,6 @@ module = [
     "bson.*",
     "structlog.*",
     "passlib.*",
-    "jose.*",
 ]
 ignore_missing_imports = true
 

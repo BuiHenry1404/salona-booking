@@ -101,6 +101,12 @@ export interface CreateUserRequest {
   role: "user" | "admin";
 }
 
+/** Contract của POST /api/v1/admin/users/{user_id}/reset-password
+ * (backend: app/api/v1/routers/admin.py). Không có body. */
+export interface ResetCustomerPasswordResponse {
+  password: string;
+}
+
 /** GET/PUT /api/v1/shop/hours (backend: ShopHours). closed_days theo
  * Python date.weekday(): 0 = Thứ Hai ... 6 = Chủ Nhật. */
 export interface ShopHours {

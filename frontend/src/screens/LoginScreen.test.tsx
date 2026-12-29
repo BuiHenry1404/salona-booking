@@ -152,3 +152,158 @@ describe("LoginScreen", () => {
     ).toBe(false);
   });
 });
+
+describe("LoginScreen — khôi phục mật khẩu chủ tiệm", () => {
+  async function openRecoveryForm() {
+    // Bootstrap mount: AuthProvider gọi /auth/refresh, cookie chết → 401.
+    mockFetchSequence([{ status: 401, body: {} }]);
+    renderScreen();
+    await vi.waitFor(() =>
+      expect(
+        screen.getByRole("button", { name: /tôi là chủ tiệm, quên mật khẩu/i }),
+      ).toBeInTheDocument(),
+    );
+    await userEvent.click(
+      screen.getByRole("button", { name: /tôi là chủ tiệm, quên mật khẩu/i }),
+    );
+  }
+
+  it("câu gọi tiệm vẫn còn ở form đăng nhập", async () => {
+    mockFetchSequence([{ status: 401, body: {} }]);
+    renderScreen();
+    expect(
+      await screen.findByText(/quên mật khẩu thì anh chị gọi cho tiệm/i),
+    ).toBeInTheDocument();
+  });
+
+  it("bấm nút chủ tiệm quên mật khẩu → hiện form khôi phục, không còn nút Đăng nhập", async () => {
+    await openRecoveryForm();
+
+    expect(screen.getByLabelText(/số điện thoại/i)).toBeInTheDocument();
+    expect(screen.getByLabelText(/mã khôi phục 6 số/i)).toBeInTheDocument();
+    expect(screen.getByLabelText(/mật khẩu mới/i)).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /^đổi mật khẩu$/i })).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /^đăng nhập$/i })).not.toBeInTheDocument();
+  });
+
+  it("gõ mã có dấu cách → payload bỏ dấu cách, vẫn đổi được", async () => {
+    await openRecoveryForm();
+    (global.fetch as ReturnType<typeof vi.fn>).mockImplementation(async () => ({
+      ok: true,
+      status: 204,
+      json: async () => undefined,
+    }));
+
+    await userEvent.type(screen.getByLabelText(/số điện thoại/i), "0912345678");
+    await userEvent.type(screen.getByLabelText(/mã khôi phục 6 số/i), "483 920");
+    await userEvent.type(screen.getByLabelText(/mật khẩu mới/i), "matkhaumoi123");
+    await userEvent.click(screen.getByRole("button", { name: /^đổi mật khẩu$/i }));
+
+    const call = await vi.waitFor(() => {
+      const found = (global.fetch as ReturnType<typeof vi.fn>).mock.calls.find(([url]) =>
+        String(url).includes("/auth/admin/reset-password"),
+      );
+      expect(found).toBeTruthy();
+      return found!;
+    });
+    const sentBody = JSON.parse(call[1].body as string);
+    expect(sentBody).toEqual({
+      phone: "0912345678",
+      recovery_code: "483920",
+      new_password: "matkhaumoi123",
+    });
+  });
+
+  it("mã khôi phục 5 số → báo lỗi, không gọi request", async () => {
+    await openRecoveryForm();
+    const fetchMock = global.fetch as ReturnType<typeof vi.fn>;
+    const callsBefore = fetchMock.mock.calls.length;
+
+    await userEvent.type(screen.getByLabelText(/số điện thoại/i), "0912345678");
+    await userEvent.type(screen.getByLabelText(/mã khôi phục 6 số/i), "48392");
+    await userEvent.type(screen.getByLabelText(/mật khẩu mới/i), "matkhaumoi123");
+    await userEvent.click(screen.getByRole("button", { name: /^đổi mật khẩu$/i }));
+
+    expect(await screen.findByRole("alert")).toHaveTextContent(
+      "Mã khôi phục gồm 6 chữ số ạ.",
+    );
+    expect(fetchMock.mock.calls.length).toBe(callsBefore);
+  });
+
+  it("mật khẩu mới 11 ký tự → báo lỗi, không gọi request", async () => {
+    await openRecoveryForm();
+    const fetchMock = global.fetch as ReturnType<typeof vi.fn>;
+    const callsBefore = fetchMock.mock.calls.length;
+
+    await userEvent.type(screen.getByLabelText(/số điện thoại/i), "0912345678");
+    await userEvent.type(screen.getByLabelText(/mã khôi phục 6 số/i), "483920");
+    await userEvent.type(screen.getByLabelText(/mật khẩu mới/i), "matkhaumoi1");
+    await userEvent.click(screen.getByRole("button", { name: /^đổi mật khẩu$/i }));
+
+    expect(await screen.findByRole("alert")).toHaveTextContent(
+      "Mật khẩu mới cần ít nhất 12 ký tự ạ.",
+    );
+    expect(fetchMock.mock.calls.length).toBe(callsBefore);
+  });
+
+  it("204 → quay về form đăng nhập kèm thông báo đã đổi mật khẩu", async () => {
+    await openRecoveryForm();
+    (global.fetch as ReturnType<typeof vi.fn>).mockImplementation(async () => ({
+      ok: true,
+      status: 204,
+      json: async () => undefined,
+    }));
+
+    await userEvent.type(screen.getByLabelText(/số điện thoại/i), "0912345678");
+    await userEvent.type(screen.getByLabelText(/mã khôi phục 6 số/i), "483920");
+    await userEvent.type(screen.getByLabelText(/mật khẩu mới/i), "matkhaumoi123");
+    await userEvent.click(screen.getByRole("button", { name: /^đổi mật khẩu$/i }));
+
+    expect(
+      await screen.findByText(/đã đổi mật khẩu, anh chị đăng nhập lại ạ/i),
+    ).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /^đăng nhập$/i })).toBeInTheDocument();
+    expect(
+      screen.queryByRole("button", { name: /^đổi mật khẩu$/i }),
+    ).not.toBeInTheDocument();
+  });
+
+  it("404 → hiện detail từ server trong role=alert", async () => {
+    await openRecoveryForm();
+    (global.fetch as ReturnType<typeof vi.fn>).mockImplementation(async () => ({
+      ok: false,
+      status: 404,
+      json: async () => ({ detail: "Mã khôi phục không đúng" }),
+    }));
+
+    await userEvent.type(screen.getByLabelText(/số điện thoại/i), "0912345678");
+    await userEvent.type(screen.getByLabelText(/mã khôi phục 6 số/i), "483920");
+    await userEvent.type(screen.getByLabelText(/mật khẩu mới/i), "matkhaumoi123");
+    await userEvent.click(screen.getByRole("button", { name: /^đổi mật khẩu$/i }));
+
+    expect(await screen.findByRole("alert")).toHaveTextContent("Mã khôi phục không đúng");
+  });
+
+  it("Quay lại đăng nhập → trở về form đăng nhập", async () => {
+    await openRecoveryForm();
+
+    await userEvent.click(screen.getByRole("button", { name: /quay lại đăng nhập/i }));
+
+    expect(screen.getByRole("button", { name: /^đăng nhập$/i })).toBeInTheDocument();
+    expect(
+      screen.queryByRole("button", { name: /^đổi mật khẩu$/i }),
+    ).not.toBeInTheDocument();
+  });
+
+  it("mã khôi phục dùng bàn phím số, không gợi ý tự động điền", async () => {
+    await openRecoveryForm();
+
+    const codeField = screen.getByLabelText(/mã khôi phục 6 số/i);
+    expect(codeField).toHaveAttribute("inputMode", "numeric");
+    expect(codeField).toHaveAttribute("autoComplete", "off");
+
+    const passwordField = screen.getByLabelText(/mật khẩu mới/i);
+    expect(passwordField).toHaveAttribute("type", "password");
+    expect(passwordField).toHaveAttribute("autoComplete", "new-password");
+  });
+});

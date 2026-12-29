@@ -1,10 +1,19 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Link } from "react-router-dom";
 import { Button } from "../components/Button";
 import { Field } from "../components/Field";
 import { api } from "../lib/api";
-import type { CreateUserRequest, UserResponse } from "../lib/api";
+import type { CreateUserRequest, ResetCustomerPasswordResponse, UserResponse } from "../lib/api";
 import "./CustomersScreen.css";
+
+/** Trạng thái cấp mật khẩu mới cho MỘT khách — một state ở màn hình nghĩa là
+ * chỉ một thẻ mở lúc nào cũng là hệ quả, không phải luật riêng phải giữ. */
+interface ResetState {
+  userId: string;
+  phase: "confirm" | "busy" | "done" | "error";
+  password?: string;
+  message?: string;
+}
 
 /**
  * Màn danh sách khách của chủ tiệm — route `/chu-tiem/khach`.
@@ -23,6 +32,19 @@ export function CustomersScreen() {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [note, setNote] = useState<string | null>(null);
+  const [reset, setReset] = useState<ResetState | null>(null);
+  // Khoá CHUNG cho toàn màn hình, không theo từng khách: `disabled` trên nút
+  // chỉ có tác dụng SAU khi React render lại; hai click (kể cả của hai thẻ
+  // khác nhau) tới trước lúc đó vẫn chạy xong handler đồng bộ của mình. Ref
+  // đọc/ghi ngay trong tick hiện tại nên chặn được cả trường hợp đó.
+  const resetLocked = useRef(false);
+
+  /** Mọi thao tác đổi `reset` từ một click đều phải qua đây: khi có một yêu
+   * cầu đang treo, bấm ở bất kỳ thẻ nào (kể cả thẻ khác) cũng không làm gì. */
+  function guardedSetReset(next: ResetState | null) {
+    if (resetLocked.current) return;
+    setReset(next);
+  }
 
   const load = useCallback(async () => {
     try {
@@ -78,6 +100,31 @@ export function CustomersScreen() {
       setError(err instanceof Error ? err.message : "Tạo tài khoản không được ạ.");
     } finally {
       setBusy(false);
+    }
+  }
+
+  async function issueReset(user: UserResponse) {
+    if (resetLocked.current) return;
+    resetLocked.current = true;
+    setReset({ userId: user.id, phase: "busy" });
+    try {
+      const { password } = await api.postNoBody<ResetCustomerPasswordResponse>(
+        `/api/v1/admin/users/${user.id}/reset-password`,
+      );
+      setReset({
+        userId: user.id,
+        phase: "done",
+        password,
+        message: `Mật khẩu mới là ${password} — anh chị đọc cho khách ghi nhớ ngay ạ.`,
+      });
+    } catch (err) {
+      setReset({
+        userId: user.id,
+        phase: "error",
+        message: err instanceof Error ? err.message : "Cấp mật khẩu không được ạ.",
+      });
+    } finally {
+      resetLocked.current = false;
     }
   }
 
@@ -145,18 +192,69 @@ export function CustomersScreen() {
         <p className="cust__empty">Không tìm thấy khách nào ạ.</p>
       )}
 
-      {shown.map((user) => (
-        <article key={user.id} className="cust__card">
-          <p className="cust__name">{user.full_name ?? "Khách"}</p>
-          <p className="cust__phone">{user.phone}</p>
-          <Link
-            to={`/chu-tiem/khach/${user.id}/dat-lich`}
-            className="btn btn--ghost btn--full cust__book"
-          >
-            Đặt lịch hộ
-          </Link>
-        </article>
-      ))}
+      {shown.map((user) => {
+        const who = user.full_name ? `${user.full_name} (${user.phone})` : `khách số ${user.phone}`;
+        const cardReset = reset?.userId === user.id ? reset : null;
+        return (
+          <article key={user.id} className="cust__card">
+            <p className="cust__name">{user.full_name ?? "Khách"}</p>
+            <p className="cust__phone">{user.phone}</p>
+            <Link
+              to={`/chu-tiem/khach/${user.id}/dat-lich`}
+              className="btn btn--ghost btn--full cust__book"
+            >
+              Đặt lịch hộ
+            </Link>
+
+            {cardReset?.phase === "done" && (
+              <p className="cust__note cust__reset-note">{cardReset.message}</p>
+            )}
+            {cardReset?.phase === "error" && (
+              <p role="alert" className="alert alert--danger">
+                {cardReset.message}
+              </p>
+            )}
+
+            {cardReset ? (
+              cardReset.phase === "done" ? (
+                <Button variant="ghost" onClick={() => guardedSetReset(null)}>
+                  Đã đọc cho khách
+                </Button>
+              ) : (
+                <div className="cust__reset-confirm">
+                  <p className="cust__reset-ask">
+                    {`Cấp mật khẩu mới cho ${who}? Mật khẩu cũ sẽ không dùng được nữa.`}
+                  </p>
+                  <Button
+                    loading={cardReset.phase === "busy"}
+                    onClick={() => void issueReset(user)}
+                  >
+                    Đồng ý cấp
+                  </Button>
+                  <div className="cust__gap" />
+                  <Button
+                    variant="ghost"
+                    disabled={cardReset.phase === "busy"}
+                    onClick={() => guardedSetReset(null)}
+                  >
+                    Không cấp nữa
+                  </Button>
+                </div>
+              )
+            ) : (
+              <div className="cust__reset-trigger">
+                <Button
+                  variant="ghost"
+                  disabled={reset?.phase === "busy"}
+                  onClick={() => guardedSetReset({ userId: user.id, phase: "confirm" })}
+                >
+                  Cấp mật khẩu mới
+                </Button>
+              </div>
+            )}
+          </article>
+        );
+      })}
     </div>
   );
 }

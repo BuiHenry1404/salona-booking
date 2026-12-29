@@ -72,3 +72,9 @@ class User(BaseDocument):
     # nếu không nạn nhân đổi lại mật khẩu mà token của kẻ chiếm vẫn sống tới
     # hết JWT_EXPIRE_MINUTES.
     token_version: int = 0
+
+    # Mã khôi phục 6 số của chủ tiệm; khách luôn để trống. Chỉ lưu hash bcrypt,
+    # không bao giờ đưa vào `UserResponse` hay log.
+    recovery_code_hash: Optional[str] = None
+    # Số lượt MÁY LẠ đã thử mã này. Máy quen đếm riêng ở `KnownDevice.attempts`.
+    recovery_code_attempts: int = 0

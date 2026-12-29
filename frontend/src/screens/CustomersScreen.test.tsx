@@ -1,4 +1,4 @@
-import { render, screen, waitFor } from "@testing-library/react";
+import { act, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { MemoryRouter } from "react-router-dom";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -135,5 +135,337 @@ describe("CustomersScreen", () => {
     const links = await screen.findAllByRole("link", { name: /đặt lịch hộ/i });
     expect(links[0]).toHaveAttribute("href", "/chu-tiem/khach/u1/dat-lich");
     expect(links[1]).toHaveAttribute("href", "/chu-tiem/khach/u2/dat-lich");
+  });
+});
+
+/**
+ * Nút "Cấp mật khẩu mới" — mục 1c. API thật:
+ *   POST /api/v1/admin/users/{user_id}/reset-password (không body) → 200 { password }
+ */
+describe("CustomersScreen — Cấp mật khẩu mới", () => {
+  function cardFor(name: string) {
+    return screen.getByText(name).closest("article") as HTMLElement;
+  }
+
+  /** `resetImpl` quyết định cách POST reset-password trả lời (nhận URL để phân
+   * biệt khách nào, khi test cần hai khách trả lời khác nhau); mọi GET trả `listed`. */
+  function mockApiWithReset(
+    resetImpl: (
+      url: string,
+    ) => Promise<{ ok: boolean; status: number; json: () => Promise<unknown> }>,
+    listed: unknown[] = users,
+  ) {
+    const fn = vi.fn().mockImplementation(async (url: string, init?: { method?: string }) => {
+      if (init?.method === "POST" && String(url).includes("/reset-password")) {
+        return resetImpl(String(url));
+      }
+      return { ok: true, status: 200, json: async () => listed };
+    });
+    vi.stubGlobal("fetch", fn);
+    return fn;
+  }
+
+  it("asks before issuing", async () => {
+    const fetchMock = mockApiWithReset(async () => ({
+      ok: true,
+      status: 200,
+      json: async () => ({ password: "48291736" }),
+    }));
+    renderScreen();
+    await screen.findByText("Cô Lan");
+
+    await userEvent.click(
+      within(cardFor("Cô Lan")).getByRole("button", { name: /cấp mật khẩu mới/i }),
+    );
+
+    expect(
+      within(cardFor("Cô Lan")).getByText(
+        "Cấp mật khẩu mới cho Cô Lan (0912345678)? Mật khẩu cũ sẽ không dùng được nữa.",
+      ),
+    ).toBeInTheDocument();
+    expect(fetchMock.mock.calls.some((c) => String(c[0]).includes("/reset-password"))).toBe(
+      false,
+    );
+  });
+
+  it("cancel issues nothing", async () => {
+    const fetchMock = mockApiWithReset(async () => ({
+      ok: true,
+      status: 200,
+      json: async () => ({ password: "48291736" }),
+    }));
+    renderScreen();
+    await screen.findByText("Cô Lan");
+
+    await userEvent.click(
+      within(cardFor("Cô Lan")).getByRole("button", { name: /cấp mật khẩu mới/i }),
+    );
+    await userEvent.click(within(cardFor("Cô Lan")).getByRole("button", { name: /không cấp nữa/i }));
+
+    expect(
+      within(cardFor("Cô Lan")).getByRole("button", { name: /cấp mật khẩu mới/i }),
+    ).toBeInTheDocument();
+    expect(fetchMock.mock.calls.some((c) => String(c[0]).includes("/reset-password"))).toBe(
+      false,
+    );
+  });
+
+  it("shows the password in that customer's card", async () => {
+    const fetchMock = mockApiWithReset(async () => ({
+      ok: true,
+      status: 200,
+      json: async () => ({ password: "48291736" }),
+    }));
+    renderScreen();
+    await screen.findByText("Cô Lan");
+
+    await userEvent.click(
+      within(cardFor("Cô Lan")).getByRole("button", { name: /cấp mật khẩu mới/i }),
+    );
+    await userEvent.click(within(cardFor("Cô Lan")).getByRole("button", { name: /đồng ý cấp/i }));
+
+    await waitFor(() =>
+      expect(
+        within(cardFor("Cô Lan")).getByText(
+          "Mật khẩu mới là 48291736 — anh chị đọc cho khách ghi nhớ ngay ạ.",
+        ),
+      ).toBeInTheDocument(),
+    );
+    const postCall = fetchMock.mock.calls.find((c) => String(c[0]).includes("/reset-password"));
+    expect(String(postCall?.[0])).toContain("/api/v1/admin/users/u1/reset-password");
+    expect((postCall?.[1] as { body?: unknown })?.body).toBeUndefined();
+    expect(within(cardFor("Cô Hoa")).queryByText(/mật khẩu mới là/i)).not.toBeInTheDocument();
+  });
+
+  it("double click issues once", async () => {
+    let resolvePending: (() => void) | undefined;
+    const pending = new Promise<void>((resolve) => {
+      resolvePending = resolve;
+    });
+    const fetchMock = mockApiWithReset(async () => {
+      await pending;
+      return { ok: true, status: 200, json: async () => ({ password: "48291736" }) };
+    });
+    renderScreen();
+    await screen.findByText("Cô Lan");
+
+    await userEvent.click(
+      within(cardFor("Cô Lan")).getByRole("button", { name: /cấp mật khẩu mới/i }),
+    );
+    await userEvent.dblClick(within(cardFor("Cô Lan")).getByRole("button", { name: /đồng ý cấp/i }));
+    resolvePending?.();
+    await waitFor(() =>
+      expect(within(cardFor("Cô Lan")).getByText(/mật khẩu mới là/i)).toBeInTheDocument(),
+    );
+
+    expect(
+      fetchMock.mock.calls.filter((c) => String(c[0]).includes("/reset-password")),
+    ).toHaveLength(1);
+  });
+
+  it("hides the password", async () => {
+    mockApiWithReset(async () => ({
+      ok: true,
+      status: 200,
+      json: async () => ({ password: "48291736" }),
+    }));
+    renderScreen();
+    await screen.findByText("Cô Lan");
+
+    await userEvent.click(
+      within(cardFor("Cô Lan")).getByRole("button", { name: /cấp mật khẩu mới/i }),
+    );
+    await userEvent.click(within(cardFor("Cô Lan")).getByRole("button", { name: /đồng ý cấp/i }));
+    await waitFor(() =>
+      expect(within(cardFor("Cô Lan")).getByText(/mật khẩu mới là/i)).toBeInTheDocument(),
+    );
+
+    await userEvent.click(
+      within(cardFor("Cô Lan")).getByRole("button", { name: /đã đọc cho khách/i }),
+    );
+    expect(within(cardFor("Cô Lan")).queryByText(/mật khẩu mới là/i)).not.toBeInTheDocument();
+
+    await userEvent.click(
+      within(cardFor("Cô Lan")).getByRole("button", { name: /cấp mật khẩu mới/i }),
+    );
+    await userEvent.click(within(cardFor("Cô Lan")).getByRole("button", { name: /đồng ý cấp/i }));
+    await waitFor(() =>
+      expect(within(cardFor("Cô Lan")).getByText(/mật khẩu mới là/i)).toBeInTheDocument(),
+    );
+    await userEvent.click(
+      within(cardFor("Cô Hoa")).getByRole("button", { name: /cấp mật khẩu mới/i }),
+    );
+    expect(within(cardFor("Cô Lan")).queryByText(/mật khẩu mới là/i)).not.toBeInTheDocument();
+  });
+
+  it("error stays in the card", async () => {
+    mockApiWithReset(async () => ({
+      ok: false,
+      status: 500,
+      json: async () => ({ detail: "Lỗi máy chủ" }),
+    }));
+    renderScreen();
+    await screen.findByText("Cô Lan");
+
+    await userEvent.click(
+      within(cardFor("Cô Lan")).getByRole("button", { name: /cấp mật khẩu mới/i }),
+    );
+    await userEvent.click(within(cardFor("Cô Lan")).getByRole("button", { name: /đồng ý cấp/i }));
+
+    await waitFor(() =>
+      expect(within(cardFor("Cô Lan")).getByRole("alert")).toHaveTextContent("Lỗi máy chủ"),
+    );
+    expect(within(cardFor("Cô Hoa")).queryByRole("alert")).not.toBeInTheDocument();
+  });
+
+  it("nameless customer", async () => {
+    const nameless = [
+      { id: "u1", phone: "0912345678", full_name: null, role: "user", is_active: true },
+      { id: "u2", phone: "0987654321", full_name: "Cô Hoa", role: "user", is_active: true },
+    ];
+    mockApiWithReset(
+      async () => ({ ok: true, status: 200, json: async () => ({ password: "48291736" }) }),
+      nameless,
+    );
+    renderScreen();
+    await screen.findByText("0912345678");
+
+    const card = screen.getByText("0912345678").closest("article") as HTMLElement;
+    await userEvent.click(within(card).getByRole("button", { name: /cấp mật khẩu mới/i }));
+
+    expect(
+      within(card).getByText(
+        "Cấp mật khẩu mới cho khách số 0912345678? Mật khẩu cũ sẽ không dùng được nữa.",
+      ),
+    ).toBeInTheDocument();
+  });
+
+  it("blocks other password reissues while one is pending, then re-enables on success", async () => {
+    let resolveA: (() => void) | undefined;
+    const pendingA = new Promise<void>((resolve) => {
+      resolveA = resolve;
+    });
+    const fetchMock = mockApiWithReset(async (url) => {
+      if (url.includes("/u1/")) {
+        await pendingA;
+        return { ok: true, status: 200, json: async () => ({ password: "48291736" }) };
+      }
+      return { ok: true, status: 200, json: async () => ({ password: "99999999" }) };
+    });
+    renderScreen();
+    await screen.findByText("Cô Lan");
+
+    // Cô Lan (A): hỏi rồi đồng ý cấp — request treo.
+    await userEvent.click(
+      within(cardFor("Cô Lan")).getByRole("button", { name: /cấp mật khẩu mới/i }),
+    );
+    await userEvent.click(within(cardFor("Cô Lan")).getByRole("button", { name: /đồng ý cấp/i }));
+
+    // Cô Hoa (B): nút mở còn đó nhưng bị khoá trong lúc A còn treo.
+    const hoaTrigger = within(cardFor("Cô Hoa")).getByRole("button", {
+      name: /cấp mật khẩu mới/i,
+    });
+    expect(hoaTrigger).toBeDisabled();
+    await userEvent.click(hoaTrigger);
+    expect(
+      within(cardFor("Cô Hoa")).queryByText(/cấp mật khẩu mới cho/i),
+    ).not.toBeInTheDocument();
+    expect(
+      fetchMock.mock.calls.filter((c) => String(c[0]).includes("/reset-password")),
+    ).toHaveLength(1);
+
+    resolveA?.();
+    await waitFor(() =>
+      expect(
+        within(cardFor("Cô Lan")).getByText(
+          "Mật khẩu mới là 48291736 — anh chị đọc cho khách ghi nhớ ngay ạ.",
+        ),
+      ).toBeInTheDocument(),
+    );
+
+    // B được mở lại và dùng được bình thường sau khi A xong.
+    expect(
+      within(cardFor("Cô Hoa")).getByRole("button", { name: /cấp mật khẩu mới/i }),
+    ).not.toBeDisabled();
+    await userEvent.click(
+      within(cardFor("Cô Hoa")).getByRole("button", { name: /cấp mật khẩu mới/i }),
+    );
+    await userEvent.click(within(cardFor("Cô Hoa")).getByRole("button", { name: /đồng ý cấp/i }));
+    await waitFor(() =>
+      expect(
+        within(cardFor("Cô Hoa")).getByText(/mật khẩu mới là 99999999/i),
+      ).toBeInTheDocument(),
+    );
+  });
+
+  it("re-enables other password reissues after a failure", async () => {
+    mockApiWithReset(async () => ({
+      ok: false,
+      status: 500,
+      json: async () => ({ detail: "Lỗi máy chủ" }),
+    }));
+    renderScreen();
+    await screen.findByText("Cô Lan");
+
+    await userEvent.click(
+      within(cardFor("Cô Lan")).getByRole("button", { name: /cấp mật khẩu mới/i }),
+    );
+    await userEvent.click(within(cardFor("Cô Lan")).getByRole("button", { name: /đồng ý cấp/i }));
+
+    await waitFor(() =>
+      expect(within(cardFor("Cô Lan")).getByRole("alert")).toHaveTextContent("Lỗi máy chủ"),
+    );
+    expect(
+      within(cardFor("Cô Hoa")).getByRole("button", { name: /cấp mật khẩu mới/i }),
+    ).not.toBeDisabled();
+  });
+
+  it("guards synchronously: a click that lands before any re-render cannot start a second request", async () => {
+    let resolveA: (() => void) | undefined;
+    const pendingA = new Promise<void>((resolve) => {
+      resolveA = resolve;
+    });
+    const fetchMock = mockApiWithReset(async (url) => {
+      if (url.includes("/u1/")) {
+        await pendingA;
+        return { ok: true, status: 200, json: async () => ({ password: "48291736" }) };
+      }
+      return { ok: true, status: 200, json: async () => ({ password: "99999999" }) };
+    });
+    renderScreen();
+    await screen.findByText("Cô Lan");
+
+    await userEvent.click(
+      within(cardFor("Cô Lan")).getByRole("button", { name: /cấp mật khẩu mới/i }),
+    );
+    const confirmBtn = within(cardFor("Cô Lan")).getByRole("button", {
+      name: /đồng ý cấp/i,
+    }) as HTMLButtonElement;
+    const hoaTrigger = within(cardFor("Cô Hoa")).getByRole("button", {
+      name: /cấp mật khẩu mới/i,
+    }) as HTMLButtonElement;
+
+    // Hai click NATIVE trong cùng một act(): B bấm trước khi React kịp
+    // render lại (và do đó trước khi `disabled` của nút B kịp bật lên DOM).
+    act(() => {
+      confirmBtn.click();
+      hoaTrigger.click();
+    });
+
+    // A vẫn đang "busy"; B KHÔNG mở được khối xác nhận của nó.
+    expect(within(cardFor("Cô Lan")).getByText(/đang xử lý/i)).toBeInTheDocument();
+    expect(
+      within(cardFor("Cô Hoa")).queryByText(/cấp mật khẩu mới cho/i),
+    ).not.toBeInTheDocument();
+    expect(
+      fetchMock.mock.calls.filter((c) => String(c[0]).includes("/reset-password")),
+    ).toHaveLength(1);
+
+    resolveA?.();
+    await waitFor(() =>
+      expect(
+        within(cardFor("Cô Lan")).getByText(/mật khẩu mới là 48291736/i),
+      ).toBeInTheDocument(),
+    );
   });
 });

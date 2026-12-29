@@ -1,13 +1,14 @@
+import os
+
 import pytest
 import pytest_asyncio
+from fastapi.testclient import TestClient
 from httpx import ASGITransport, AsyncClient
 from motor.motor_asyncio import AsyncIOMotorClient
-from fastapi.testclient import TestClient
 
-from main import app
-from app.core.config import settings
 from app.api.deps import get_db
 from app.infrastructure.database import drop_legacy_service_id_index, ensure_indexes
+from main import app
 
 pytest_plugins = ("pytest_asyncio",)
 
@@ -15,7 +16,11 @@ pytest_plugins = ("pytest_asyncio",)
 # Replica set một node (docker-compose): `directConnection=true` bắt buộc —
 # thành viên khai báo `mongo:27017`, máy host không phân giải được tên đó.
 TEST_MONGO_URI = "mongodb://localhost:27017/?directConnection=true"
-TEST_DB_NAME = "chatbot_test_db"
+# Chạy song song nhiều bộ test (mỗi worktree một DB) thì đặt biến này.
+# `clean_db` xoá sạch DB sau mỗi test, nên chỉ nhận tên có tiền tố của DB test.
+TEST_DB_NAME = os.environ.get("TEST_DB_NAME", "chatbot_test_db")
+if not TEST_DB_NAME.startswith("chatbot_test_db"):
+    raise RuntimeError("TEST_DB_NAME phải bắt đầu bằng chatbot_test_db")
 
 
 @pytest_asyncio.fixture

@@ -56,3 +56,17 @@
   text-decoration: none;
   margin-top: var(--s2);
 }
+.cust__reset-trigger {
+  margin-top: var(--s2);
+}
+.cust__reset-confirm {
+  margin-top: var(--s2);
+  display: grid;
+  gap: var(--s2);
+}
+.cust__reset-ask {
+  font-size: 18px;
+}
+.cust__reset-note {
+  margin-top: var(--s2);
+}
