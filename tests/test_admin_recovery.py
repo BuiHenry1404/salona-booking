@@ -538,10 +538,40 @@ async def test_malformed_phone_is_400(stranger, owner):
     ("１２３４５６", NEW_PASSWORD),
     (123456, NEW_PASSWORD),
     ("123456", "a" * 11),
+    ("123456", "a" * 129),
+    ("123456", "matkhau-moi\x00456"),
 ])
-async def test_malformed_body_is_422(stranger, test_db, owner, code, password):
+async def test_malformed_body_is_422(stranger, test_db, owner, get_owner, code, password):
     assert (await recover(stranger, code, password=password)).status_code == 422
     assert await test_db["rate_limits"].count_documents({}) == 0
+    assert (await get_owner())["recovery_code_attempts"] == 0
+
+
+async def test_longest_allowed_password_works(stranger, owner):
+    password = "a" * 128
+    assert (await recover(stranger, owner.code, password=password)).status_code == 204
+    assert (await login(stranger, OWNER_PHONE, password)).status_code == 200
+
+
+@pytest.mark.parametrize("password", ["matkhau\x00123", "a" * 5000])
+async def test_login_with_an_unusable_password_is_a_plain_401(stranger, owner, password):
+    known = await login(stranger, OWNER_PHONE, password)
+    unknown = await login(stranger, UNKNOWN_PHONE, password)
+    wrong = await login(stranger, OWNER_PHONE, "sai-mat-khau")
+    assert [r.status_code for r in (known, unknown, wrong)] == [401, 401, 401]
+    assert known.json() == unknown.json() == wrong.json()
+
+
+@pytest.mark.parametrize("password", ["a" * 129, "matkhau\x00123"])
+async def test_new_account_refuses_an_unusable_password(async_client, test_db, owner, password):
+    token = (await login(async_client, OWNER_PHONE, OLD_PASSWORD)).json()["access_token"]
+    resp = await async_client.post(
+        "/api/v1/auth/users",
+        json={"phone": CUSTOMER_PHONE, "password": password},
+        headers={"Authorization": f"Bearer {token}"},
+    )
+    assert resp.status_code == 422
+    assert await test_db["users"].count_documents({"phone": CUSTOMER_PHONE}) == 0
 
 
 RECOVER_BODY = {"phone": OWNER_PHONE, "recovery_code": "483920", "new_password": NEW_PASSWORD}
@@ -567,7 +597,7 @@ async def test_422_names_the_field_without_echoing_the_input(stranger, url, body
         assert secret not in resp.text
 
 
-@pytest.mark.parametrize("url, field", [(URL, "new_password")])
+@pytest.mark.parametrize("url, field", [(URL, "new_password"), (LOGIN_URL, "password")])
 async def test_surrogate_password_is_422_and_never_logged(stranger, caplog, capfd, url, field):
     """JSON cho phép escape một nửa cặp surrogate; chuỗi đó không mã hoá UTF-8
     được, nên trả nó về trong `input` là handler sập và traceback mang mật khẩu."""

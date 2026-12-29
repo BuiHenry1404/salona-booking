@@ -141,6 +141,25 @@ def test_main_prints_vietnamese_business_error_and_returns_1(on_test_db, monkeyp
     assert captured.out == ""
 
 
+@pytest.mark.parametrize("mode", [["--name", "Chủ tiệm"], ["--reset"]])
+@pytest.mark.parametrize("password, message", [
+    ("a" * 129, "Dạ mật khẩu dài tối đa 128 ký tự thôi ạ"),
+    ("a" * 5000, "Dạ mật khẩu dài tối đa 128 ký tự thôi ạ"),
+    ("matkhau\x00admin-123", "Dạ mật khẩu có ký tự không dùng được, anh chị chọn mật khẩu khác giúp em ạ"),
+])
+def test_main_refuses_an_unusable_password(
+    on_test_db, monkeypatch, capsys, mode, password, message
+):
+    monkeypatch.setattr("sys.stdin", io.StringIO(password + "\n"))
+
+    rc = create_admin.main(["--phone", ADMIN_PHONE, "--password-stdin", *mode])
+
+    captured = capsys.readouterr()
+    assert rc == 1
+    assert captured.err.strip() == message
+    assert captured.out == ""
+
+
 def test_main_rejects_reset_and_new_code_together(on_test_db):
     with pytest.raises(SystemExit):
         create_admin.main(["--phone", ADMIN_PHONE, "--reset", "--new-code"])

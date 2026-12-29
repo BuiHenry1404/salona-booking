@@ -20,6 +20,7 @@ from motor.motor_asyncio import AsyncIOMotorDatabase
 
 from app.core.config import settings
 from app.core.errors import AppError, NotFoundError
+from app.core.security import MAX_PASSWORD_LENGTH
 from app.infrastructure.database import create_mongodb_connection, ensure_indexes
 from app.services.auth import AuthService
 
@@ -34,9 +35,19 @@ class PasswordMismatchError(AppError):
     message = "Hai lần nhập mật khẩu không khớp"
 
 
-def _check_password_length(password: str) -> None:
+class UnusablePasswordError(AppError):
+    message = "Dạ mật khẩu có ký tự không dùng được, anh chị chọn mật khẩu khác giúp em ạ"
+
+
+def _check_password(password: str) -> None:
     if len(password) < MIN_PASSWORD_LENGTH:
         raise WeakPasswordError()
+    if len(password) > MAX_PASSWORD_LENGTH:
+        raise UnusablePasswordError(
+            f"Dạ mật khẩu dài tối đa {MAX_PASSWORD_LENGTH} ký tự thôi ạ"
+        )
+    if "\x00" in password:
+        raise UnusablePasswordError()
 
 
 async def _find_admin(db: AsyncIOMotorDatabase, phone: str):
@@ -51,7 +62,7 @@ async def create_admin(
     db: AsyncIOMotorDatabase, phone: str, name: Optional[str], password: str
 ) -> str:
     """Tạo admin mới, trả mã khôi phục 6 số."""
-    _check_password_length(password)
+    _check_password(password)
     svc = AuthService(db)
     user = await svc.create_user(phone, password, name, role="admin")
     return await svc.issue_recovery_code(str(user.id))
@@ -59,7 +70,7 @@ async def create_admin(
 
 async def reset_admin(db: AsyncIOMotorDatabase, phone: str, password: str) -> str:
     """Đặt lại mật khẩu của admin đã có, trả mã khôi phục mới."""
-    _check_password_length(password)
+    _check_password(password)
     svc = AuthService(db)
     return await svc.reset_admin_password(phone, password)
 

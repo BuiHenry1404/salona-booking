@@ -5,11 +5,15 @@ from typing import Any, Optional
 import jwt
 from fastapi import HTTPException, status
 from passlib.context import CryptContext
+from passlib.exc import PasswordSizeError, PasswordValueError
 
 from app.core.clock import now_utc
 from app.core.config import settings
 
 pwd_context = CryptContext(schemes=["bcrypt"], deprecated="auto")
+
+# Trần cho mật khẩu ĐẶT MỚI, để không bao giờ chạm mức passlib từ chối băm.
+MAX_PASSWORD_LENGTH = 128
 
 
 def create_access_token(data: dict[str, Any], expires_delta: Optional[timedelta] = None) -> str:
@@ -58,8 +62,15 @@ def verify_token(token: str) -> dict[str, Any]:
 
 
 def verify_password(plain_password: str, hashed_password: str) -> bool:
-    """Verify a password against its hash."""
-    return pwd_context.verify(plain_password, hashed_password)
+    """Verify a password against its hash.
+
+    passlib ném lỗi với mật khẩu có ký tự NUL hoặc dài quá 4096 ký tự. Mật khẩu
+    như vậy không bao giờ được đặt, nên nó chỉ là một mật khẩu sai.
+    """
+    try:
+        return pwd_context.verify(plain_password, hashed_password)
+    except (PasswordValueError, PasswordSizeError):
+        return False
 
 
 def get_password_hash(password: str) -> str:

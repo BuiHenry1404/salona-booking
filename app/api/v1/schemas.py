@@ -1,14 +1,36 @@
 from datetime import date, datetime
-from typing import List, Literal, Optional
+from typing import Annotated, List, Literal, Optional
 
-from pydantic import BaseModel, Field, model_validator
+from pydantic import AfterValidator, BaseModel, Field, model_validator
 
+from app.core.security import MAX_PASSWORD_LENGTH
 from app.services.appointment import ServiceRef
+
+
+def _without_nul(password: str) -> str:
+    if "\x00" in password:
+        raise ValueError("Mật khẩu có ký tự không dùng được")
+    return password
+
+
+def _encodable(password: str) -> str:
+    """JSON escape được nửa cặp surrogate; bcrypt không băm được chuỗi đó."""
+    try:
+        password.encode()
+    except UnicodeEncodeError:
+        raise ValueError("Mật khẩu có ký tự không dùng được") from None
+    return password
+
+
+# Mật khẩu đặt mới; mỗi schema tự thêm độ dài tối thiểu của nó.
+NewPassword = Annotated[
+    str, Field(max_length=MAX_PASSWORD_LENGTH), AfterValidator(_without_nul)
+]
 
 
 class LoginRequest(BaseModel):
     phone: str
-    password: str
+    password: Annotated[str, AfterValidator(_encodable)]
 
 
 class TokenResponse(BaseModel):
@@ -26,7 +48,7 @@ class TokenResponse(BaseModel):
 
 class CreateUserRequest(BaseModel):
     phone: str
-    password: str = Field(..., min_length=4)
+    password: NewPassword = Field(..., min_length=4)
     full_name: Optional[str] = None
     role: Literal["user", "admin"] = "user"
 
@@ -37,7 +59,7 @@ class AdminResetPasswordRequest(BaseModel):
 
     phone: str
     recovery_code: str = Field(..., pattern=r"^[0-9]{6}$")
-    new_password: str = Field(..., min_length=12)
+    new_password: NewPassword = Field(..., min_length=12)
 
 
 class ResetCustomerPasswordResponse(BaseModel):
