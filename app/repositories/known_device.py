@@ -3,6 +3,7 @@ from typing import Optional
 
 from bson import ObjectId
 from motor.motor_asyncio import AsyncIOMotorDatabase
+from pymongo import ReturnDocument
 
 from app.core.clock import now_utc
 from app.models.known_device import KnownDevice
@@ -37,8 +38,22 @@ class KnownDeviceRepository(BaseRepository[KnownDevice]):
             "attempts": {"$lt": DEVICE_MAX_ATTEMPTS},
         })
 
+    async def claim_attempt(self, token_hash: str) -> Optional[KnownDevice]:
+        """Trừ một lượt thử mã khôi phục, trả bản ghi SAU khi tăng.
+
+        `None` = hết lượt hoặc bản ghi vừa bị xoá. Lọc và tăng trong cùng một
+        lệnh để các request song song không cùng lọt.
+        """
+        doc = await self.collection.find_one_and_update(
+            {"token_hash": token_hash, "attempts": {"$lt": DEVICE_MAX_ATTEMPTS}},
+            {"$inc": {"attempts": 1}},
+            return_document=ReturnDocument.AFTER,
+        )
+        return KnownDevice(**doc) if doc else None
+
     async def touch(self, device_id: str, expires_at: datetime) -> bool:
-        """Gia hạn sau một lần đăng nhập đúng. `False` = bản ghi vừa bị xoá."""
+        """Đặt lại lượt thử và hạn dùng sau một lần đăng nhập hoặc nhập mã đúng.
+        `False` = bản ghi vừa bị xoá."""
         now = now_utc()
         result = await self.collection.update_one(
             {"_id": ObjectId(device_id)},

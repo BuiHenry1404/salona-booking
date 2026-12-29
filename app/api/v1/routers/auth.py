@@ -5,6 +5,7 @@ from motor.motor_asyncio import AsyncIOMotorDatabase
 
 from app.api.deps import get_current_user, get_db, require_admin
 from app.api.v1.schemas import (
+    AdminResetPasswordRequest,
     CreateUserRequest,
     LoginRequest,
     TokenResponse,
@@ -54,6 +55,10 @@ def _set_device_cookie(response: Response, raw: str) -> None:
     )
 
 
+def _client_ip(request: Request) -> str:
+    return request.client.host if request.client else "unknown"
+
+
 def _to_response(user: User) -> UserResponse:
     return UserResponse(
         id=str(user.id), phone=user.phone, full_name=user.full_name,
@@ -69,9 +74,10 @@ async def login(
     known_device: Optional[str] = Cookie(default=None, alias=DEVICE_COOKIE),
     db: AsyncIOMotorDatabase = Depends(get_db),
 ):
-    ip = request.client.host if request.client else "unknown"
     svc = AuthService(db)
-    user = await svc.authenticate(payload.phone, payload.password, ip=ip, device_token=known_device)
+    user = await svc.authenticate(
+        payload.phone, payload.password, ip=_client_ip(request), device_token=known_device
+    )
     if not user:
         raise HTTPException(status.HTTP_401_UNAUTHORIZED, "Số điện thoại hoặc mật khẩu không đúng")
     _set_refresh_cookie(response, await svc.issue_refresh_token(str(user.id), user.token_version))
@@ -107,6 +113,26 @@ async def logout(
     if refresh_token:
         await AuthService(db).revoke_refresh_family(refresh_token)
     response.delete_cookie(REFRESH_COOKIE, path=COOKIE_PATH)
+
+
+@router.post(
+    "/admin/reset-password", status_code=status.HTTP_204_NO_CONTENT, include_in_schema=False
+)
+async def reset_admin_password(
+    payload: AdminResetPasswordRequest,
+    request: Request,
+    known_device: Optional[str] = Cookie(default=None, alias=DEVICE_COOKIE),
+    db: AsyncIOMotorDatabase = Depends(get_db),
+):
+    """Chủ tiệm tự đổi mật khẩu bằng mã khôi phục. Không bao giờ đặt hay xoá
+    cookie ở đây: header sẽ lộ ra SĐT nào là chủ tiệm."""
+    await AuthService(db).reset_admin_password_with_code(
+        payload.phone,
+        payload.recovery_code,
+        payload.new_password,
+        ip=_client_ip(request),
+        device_token=known_device,
+    )
 
 
 @router.post("/users", response_model=UserResponse, status_code=status.HTTP_201_CREATED)

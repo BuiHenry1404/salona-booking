@@ -19,7 +19,7 @@ from app.core.phone import InvalidPhoneError, normalize_phone
 from app.core.security import DUMMY_PASSWORD_HASH, get_password_hash, verify_password
 from app.models.known_device import KnownDevice
 from app.models.user import Role, User
-from app.repositories.known_device import KnownDeviceRepository
+from app.repositories.known_device import DEVICE_MAX_ATTEMPTS, KnownDeviceRepository
 from app.repositories.refresh_token import RefreshTokenRepository
 from app.repositories.user import UserRepository
 from app.services.rate_limit import RateLimitService
@@ -41,6 +41,10 @@ REFRESH_GRACE_SECONDS = 30
 DEVICE_DAYS = 365
 # Mỗi tài khoản nhớ tối đa chừng này máy.
 DEVICE_CAP = 5
+
+# Máy lạ gửi mã khôi phục tối đa chừng này lần mỗi cửa sổ, tính theo SĐT và theo IP.
+RECOVERY_LIMIT = 5
+RECOVERY_WINDOW_SECONDS = 3600
 
 
 def _hash_token(raw: str) -> str:
@@ -183,6 +187,112 @@ class AuthService:
             "customer_password_reset", extra={"user_id": str(user.id), "actor_id": actor_id}
         )
         return new_password
+
+    async def issue_recovery_code(self, user_id: str) -> str:
+        """Cấp mã khôi phục mới cho chủ tiệm, mã cũ hết hiệu lực. Mã thô chỉ có
+        ở giá trị trả về, DB chỉ giữ hash."""
+        code = f"{secrets.randbelow(10**6):06d}"
+        await self.user_repo.set_recovery_code(user_id, get_password_hash(code))
+        return code
+
+    async def reset_admin_password(self, phone: str, new_password: str) -> str:
+        """Chỉ `create_admin.py --reset` gọi (qua SSH). Trả mã khôi phục mới."""
+        user = await self.user_repo.get_by_phone(phone)
+        if user is None or user.role != "admin" or not user.is_active:
+            raise NotFoundError("Không tìm thấy tài khoản với số này")
+
+        user_id = str(user.id)
+        await self._change_admin_password(user, new_password)
+        await self.device_repo.delete_for_user(user_id)
+        return await self.issue_recovery_code(user_id)
+
+    async def reset_admin_password_with_code(
+        self, phone: str, code: str, new_password: str, ip: str,
+        device_token: Optional[str] = None,
+    ) -> None:
+        """Chủ tiệm tự đổi mật khẩu bằng mã khôi phục (mục 1b của spec).
+
+        Mọi nhánh hỏng ném cùng một lỗi và chạy đúng một lần bcrypt, để người
+        lạ không biết SĐT nào là của chủ tiệm.
+        """
+        phone = normalize_phone(phone)
+        user = await self.user_repo.get_by_phone(phone)
+        device = await self.find_known_device(user, device_token)
+        # Khách cũng có máy quen. Không loại ra thì khách gửi cookie và SĐT của
+        # chính mình sẽ né được mọi hạn mức.
+        if device and user.role != "admin":
+            device = None
+        if device is None:
+            await self.rate_limit.check_and_hit(
+                f"adminreset:ip:{ip}", RECOVERY_LIMIT, RECOVERY_WINDOW_SECONDS
+            )
+            await self.rate_limit.check_and_hit(
+                f"adminreset:phone:{phone}", RECOVERY_LIMIT, RECOVERY_WINDOW_SECONDS
+            )
+
+        if user is not None and (user.role != "admin" or not user.is_active):
+            user = None
+
+        # Trừ lượt TRƯỚC khi so mã, nếu không một loạt request bắn cùng lúc đều
+        # được đoán.
+        if device:
+            device, code_hash = await self._claim_device_attempt(user, device)
+        else:
+            code_hash = await self._claim_stranger_attempt(user)
+
+        code_matches = verify_password(code, code_hash or DUMMY_PASSWORD_HASH)
+        if not code_hash or not code_matches:
+            if device and device.attempts >= DEVICE_MAX_ATTEMPTS:
+                await self.device_repo.delete(str(device.id))
+            raise NotFoundError("Không tìm thấy tài khoản với số này")
+
+        user_id = str(user.id)
+        await self._change_admin_password(user, new_password)
+        if device:
+            # Giữ máy vừa dùng, không thì chủ tiệm lại thành người lạ và có thể
+            # bị spam chặn đăng nhập. Không đụng `recovery_code_attempts`, kẻo
+            # người lạ có thêm lượt.
+            await self.device_repo.delete_for_user(user_id, keep_token_hash=device.token_hash)
+            await self.device_repo.touch(str(device.id), device.expires_at)
+        else:
+            await self.device_repo.delete_for_user(user_id)
+            await self.user_repo.clear_recovery_attempts(user_id)
+
+    async def _claim_device_attempt(
+        self, user: User, device: KnownDevice
+    ) -> Tuple[Optional[KnownDevice], Optional[str]]:
+        """Trừ lượt trên chính máy quen. Trả (bản ghi sau khi trừ, hash mã để so).
+
+        Hash là `None` khi không có gì để so: chưa có mã, hoặc máy vừa hết lượt.
+        """
+        if not user.recovery_code_hash:
+            return None, None
+        claimed = await self.device_repo.claim_attempt(device.token_hash)
+        if claimed is None:
+            return None, None
+        # Đọc lại sau khi trừ: mã vừa bị `--new-code` thay thì không còn dùng được.
+        current = await self.user_repo.get_by_id(str(user.id))
+        return claimed, current.recovery_code_hash if current else None
+
+    async def _claim_stranger_attempt(self, admin: Optional[User]) -> Optional[str]:
+        """Trừ lượt của máy lạ. Trả hash mã để so, `None` là không có gì để so.
+
+        Không có chủ tiệm khớp SĐT thì vẫn chạy đúng lệnh đó với id không tồn
+        tại, để số truy vấn không lộ ra SĐT nào là của chủ tiệm.
+        """
+        user_id = str(admin.id) if admin else str(ObjectId())
+        code_hash = (admin.recovery_code_hash if admin else None) or ""
+        if await self.user_repo.claim_recovery_attempt(user_id, code_hash):
+            return code_hash
+        return None
+
+    async def _change_admin_password(self, user: User, new_password: str) -> None:
+        """Phải chạy TRƯỚC khi xoá `known_devices`: `remember_device` dựa vào
+        `token_version` đã tăng để bỏ máy vừa ghi bằng mật khẩu cũ."""
+        user_id = str(user.id)
+        await self.user_repo.set_password(user_id, get_password_hash(new_password))
+        await self.revoke_all_refresh_tokens(user_id)
+        logger.info("admin_password_reset", phone=user.phone)
 
     async def issue_refresh_token(
         self, user_id: str, token_version: int, family_id: Optional[str] = None

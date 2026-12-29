@@ -31,6 +31,15 @@ class CreateUserRequest(BaseModel):
     role: Literal["user", "admin"] = "user"
 
 
+class AdminResetPasswordRequest(BaseModel):
+    """Mã là chuỗi để giữ số 0 đứng đầu. `[0-9]` chứ không `\\d`: `\\d` của
+    pydantic nhận cả chữ số ngoài ASCII."""
+
+    phone: str
+    recovery_code: str = Field(..., pattern=r"^[0-9]{6}$")
+    new_password: str = Field(..., min_length=12)
+
+
 class ResetCustomerPasswordResponse(BaseModel):
     password: str
 
