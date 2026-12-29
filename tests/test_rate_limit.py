@@ -108,3 +108,29 @@ async def test_concurrent_chat_admissions_survive_restart_and_respect_limit(test
         await RateLimitService(test_db).check_and_hit(key, 2, 3600, turn_id=turn_id)
     assert await test_db.rate_limits.count_documents({"key": key}) == 2
     assert await test_db.salon_turns.count_documents({"quota_accepted": True}) == 2
+
+
+async def test_reserve_rejects_past_the_limit_without_leaving_a_mark(test_db):
+    from datetime import timedelta
+
+    svc = RateLimitService(test_db)
+    for _ in range(3):
+        await svc.reserve("k", 3, 900)
+    with pytest.raises(RateLimitedError):
+        await svc.reserve("k", 3, 900)
+
+    marks = await test_db["rate_limits"].find({"key": "k"}).to_list(length=None)
+    assert len(marks) == 3
+    # Thiếu `expires_at` thì TTL không dọn được dấu.
+    assert all(m["expires_at"] - m["created_at"] == timedelta(seconds=900) for m in marks)
+
+
+async def test_release_removes_only_its_own_mark(test_db):
+    svc = RateLimitService(test_db)
+    released = await svc.reserve("k", 3, 900)
+    kept = await svc.reserve("k", 3, 900)
+
+    await svc.release(released)
+
+    marks = await test_db["rate_limits"].find({"key": "k"}).to_list(length=None)
+    assert [m["_id"] for m in marks] == [kept]

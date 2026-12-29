@@ -3,6 +3,7 @@ import secrets
 from datetime import timedelta
 from typing import Optional, Tuple
 
+from bson import ObjectId
 from motor.motor_asyncio import AsyncIOMotorDatabase
 
 from app.core.clock import now_utc
@@ -11,10 +12,11 @@ from app.core.errors import (
     InvalidRefreshTokenError,
     NotFoundError,
     PhoneTakenError,
+    RateLimitedError,
 )
 from app.core.logging import get_logger
 from app.core.phone import InvalidPhoneError, normalize_phone
-from app.core.security import get_password_hash, verify_password
+from app.core.security import DUMMY_PASSWORD_HASH, get_password_hash, verify_password
 from app.models.user import Role, User
 from app.repositories.refresh_token import RefreshTokenRepository
 from app.repositories.user import UserRepository
@@ -47,8 +49,9 @@ class AuthService:
     async def authenticate(self, phone: str, password: str, ip: str) -> Optional[User]:
         """Trả về `None` nếu sai, ném `RateLimitedError` nếu đã bị khoá tạm.
 
-        Kiểm hạn mức TRƯỚC khi so mật khẩu, và chỉ ghi dấu khi sai — xem
-        `RateLimitService.check`.
+        Giữ chỗ trong hạn mức TRƯỚC khi so mật khẩu, đúng mới trả lại. Nếu chỉ
+        ghi dấu sau khi sai thì một loạt request bắn cùng lúc đều thấy bộ đếm
+        còn trống và đều được đoán. Sai, hoặc lỗi giữa chừng, thì dấu ở lại.
 
         SĐT không đúng định dạng vẫn tính vào hạn mức theo IP, nếu không kẻ dò
         chỉ cần đổi SĐT mỗi lần là thoát giới hạn.
@@ -59,18 +62,32 @@ class AuthService:
         except InvalidPhoneError:
             pass
 
-        for key in keys:
-            await self.rate_limit.check(
-                key, settings.login_max_attempts, settings.login_window_seconds
-            )
-
         user = await self.user_repo.get_by_phone(phone)
-        if user and user.is_active and verify_password(password, user.hashed_password):
-            return user
+        mark_ids = await self._reserve_login_attempt(keys)
 
-        for key in keys:
-            await self.rate_limit.hit(key, settings.login_window_seconds)
-        return None
+        # Luôn chạy đúng một lần bcrypt, kể cả khi không có tài khoản để so.
+        can_log_in = user is not None and user.is_active
+        password_hash = user.hashed_password if can_log_in else DUMMY_PASSWORD_HASH
+        if not verify_password(password, password_hash) or not can_log_in:
+            return None
+
+        for mark_id in mark_ids:
+            await self.rate_limit.release(mark_id)
+        return user
+
+    async def _reserve_login_attempt(self, keys: list[str]) -> list[ObjectId]:
+        """Giữ chỗ trên mọi khoá; một khoá đã đầy thì trả lại các khoá đã giữ."""
+        mark_ids: list[ObjectId] = []
+        try:
+            for key in keys:
+                mark_ids.append(await self.rate_limit.reserve(
+                    key, settings.login_max_attempts, settings.login_window_seconds
+                ))
+        except RateLimitedError:
+            for mark_id in mark_ids:
+                await self.rate_limit.release(mark_id)
+            raise
+        return mark_ids
 
     async def create_user(
         self, phone: str, password: str, full_name: Optional[str], role: Role = "user"

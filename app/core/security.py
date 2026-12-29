@@ -1,3 +1,4 @@
+import secrets
 from datetime import timedelta
 from typing import Any, Optional
 
@@ -64,3 +65,9 @@ def verify_password(plain_password: str, hashed_password: str) -> bool:
 def get_password_hash(password: str) -> str:
     """Hash a password."""
     return pwd_context.hash(password)
+
+
+# Dùng khi không có hash thật để so (SĐT không tồn tại, tài khoản bị khoá), để
+# thời gian trả lời không lộ số nào có tài khoản. Phải là hash bcrypt thật cùng
+# độ khó; chuỗi gốc là ngẫu nhiên nên không mật khẩu nào khớp.
+DUMMY_PASSWORD_HASH: str = get_password_hash(secrets.token_urlsafe(32))
