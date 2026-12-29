@@ -9,6 +9,7 @@ import { todayInVn, useAdminFeed } from "./useAdminFeed";
 /** Socket giả theo semantics socket.io-client: off(event, handler) chỉ gỡ
  * đúng handler đó; offs ghi lại mọi lượt off để assert cleanup. */
 class FakeSocket {
+  connected = false;
   handlers = new Map<string, Set<(data?: unknown) => void>>();
   offs: Array<{ event: string; handler?: (data?: unknown) => void }> = [];
 
@@ -34,6 +35,7 @@ class FakeSocket {
 
 let socket: FakeSocket;
 let released = 0;
+let token = "tok";
 
 vi.mock("../lib/socket", () => ({
   acquireSocket: () => socket,
@@ -42,7 +44,7 @@ vi.mock("../lib/socket", () => ({
   },
 }));
 
-vi.mock("../auth/AuthContext", () => ({ useAuth: () => ({ token: "tok" }) }));
+vi.mock("../auth/AuthContext", () => ({ useAuth: () => ({ token }) }));
 
 /** Lịch hẹn mẫu — đúng payload 5 field của appointment_created. start_at phải
  * rơi vào NGÀY HÔM NAY theo giờ VN (day mặc định của hook là hôm nay thật,
@@ -83,6 +85,7 @@ async function flush() {
 beforeEach(() => {
   socket = new FakeSocket();
   released = 0;
+  token = "tok";
 });
 
 afterEach(() => {
@@ -212,5 +215,122 @@ describe("useAdminFeed — lỗi", () => {
     expect(result.current.error).toBeTruthy();
     expect(result.current.error).not.toMatch(/TypeError|Failed to fetch|internal error/i);
     expect(result.current.appointments).toEqual([]);
+  });
+});
+
+describe("useAdminFeed — nối lại socket", () => {
+  /** Socket nối (lại) xong: connected bật trước rồi mới phát "connect". */
+  function connect() {
+    socket.connected = true;
+    act(() => socket.fire("connect"));
+  }
+
+  function disconnect() {
+    socket.connected = false;
+    act(() => socket.fire("disconnect", "io server disconnect"));
+  }
+
+  it("10. connect đầu tiên quanh lúc mount: không nạp lần hai", async () => {
+    const fn = mockFetch([APPT_A1]);
+    renderHook(() => useAdminFeed());
+
+    connect();
+    await flush();
+
+    expect(fn).toHaveBeenCalledTimes(1);
+  });
+
+  it("11. nối lại: nạp đúng một lần, lịch bị lỡ hiện ra, lịch đã hủy biến mất", async () => {
+    const missed = { ...APPT_A1, id: "a2" };
+    const fn = mockFetch([APPT_A1], [missed]);
+    const { result } = renderHook(() => useAdminFeed());
+    connect();
+    await flush();
+    expect(result.current.appointments).toEqual([APPT_A1]);
+
+    disconnect();
+    connect();
+    await flush();
+
+    expect(fn).toHaveBeenCalledTimes(2);
+    expect(result.current.appointments).toEqual([missed]);
+  });
+
+  it("12. mount khi socket dùng chung đã nối sẵn: connect kế tiếp là nối lại", async () => {
+    socket.connected = true;
+    const fn = mockFetch([], [APPT_A1]);
+    const { result } = renderHook(() => useAdminFeed());
+    await flush();
+    expect(fn).toHaveBeenCalledTimes(1);
+
+    disconnect();
+    connect();
+    await flush();
+
+    expect(fn).toHaveBeenCalledTimes(2);
+    expect(result.current.appointments).toEqual([APPT_A1]);
+  });
+
+  it("13. đổi ngày rồi nối lại: nạp ngày ĐANG xem, không phải ngày cũ", async () => {
+    socket.connected = true;
+    const fn = mockFetch();
+    const { rerender } = renderHook(({ day }) => useAdminFeed(day), {
+      initialProps: { day: todayInVn() },
+    });
+    await flush();
+    const nextDay = wrongDay();
+    rerender({ day: nextDay });
+    await flush();
+    expect(fn).toHaveBeenCalledTimes(2);
+
+    disconnect();
+    connect();
+    await flush();
+
+    expect(fn).toHaveBeenCalledTimes(3);
+    expect(String(fn.mock.calls[2]?.[0])).toContain(`/appointments/day/${nextDay}`);
+  });
+
+  it("14. nối lại bằng token mới (socket bị thay): vẫn nạp lại đúng một lần", async () => {
+    const fn = mockFetch([], [APPT_A1]);
+    const { result, rerender } = renderHook(() => useAdminFeed());
+    connect();
+    await flush();
+    disconnect();
+
+    // Hết hạn token: refresh đổi token → effect chạy lại, consumer cuối trả
+    // socket cũ nên acquireSocket() dựng socket MỚI, chưa từng "connect".
+    socket = new FakeSocket();
+    token = "tok-moi";
+    rerender();
+    await flush();
+    expect(fn).toHaveBeenCalledTimes(1);
+
+    connect();
+    await flush();
+
+    expect(fn).toHaveBeenCalledTimes(2);
+    expect(result.current.appointments).toEqual([APPT_A1]);
+  });
+
+  it("15. unmount: gỡ đúng handler connect của mình, connect sau đó không nạp", async () => {
+    const other = vi.fn();
+    socket.on("connect", other);
+    const fn = mockFetch();
+    const view = renderHook(() => useAdminFeed());
+    connect();
+    await flush();
+    const own = [...(socket.handlers.get("connect") ?? [])].filter((h) => h !== other);
+    expect(own).toHaveLength(1);
+
+    view.unmount();
+
+    expect(socket.offs.filter((o) => o.event === "connect")).toEqual([
+      { event: "connect", handler: own[0] },
+    ]);
+    expect([...(socket.handlers.get("connect") ?? [])]).toEqual([other]);
+    connect();
+    await flush();
+    expect(fn).toHaveBeenCalledTimes(1);
   });
 });
