@@ -99,7 +99,7 @@ Index duy nhất `(user_id, day)`, chỉ tạo trong `ensure_indexes` lúc khở
 - `RUNBOOK.md`, `CONTEXT.md` (đang có sửa đổi chưa commit của chủ dự án: chỉ stage phần của gói này), `PROD_CHECKLIST.md` REL-05, tên collection trong hai ảnh kiến trúc.
 - Lời ghi cũ: `app/core/config.py`, `app/models/conversation_thread.py`, `app/repositories/conversation_thread.py`, `docs/ARCH_SECURITY_REVIEW.md`.
 - Test đọc thẳng `conversations`: `tests/salon/turn/test_run.py`, `tests/test_conversation.py`, `tests/test_api_flow.py`. Chú ý hai test trong `test_run.py` khẳng định `conversations` **rỗng**: không đổi tên thì chúng luôn xanh dù code sai.
-- `tests/test_startup.py` khởi động app trên DB trong `.env`, nên DB dev phải chuyển dữ liệu trước khi chạy cả bộ test. Sao lưu DB dev và hỏi chủ dự án trước khi chạy `--apply`.
+- `tests/test_startup.py` khởi động app trên DB trong `.env`, nên DB dev phải chuyển dữ liệu trước khi chạy cả bộ test. DB dev không cần sao lưu *(chủ dự án chốt 2026-12-29)*; DB prod thì vẫn phải.
 - `scripts/drop_legacy_agent_data.py` giữ nguyên, vì nó dọn collection cũ.
 
 ## Kiểm thử
