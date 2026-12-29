@@ -141,6 +141,30 @@ async def test_inactive_user_has_no_known_device(async_client, test_db, lan):
     assert await svc.find_known_device(None, token) is None
 
 
+async def test_a_garbage_cookie_costs_one_lookup_for_every_phone(
+    async_client, test_db, lan, monkeypatch
+):
+    """Tra máy chỉ khi có tài khoản thì thời gian trả lời lộ ra số nào có tài khoản."""
+    inactive_phone, unknown_phone = "0987654321", "0999999999"
+    await AuthService(test_db).create_user(inactive_phone, PASSWORD, "Trần Văn Nam")
+    await test_db["users"].update_one({"phone": inactive_phone}, {"$set": {"is_active": False}})
+    lookups = []
+    original = KnownDeviceRepository.find_valid
+
+    async def counting(self, user_id, token_hash):
+        lookups.append(user_id)
+        return await original(self, user_id, token_hash)
+
+    monkeypatch.setattr(KnownDeviceRepository, "find_valid", counting)
+    counts = {}
+    for phone in (PHONE, inactive_phone, unknown_phone):
+        lookups.clear()
+        use_only_device_cookie(async_client, "khong-phai-token-that")
+        assert (await login(async_client, phone, "sai")).status_code == 401
+        counts[phone] = len(lookups)
+    assert counts == {PHONE: 1, inactive_phone: 1, unknown_phone: 1}
+
+
 async def test_wrong_password_on_a_known_device_marks_only_the_device(async_client, test_db, lan):
     token = device_token(await login(async_client, PHONE, PASSWORD))
     assert (await login(async_client, PHONE, "sai")).status_code == 401
@@ -239,6 +263,18 @@ async def test_new_password_works_on_a_known_device_while_the_phone_is_spammed(
         str(lan.id), actor_id="admin-1"
     )
     assert (await login(async_client, PHONE, new_password)).status_code == 200
+
+
+async def test_customer_reset_keeps_the_known_device(test_db, lan):
+    """Khác với đổi mật khẩu của chủ tiệm: máy quen của khách được giữ (spec 1c)."""
+    svc = AuthService(test_db)
+    token = await svc.remember_device(lan, None)
+    new_password = await svc.reset_customer_password(str(lan.id), actor_id="admin-1")
+    user = await svc.authenticate(PHONE, new_password, ip="1.2.3.4", device_token=token)
+
+    assert await svc.remember_device(user, token) == token
+    docs = await test_db["known_devices"].find().to_list(None)
+    assert [d["token_hash"] for d in docs] == [_hash(token)]
 
 
 async def test_delete_for_user_can_keep_one_device(test_db):

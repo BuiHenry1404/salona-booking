@@ -113,10 +113,16 @@ class AuthService:
         self, user: Optional[User], device_token: Optional[str]
     ) -> Optional[KnownDevice]:
         """`None` = máy lạ. Token của người này không mở đường quen cho SĐT của
-        người khác."""
-        if user is None or not user.is_active or not device_token:
+        người khác.
+
+        Có token thì luôn tra, kể cả khi không có tài khoản: bỏ qua một truy
+        vấn là thời gian trả lời lộ ra số nào có tài khoản.
+        """
+        if not device_token:
             return None
-        return await self.device_repo.find_valid(str(user.id), _hash_token(device_token))
+        # Chuỗi rỗng không trùng `user_id` nào.
+        user_id = str(user.id) if user is not None and user.is_active else ""
+        return await self.device_repo.find_valid(user_id, _hash_token(device_token))
 
     async def remember_device(self, user: User, device_token: Optional[str]) -> Optional[str]:
         """Gọi sau khi đăng nhập đúng. Trả token phải đặt vào cookie.
