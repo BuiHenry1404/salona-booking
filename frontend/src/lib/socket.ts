@@ -1,6 +1,6 @@
 import { io } from "socket.io-client";
 import type { Socket } from "socket.io-client";
-import { api } from "./api";
+import { api, ApiError } from "./api";
 import { session } from "../auth/session";
 
 const BASE = import.meta.env.VITE_API_BASE ?? "";
@@ -8,6 +8,9 @@ const BASE = import.meta.env.VITE_API_BASE ?? "";
 let shared: Socket | null = null;
 let refCount = 0;
 let disposeAuthRecovery: (() => void) | null = null;
+
+/** Chờ bao lâu trước lần thử lại thứ n; hết bảng thì giữ mốc cuối. */
+const RECOVERY_DELAYS_MS = [1000, 2000, 5000, 15_000];
 
 /**
  * Gắn cơ chế phục hồi auth cho RIÊNG một socket instance.
@@ -19,38 +22,55 @@ let disposeAuthRecovery: (() => void) | null = null;
  *
  * Đi qua /auth/me thay vì gọi /auth/refresh trực tiếp: token Bearer chết →
  * api.ts tự refresh bằng cookie HttpOnly → session.save(token mới) → retry.
- * Thất bại thì thôi — api/AuthContext đã quản lý session, không tự clear và
- * không loop vô hạn.
+ * Hết phiên thật (401, hoặc api.ts đã xóa session) thì dừng — api/AuthContext
+ * quản lý session, ở đây không tự clear. Lỗi khác (mất mạng, 5xx) thì thử lại,
+ * giãn dần: sau "io server disconnect" socket.io KHÔNG tự nối lại, bỏ cuộc là
+ * màn hình ngừng cập nhật mà không ai biết.
  *
- * `recoveryInFlight` nằm trong closure của TỪNG socket: socket cũ bị release
- * giữa lúc recovery còn treo không được chặn Recovery của socket mới. Dùng
- * chung cho cả hai đường vào recovery: `connect_error` (handshake bị từ chối)
+ * `recovering` (đang hỏi hoặc đang chờ thử lại) nằm trong closure của TỪNG
+ * socket: socket cũ bị release giữa lúc recovery còn treo không được chặn
+ * recovery của socket mới. Dùng chung cho cả hai đường vào recovery: `connect_error` (handshake bị từ chối)
  * và `disconnect` lý do "io server disconnect" (server chủ động disconnect(sid)
  * vì phiên hết hạn — xem app/realtime/socketio_service.py).
  *
- * Trả về hàm gỡ CẢ HAI handler nội bộ, để caller gọi đúng một lần khi release.
+ * Trả về hàm gỡ CẢ HAI handler nội bộ và hủy lượt thử lại đang chờ, để caller
+ * gọi đúng một lần khi release.
  */
 function installAuthRecovery(socket: Socket): () => void {
-  let recoveryInFlight = false;
+  let recovering = false;
+  let retryTimer: ReturnType<typeof setTimeout> | undefined;
+
+  // Chỉ socket đã khởi tạo recovery này được connect — và chỉ khi nó vẫn còn
+  // là shared hiện tại (chưa bị release thay bằng socket khác), chưa tự nối lại.
+  const needsRecovery = (): boolean => shared === socket && !socket.connected;
+
+  const attempt = (failures: number): void => {
+    api.get("/api/v1/auth/me").then(
+      () => {
+        recovering = false;
+        // Auth callback của lần connect kế tiếp sẽ đọc token mới từ session.
+        if (needsRecovery()) socket.connect();
+      },
+      (err: unknown) => {
+        const unauthorized = err instanceof ApiError && err.status === 401;
+        if (unauthorized || !session.load().token || !needsRecovery()) {
+          recovering = false;
+          return;
+        }
+        const delay = RECOVERY_DELAYS_MS[Math.min(failures, RECOVERY_DELAYS_MS.length - 1)];
+        retryTimer = setTimeout(() => {
+          // Trong lúc chờ, khách có thể đã đăng xuất hoặc socket đã tự nối lại.
+          if (session.load().token && needsRecovery()) attempt(failures + 1);
+          else recovering = false;
+        }, delay);
+      },
+    );
+  };
 
   const recover = (): void => {
-    if (recoveryInFlight) return;
-    recoveryInFlight = true;
-
-    api
-      .get("/api/v1/auth/me")
-      .then(() => {
-        // Auth callback của lần connect kế tiếp sẽ đọc token mới từ session.
-        // Chỉ socket đã khởi tạo recovery này được connect — và chỉ khi nó
-        // vẫn còn là shared hiện tại (chưa bị release thay bằng socket khác).
-        if (shared === socket && !socket.connected) socket.connect();
-      })
-      .catch(() => {
-        /* hết phiên thật — dừng ở đây, không thử lại */
-      })
-      .finally(() => {
-        recoveryInFlight = false;
-      });
+    if (recovering) return;
+    recovering = true;
+    attempt(0);
   };
 
   const onConnectError = (): void => {
@@ -69,6 +89,7 @@ function installAuthRecovery(socket: Socket): () => void {
   socket.on("disconnect", onDisconnect);
 
   return () => {
+    clearTimeout(retryTimer);
     socket.off("connect_error", onConnectError);
     socket.off("disconnect", onDisconnect);
   };

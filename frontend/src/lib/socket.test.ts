@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { api } from "./api";
+import { api, ApiError } from "./api";
 import { session } from "../auth/session";
 
 // ioMock phải qua vi.hoisted: vi.mock bị nâng lên trước mọi import.
@@ -81,6 +81,7 @@ afterEach(() => {
   while (outstanding > 0) release();
   outstanding = 0;
   session.clear();
+  vi.useRealTimers();
 });
 
 describe("socket singleton", () => {
@@ -170,18 +171,17 @@ describe("connect_error auth recovery", () => {
     release();
   });
 
-  it("H. recovery fail → không connect, không loop", async () => {
+  it("H. /auth/me chưa thành công lần nào → không bao giờ connect", async () => {
+    vi.useFakeTimers();
     session.save("tokcu", "user");
-    meSpy.mockRejectedValue(new Error("hết phiên"));
+    meSpy.mockRejectedValue(new Error("mạng chập chờn"));
     const s = acquire();
 
     s.active = false;
     s.fire("connect_error", new Error("Connection rejected"));
-    await vi.waitFor(() => expect(meSpy).toHaveBeenCalledTimes(1));
+    await vi.advanceTimersByTimeAsync(60_000);
 
-    // Cho thêm một khoảng để chắc không có vòng lặp thử lại.
-    await new Promise((r) => setTimeout(r, 30));
-    expect(meSpy).toHaveBeenCalledTimes(1);
+    expect(meSpy).toHaveBeenCalled();
     expect(s.connect).not.toHaveBeenCalled();
     release();
   });
@@ -313,5 +313,138 @@ describe("connect_error auth recovery", () => {
     expect(old.connect).not.toHaveBeenCalled();
     expect(fresh.connect).toHaveBeenCalledTimes(1);
     release();
+  });
+});
+
+describe("recovery thử lại sau khi server ngắt", () => {
+  const offline = () => new ApiError(0, "mất mạng");
+
+  beforeEach(() => {
+    vi.useFakeTimers();
+    session.save("tokcu", "admin");
+  });
+
+  /** Socket vừa bị server chủ động ngắt — socket.io không tự nối lại. */
+  function dropped() {
+    const s = acquire();
+    s.active = false;
+    s.fire("disconnect", "io server disconnect");
+    return s;
+  }
+
+  it("N. lỗi mạng rồi thành công → connect() đúng 1 lần, hết hẹn giờ", async () => {
+    meSpy.mockRejectedValueOnce(offline()).mockResolvedValue({ id: "u1" });
+    const s = dropped();
+
+    await vi.advanceTimersByTimeAsync(999);
+    expect(meSpy).toHaveBeenCalledTimes(1);
+    expect(s.connect).not.toHaveBeenCalled();
+
+    await vi.advanceTimersByTimeAsync(1);
+    expect(meSpy).toHaveBeenCalledTimes(2);
+    expect(s.connect).toHaveBeenCalledTimes(1);
+
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(meSpy).toHaveBeenCalledTimes(2);
+    expect(s.connect).toHaveBeenCalledTimes(1);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it("O. lỗi 5xx kéo dài → giãn dần 1s, 2s, 5s rồi đều 15s", async () => {
+    meSpy.mockRejectedValue(new ApiError(503, "bận"));
+    dropped();
+    await vi.advanceTimersByTimeAsync(0);
+
+    let calls = 1;
+    for (const delay of [1000, 2000, 5000, 15_000, 15_000]) {
+      await vi.advanceTimersByTimeAsync(delay - 1);
+      expect(meSpy).toHaveBeenCalledTimes(calls);
+      await vi.advanceTimersByTimeAsync(1);
+      calls += 1;
+      expect(meSpy).toHaveBeenCalledTimes(calls);
+    }
+  });
+
+  it("P. 401 → hết phiên thật, dừng hẳn", async () => {
+    meSpy.mockRejectedValue(new ApiError(401, "hết hạn"));
+    const s = dropped();
+
+    await vi.advanceTimersByTimeAsync(60_000);
+
+    expect(meSpy).toHaveBeenCalledTimes(1);
+    expect(s.connect).not.toHaveBeenCalled();
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it("Q. phiên bị xóa (kể cả trong lúc chờ) → dừng, không gọi thêm", async () => {
+    meSpy.mockRejectedValue(offline());
+    dropped();
+    await vi.advanceTimersByTimeAsync(0);
+
+    session.clear();
+    await vi.advanceTimersByTimeAsync(60_000);
+
+    expect(meSpy).toHaveBeenCalledTimes(1);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it("R. releaseSocket trong lúc chờ → hủy hẹn giờ", async () => {
+    meSpy.mockRejectedValue(offline());
+    const s = dropped();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(vi.getTimerCount()).toBe(1);
+
+    release();
+
+    expect(vi.getTimerCount()).toBe(0);
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(meSpy).toHaveBeenCalledTimes(1);
+    expect(s.connect).not.toHaveBeenCalled();
+  });
+
+  it("S. releaseSocket khi /auth/me còn treo rồi mới lỗi → không hẹn giờ mới", async () => {
+    let fail: (err: Error) => void = () => {};
+    meSpy.mockReturnValue(new Promise((_, reject) => (fail = reject)));
+    dropped();
+
+    release();
+    fail(offline());
+    await vi.advanceTimersByTimeAsync(60_000);
+
+    expect(meSpy).toHaveBeenCalledTimes(1);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it("T. disconnect và connect_error trong lúc chờ → vẫn chung một vòng", async () => {
+    meSpy.mockRejectedValueOnce(offline()).mockResolvedValue({ id: "u1" });
+    const s = dropped();
+    s.fire("connect_error", new Error("rejected"));
+    await vi.advanceTimersByTimeAsync(500);
+    s.fire("connect_error", new Error("rejected"));
+    s.fire("disconnect", "io server disconnect");
+    expect(meSpy).toHaveBeenCalledTimes(1);
+    expect(vi.getTimerCount()).toBe(1);
+
+    await vi.advanceTimersByTimeAsync(60_000);
+
+    expect(meSpy).toHaveBeenCalledTimes(2);
+    expect(s.connect).toHaveBeenCalledTimes(1);
+  });
+
+  it("U. socket tự nối lại trong lúc chờ → dừng; lần ngắt sau vẫn phục hồi được", async () => {
+    meSpy.mockRejectedValueOnce(offline()).mockResolvedValue({ id: "u1" });
+    const s = dropped();
+    await vi.advanceTimersByTimeAsync(0);
+
+    s.connected = true;
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(meSpy).toHaveBeenCalledTimes(1);
+    expect(s.connect).not.toHaveBeenCalled();
+
+    s.connected = false;
+    s.fire("disconnect", "io server disconnect");
+    await vi.advanceTimersByTimeAsync(0);
+    expect(meSpy).toHaveBeenCalledTimes(2);
+    expect(s.connect).toHaveBeenCalledTimes(1);
   });
 });
