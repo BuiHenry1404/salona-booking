@@ -59,9 +59,16 @@ class SocketIOService:
             if authenticated is None:
                 return False
             user, self.sid_to_session[sid] = authenticated
-            await self.sio.enter_room(sid, self._room(str(user.id)))
-            if user.role == "admin":
-                await self.sio.enter_room(sid, "admins")
+            # Ghi phiên trước khi vào phòng: ai ở trong "admins" cũng phải có phiên.
+            try:
+                await self.sio.enter_room(sid, self._room(str(user.id)))
+                if user.role == "admin":
+                    await self.sio.enter_room(sid, "admins")
+            except (KeyError, ValueError):
+                # Khách đã rời trong lúc chờ `_authenticate`: `disconnect` chạy
+                # rồi, không còn ai dọn phiên vừa ghi.
+                self.sid_to_session.pop(sid, None)
+                return False
             await self.sio.emit("connected", {"full_name": user.full_name}, room=sid)
             return True
 

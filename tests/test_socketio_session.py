@@ -305,3 +305,31 @@ class TestAdminNotices:
 
         assert wire.sent == [("old", '2["shop_status_changed",{"is_busy":true}]')]
         assert sid in service.sid_to_session
+
+    @pytest.mark.parametrize("role", ["user", "admin"])
+    @pytest.mark.parametrize("others_online", [False, True])
+    async def test_client_that_leaves_during_connect_leaves_no_session(
+        self, test_db, service, wire, admin, monkeypatch, role, others_online
+    ):
+        """`disconnect` chạy xong trước khi `connect` kịp ghi phiên. Còn socket khác
+        hay không thì python-socketio báo hai loại lỗi khác nhau."""
+        online = {await wire.connect("other", admin)} if others_online else set()
+        await _set(test_db, admin, role=role)
+        authenticate = service._authenticate
+
+        async def leave_meanwhile(auth):
+            found = await authenticate(auth)
+            await service.sio._handle_disconnect("gone", "/")
+            return found
+
+        monkeypatch.setattr(service, "_authenticate", leave_meanwhile)
+        service.sio.environ["gone"] = {}
+        await service.sio._handle_connect("gone", "/", {"token": create_access_token_for(admin)})
+
+        assert set(service.sid_to_session) == online
+        assert {sid for sid, _ in service.sio.manager.get_participants("/", "admins")} == online
+
+    async def test_connected_admin_has_a_session_and_is_in_the_room(self, service, wire, admin):
+        sid = await wire.connect("live", admin)
+        assert sid in service.sid_to_session
+        assert [s for s, _ in service.sio.manager.get_participants("/", "admins")] == [sid]
