@@ -32,17 +32,34 @@ export function useAdminFeed(day: string = todayInVn()) {
   const [appointments, setAppointments] = useState<AdminFeedItem[]>([]);
   const [newIds, setNewIds] = useState<Set<string>>(new Set());
   const [error, setError] = useState<string | null>(null);
-  // Đã từng nối được kể từ khi mount chưa. Là ref chứ không phải biến trong
-  // effect: phiên hết hạn thì token được xoay, effect chạy lại với socket MỚI
-  // và "connect" đầu tiên của socket đó vẫn là một lần nối lại.
-  const hasConnected = useRef(false);
+  // Lần "connect" kế tiếp có phải nạp lại không. Chỉ lần nối đầu tiên suôn sẻ
+  // là không: lượt nạp lúc mount đã lo. Là ref chứ không phải biến trong effect:
+  // phiên hết hạn thì token được xoay, effect chạy lại với socket MỚI và
+  // "connect" đầu tiên của socket đó vẫn là một lần nối lại.
+  const reloadOnConnect = useRef(false);
+  // Số thứ tự của lượt nạp MỚI NHẤT — lượt cũ về muộn (vd của ngày trước) thì bỏ.
+  const latest = useRef(0);
+  // Đếm sự kiện socket đã áp vào danh sách, để biết phản hồi REST có bị cũ không.
+  const changes = useRef(0);
 
   const reload = useCallback(async () => {
+    const mine = ++latest.current;
     try {
-      // Bare array AppointmentResponse[] — đủ field cho AdminFeedItem.
-      setAppointments(await api.get<AppointmentResponse[]>(`/api/v1/appointments/day/${day}`));
+      let list: AppointmentResponse[];
+      let seen: number;
+      // Có sự kiện tới giữa chừng thì không biết phản hồi đã gồm nó hay chưa:
+      // áp vào có thể xóa lịch mới hoặc dựng lại lịch đã hủy, nên hỏi lại.
+      do {
+        seen = changes.current;
+        // Bare array AppointmentResponse[] — đủ field cho AdminFeedItem.
+        list = await api.get<AppointmentResponse[]>(`/api/v1/appointments/day/${day}`);
+        if (mine !== latest.current) return;
+      } while (changes.current !== seen);
+      setAppointments(list);
       setError(null);
     } catch (err) {
+      if (mine !== latest.current) return;
+      reloadOnConnect.current = true;
       // Lỗi đã được api client dịch sẵn sang câu tiếng Việt thân thiện.
       setError(err instanceof Error ? err.message : "Không xem được lịch ạ.");
     }
@@ -55,12 +72,16 @@ export function useAdminFeed(day: string = todayInVn()) {
   useEffect(() => {
     if (!token) return;
     const socket = acquireSocket();
-    if (socket.connected) hasConnected.current = true;
+    if (socket.connected) reloadOnConnect.current = true;
 
     const onConnect = () => {
-      // Lần nối đầu tiên thì lượt nạp lúc mount đã lo rồi.
-      if (hasConnected.current) void reload();
-      hasConnected.current = true;
+      if (reloadOnConnect.current) void reload();
+      reloadOnConnect.current = true;
+    };
+
+    // Nối trục trặc: sự kiện có thể đã lỡ từ sau lượt nạp lúc mount.
+    const onConnectError = () => {
+      reloadOnConnect.current = true;
     };
 
     const onCreated = (data: AdminFeedItem) => {
@@ -68,6 +89,7 @@ export function useAdminFeed(day: string = todayInVn()) {
       // được nhảy vào danh sách hôm nay.
       if (vnDay(data.start_at) !== day) return;
 
+      changes.current += 1;
       setAppointments((prev) =>
         prev.some((a) => a.id === data.id)
           ? prev
@@ -81,6 +103,7 @@ export function useAdminFeed(day: string = todayInVn()) {
     };
 
     const onCancelled = (data: { id: string; start_at: string }) => {
+      changes.current += 1;
       setAppointments((prev) => prev.filter((a) => a.id !== data.id));
       setNewIds((prev) => {
         const next = new Set(prev);
@@ -90,6 +113,7 @@ export function useAdminFeed(day: string = todayInVn()) {
     };
 
     socket.on("connect", onConnect);
+    socket.on("connect_error", onConnectError);
     socket.on("appointment_created", onCreated);
     socket.on("appointment_cancelled", onCancelled);
 
@@ -97,6 +121,7 @@ export function useAdminFeed(day: string = todayInVn()) {
       // Gỡ ĐÚNG handler rồi mới trả socket — socket dùng chung với
       // `useShopStatus`/`useAgentStream`.
       socket.off("connect", onConnect);
+      socket.off("connect_error", onConnectError);
       socket.off("appointment_created", onCreated);
       socket.off("appointment_cancelled", onCancelled);
       releaseSocket();
