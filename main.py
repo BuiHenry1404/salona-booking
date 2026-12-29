@@ -3,6 +3,7 @@ from contextlib import asynccontextmanager
 
 import structlog
 from fastapi import FastAPI, Request
+from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, ORJSONResponse
 from fastapi.staticfiles import StaticFiles
@@ -219,6 +220,19 @@ def create_app(cfg: Settings = settings) -> FastAPI:
     async def app_error_handler(request: Request, exc: AppError):
         """Người dùng không bao giờ thấy lỗi kỹ thuật — mọi lỗi thành một câu tiếng Việt."""
         return JSONResponse(status_code=exc.status_code, content={"detail": exc.message})
+
+    @app.exception_handler(RequestValidationError)
+    async def validation_error_handler(request: Request, exc: RequestValidationError):
+        """422 chỉ nói trường nào sai và vì sao, không bao giờ kèm giá trị đã gửi.
+
+        Handler mặc định của FastAPI trả nguyên `input`: mật khẩu quá ngắn, hoặc
+        cả body có mã và mật khẩu khi thiếu một trường. Chuỗi không mã hoá được
+        còn làm nó sập, và traceback mang mật khẩu vào log.
+
+        `msg` của validator tự viết đi thẳng ra ngoài: đừng ghép giá trị vào đó.
+        """
+        detail = [{key: error[key] for key in ("type", "loc", "msg")} for error in exc.errors()]
+        return JSONResponse(status_code=422, content={"detail": detail})
 
     @app.exception_handler(PyMongoError)
     async def mongo_error_handler(request: Request, exc: PyMongoError):

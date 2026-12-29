@@ -2,6 +2,7 @@
 không khoá được máy quen của chủ tiệm."""
 import asyncio
 import hashlib
+import json
 import re
 from dataclasses import dataclass
 from datetime import timedelta
@@ -10,6 +11,7 @@ import pytest
 from httpx import ASGITransport, AsyncClient
 from motor.motor_asyncio import AsyncIOMotorClient
 from pymongo.monitoring import CommandListener
+from structlog.testing import capture_logs
 
 from app.core.clock import now_utc
 from app.core.errors import NotFoundError
@@ -540,6 +542,48 @@ async def test_malformed_phone_is_400(stranger, owner):
 async def test_malformed_body_is_422(stranger, test_db, owner, code, password):
     assert (await recover(stranger, code, password=password)).status_code == 422
     assert await test_db["rate_limits"].count_documents({}) == 0
+
+
+RECOVER_BODY = {"phone": OWNER_PHONE, "recovery_code": "483920", "new_password": NEW_PASSWORD}
+LOGIN_URL = "/api/v1/auth/login"
+
+
+@pytest.mark.parametrize("url, body, where, secrets", [
+    (URL, {**RECOVER_BODY, "new_password": "ngan-qua"}, "new_password", ["ngan-qua", "483920"]),
+    (URL, {k: v for k, v in RECOVER_BODY.items() if k != "phone"}, "phone", [NEW_PASSWORD, "483920"]),
+    (URL, {**RECOVER_BODY, "recovery_code": "48392x"}, "recovery_code", [NEW_PASSWORD, "48392x"]),
+    (LOGIN_URL, {"password": OLD_PASSWORD}, "phone", [OLD_PASSWORD]),
+    (LOGIN_URL, {"phone": OWNER_PHONE, "password": [OLD_PASSWORD]}, "password", [OLD_PASSWORD]),
+])
+async def test_422_names_the_field_without_echoing_the_input(stranger, url, body, where, secrets):
+    resp = await stranger.post(url, json=body)
+
+    assert resp.status_code == 422
+    [error] = resp.json()["detail"]
+    assert set(error) == {"type", "loc", "msg"}
+    assert error["loc"] == ["body", where]
+    assert error["msg"]
+    for secret in secrets:
+        assert secret not in resp.text
+
+
+@pytest.mark.parametrize("url, field", [(URL, "new_password")])
+async def test_surrogate_password_is_422_and_never_logged(stranger, caplog, capfd, url, field):
+    """JSON cho phép escape một nửa cặp surrogate; chuỗi đó không mã hoá UTF-8
+    được, nên trả nó về trong `input` là handler sập và traceback mang mật khẩu."""
+    body = json.dumps({**RECOVER_BODY, field: NEW_PASSWORD + "\ud800"})
+
+    with capture_logs() as events:
+        resp = await stranger.post(
+            url, content=body, headers={"Content-Type": "application/json"}
+        )
+
+    assert resp.status_code == 422
+    assert [error["loc"] for error in resp.json()["detail"]] == [["body", field]]
+    captured = capfd.readouterr()
+    assert events
+    for text in (resp.text, repr(events), caplog.text, captured.out, captured.err):
+        assert NEW_PASSWORD not in text
 
 
 # --- `reset_admin_password` (create_admin.py --reset) ---------------------
