@@ -337,6 +337,16 @@ async def test_code_replaced_midway_is_refused(
     assert verify_password(OLD_PASSWORD, (await get_owner())["hashed_password"])
 
 
+async def test_parallel_claims_stop_at_three(test_db, owner, get_owner):
+    code_hash = (await get_owner())["recovery_code_hash"]
+    repo = UserRepository(test_db)
+    claimed = await asyncio.gather(
+        *(repo.claim_recovery_attempt(owner.id, code_hash) for _ in range(7))
+    )
+    assert sorted(claimed) == [False] * 4 + [True] * 3
+    assert (await get_owner())["recovery_code_attempts"] == 3
+
+
 async def test_claim_device_attempt_returns_the_updated_record_and_stops_at_five(test_db):
     repo = KnownDeviceRepository(test_db)
     await add_device(test_db, "a", "a1")

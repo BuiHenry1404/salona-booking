@@ -135,15 +135,26 @@ def password_checks(monkeypatch):
 
 
 async def test_parallel_guesses_cannot_exceed_the_limit(test_db, password_checks):
+    """Đợt đầu còn dưới trần nên lượt nào cũng phải được so mật khẩu. Không có
+    nó thì cả loạt sau có thể cùng thấy hạn mức đầy và cùng bị chặn, và test
+    xanh dù chẳng lượt nào chạm tới bcrypt."""
     svc = await _seed(test_db)
 
-    results = await asyncio.gather(
-        *[svc.authenticate("0912345678", "sai", ip=f"1.2.3.{n}") for n in range(30)],
-        return_exceptions=True,
-    )
+    async def burst(start, count):
+        return await asyncio.gather(
+            *[svc.authenticate("0912345678", "sai", ip=f"1.2.3.{start + n}") for n in range(count)],
+            return_exceptions=True,
+        )
+
+    assert await burst(0, 8) == [None] * 8
+    results = await burst(8, 30)
 
     assert all(r is None or isinstance(r, RateLimitedError) for r in results)
-    assert len(password_checks) <= 10
+    assert 8 <= len(password_checks) <= 10
+    # Lượt bị chặn trả lại dấu của nó; lượt đã so mật khẩu sai thì giữ cả hai.
+    marks = test_db["rate_limits"]
+    assert await marks.count_documents({"key": "login:phone:0912345678"}) == len(password_checks)
+    assert await marks.count_documents({"key": {"$regex": "^login:ip:"}}) == len(password_checks)
 
 
 async def test_successful_login_leaves_no_mark(test_db):
