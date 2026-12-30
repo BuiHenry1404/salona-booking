@@ -213,13 +213,20 @@ tin đã có ở `conversation_days`: chạy lại, chạy tiếp sau khi chết
 hay chạy sau khi khôi phục bản sao lưu đều an toàn. Thiết kế đầy đủ:
 [`docs/superpowers/specs/2026-12-29-chat-history-by-day-design.md`](docs/superpowers/specs/2026-12-29-chat-history-by-day-design.md).
 
-1. Tắt app. Xác nhận bằng tiến trình/container thật đã dừng hẳn, không chỉ
+Script chỉ có trong bản app mới: build image mới (hoặc kéo code mới) trước khi
+bắt đầu. Cần MongoDB 5.2 trở lên; compose đang dùng 7.0.
+
+1. Tắt app (`docker compose stop app`). Xác nhận bằng tiến trình/container thật đã dừng hẳn, không chỉ
    bằng việc đã gõ lệnh tắt — một lượt chat còn đang ghi đúng lúc này sẽ bị
-   bỏ sót.
+   bỏ sót. Docker: `docker compose ps` không còn thấy `app`.
 2. Sao lưu Mongo (mục 1.3 `PROD_CHECKLIST.md`).
 3. Chạy thử (không ghi gì), kiểm số khách/ngày/tin:
 
    ```bash
+   # App chạy bằng Docker. Dùng `run`, không dùng `exec`: app đang tắt.
+   docker compose run --rm app python scripts/migrate_conversation_days.py --db <tên DB>
+
+   # App chạy thẳng trên máy, không Docker
    PYTHONPATH=. .venv/bin/python scripts/migrate_conversation_days.py --db <tên DB>
    ```
 
@@ -235,23 +242,22 @@ hay chạy sau khi khôi phục bản sao lưu đều an toàn. Thiết kế đ�
    Tin thiếu `created_at`, document thiếu `user_id`, hoặc hai document cùng
    `user_id`: script dừng trước khi ghi bất cứ gì (kể cả dấu `completed`),
    chỉ in `_id` của document để xử lý tay, không in chữ khách. Chạy lại sau
-   khi sửa luôn an toàn.
-4. Chạy thật:
-
-   ```bash
-   PYTHONPATH=. .venv/bin/python scripts/migrate_conversation_days.py --db <tên DB> --apply
-   ```
-
-5. Khởi động lại app.
+   khi sửa luôn an toàn. Tin hỏng nằm sẵn trong `conversation_days` thì chỉ
+   lộ ra giữa chừng, lúc vài khách đã chép xong; cũng chỉ cần sửa rồi chạy lại.
+4. Chạy thật: đúng lệnh ở bước 3, thêm `--apply`.
+5. Khởi động lại app (`docker compose up -d app`).
 6. Xem lại lịch sử vài khách, đối chiếu với `conversations` cũ.
 
 **Quay lại bản app cũ:** bản cũ chỉ đọc `conversations`, nên không thấy tin
 nhắn ghi sau khi chuyển. Lên lại bản mới thì phải chạy lại script (bước 3–4)
 trước khi mở cho khách, để gộp đủ tin. Khôi phục một bản sao lưu cũ hơn cũng
-vậy: chạy lại script sau khi phục hồi.
+vậy: chạy lại script sau khi phục hồi. Bản sao lưu làm trước khi chuyển không
+có `conversation_days`, nên các ngày đã có vẫn nằm lại sau khi phục hồi: lịch sử
+chat có thể nhắc tới lịch hẹn không còn trong bản phục hồi.
 
 **Xoá bản cũ:** khoảng 30 ngày sau khi chuyển và đã kiểm tra xong, khi chủ dự
-án đồng ý, xoá `conversations` bằng:
+án đồng ý. Chạy thử script lần cuối (bước 3), phải thấy `added=0`, nghĩa là mọi
+tin cũ đã có ở chỗ mới. Rồi xoá, thay `salon_booking` bằng đúng tên DB:
 
 ```bash
 docker compose exec -T mongo mongosh salon_booking --quiet --eval 'db.conversations.drop()'
