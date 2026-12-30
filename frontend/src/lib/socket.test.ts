@@ -447,4 +447,71 @@ describe("recovery thử lại sau khi server ngắt", () => {
     expect(meSpy).toHaveBeenCalledTimes(2);
     expect(s.connect).toHaveBeenCalledTimes(1);
   });
+
+  /** Server từ chối mọi lần nối, dù /auth/me vẫn thành công. */
+  function refusing(s: FakeSocket) {
+    s.connect.mockImplementation(() => {
+      queueMicrotask(() => s.fire("connect_error", new Error("rejected")));
+    });
+  }
+
+  it("V. /auth/me được mà server vẫn từ chối → giãn dần, không gọi dồn dập", async () => {
+    meSpy.mockResolvedValue({ id: "u1" });
+    const s = acquire();
+    s.active = false;
+    refusing(s);
+    s.fire("connect_error", new Error("rejected"));
+
+    await vi.advanceTimersByTimeAsync(0);
+    expect(s.connect).toHaveBeenCalledTimes(1);
+
+    let calls = 1;
+    for (const delay of [1000, 2000, 5000, 15_000, 15_000]) {
+      await vi.advanceTimersByTimeAsync(delay - 1);
+      expect(s.connect).toHaveBeenCalledTimes(calls);
+      await vi.advanceTimersByTimeAsync(1);
+      calls += 1;
+      expect(s.connect).toHaveBeenCalledTimes(calls);
+    }
+  });
+
+  it("W. nối được rồi thì lần từ chối sau lại phục hồi ngay", async () => {
+    meSpy.mockResolvedValue({ id: "u1" });
+    const s = acquire();
+    s.active = false;
+    refusing(s);
+    s.fire("connect_error", new Error("rejected"));
+    await vi.advanceTimersByTimeAsync(3000);
+    const before = s.connect.mock.calls.length;
+    expect(before).toBe(3);
+
+    // Lượt đang chờ (5s) nối được.
+    s.connect.mockImplementation(() => {
+      s.connected = true;
+      s.fire("connect");
+    });
+    await vi.advanceTimersByTimeAsync(5000);
+    expect(s.connect).toHaveBeenCalledTimes(before + 1);
+
+    s.connected = false;
+    s.fire("connect_error", new Error("rejected"));
+    await vi.advanceTimersByTimeAsync(0);
+    expect(s.connect).toHaveBeenCalledTimes(before + 2);
+  });
+
+  it("X. releaseSocket trong lúc chờ sau khi bị từ chối → hủy hẹn giờ", async () => {
+    meSpy.mockResolvedValue({ id: "u1" });
+    const s = acquire();
+    s.active = false;
+    refusing(s);
+    s.fire("connect_error", new Error("rejected"));
+    await vi.advanceTimersByTimeAsync(0);
+    expect(vi.getTimerCount()).toBe(1);
+
+    release();
+
+    expect(vi.getTimerCount()).toBe(0);
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(s.connect).toHaveBeenCalledTimes(1);
+  });
 });

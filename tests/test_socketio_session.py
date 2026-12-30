@@ -7,6 +7,7 @@ from types import SimpleNamespace
 import jwt
 import pytest
 import pytest_asyncio
+from structlog.testing import capture_logs
 
 from app.agents.salon import AgentEvent
 from app.core.clock import now_utc
@@ -333,3 +334,24 @@ class TestAdminNotices:
         sid = await wire.connect("live", admin)
         assert sid in service.sid_to_session
         assert [s for s, _ in service.sio.manager.get_participants("/", "admins")] == [sid]
+
+    async def test_database_failure_during_connect_refuses_the_client(
+        self, service, wire, admin, monkeypatch
+    ):
+        """Không trả lời gì thì trình duyệt tưởng đang nối: không báo lỗi, không thử lại."""
+        token = create_access_token_for(admin)
+
+        async def broken(user_id):
+            raise RuntimeError("mongo mất kết nối")
+
+        monkeypatch.setattr(service.auth_service, "get_user_by_id", broken)
+        service.sio.environ["new"] = {}
+        with capture_logs() as logs:
+            await service.sio._handle_connect("new", "/", {"token": token})
+
+        [packet] = wire.got("new")
+        assert packet.startswith("4")  # CONNECT_ERROR
+        assert "mongo" not in packet
+        assert service.sid_to_session == {}
+        assert [log["event"] for log in logs] == ["socket_authenticate_failed"]
+        assert token not in str(logs)

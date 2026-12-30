@@ -55,7 +55,13 @@ class SocketIOService:
     def _register_handlers(self) -> None:
         @self.sio.event
         async def connect(sid, environ, auth):
-            authenticated = await self._authenticate(auth)
+            try:
+                authenticated = await self._authenticate(auth)
+            except Exception:
+                # Để lỗi thoát ra thì Engine.IO nuốt mất, trình duyệt không nhận
+                # được gì và treo ở trạng thái "đang nối". Từ chối thì nó thử lại.
+                logger.exception("socket_authenticate_failed")
+                return False
             if authenticated is None:
                 return False
             user, self.sid_to_session[sid] = authenticated

@@ -27,17 +27,21 @@ const RECOVERY_DELAYS_MS = [1000, 2000, 5000, 15_000];
  * giãn dần: sau "io server disconnect" socket.io KHÔNG tự nối lại, bỏ cuộc là
  * màn hình ngừng cập nhật mà không ai biết.
  *
+ * /auth/me được mà handshake vẫn bị từ chối (ví dụ database chập chờn) thì lần
+ * đầu xin lại ngay, từ lần thứ hai cũng giãn dần; nối được là đếm lại từ đầu.
+ *
  * `recovering` (đang hỏi hoặc đang chờ thử lại) nằm trong closure của TỪNG
  * socket: socket cũ bị release giữa lúc recovery còn treo không được chặn
  * recovery của socket mới. Dùng chung cho cả hai đường vào recovery: `connect_error` (handshake bị từ chối)
  * và `disconnect` lý do "io server disconnect" (server chủ động disconnect(sid)
  * vì phiên hết hạn — xem app/realtime/socketio_service.py).
  *
- * Trả về hàm gỡ CẢ HAI handler nội bộ và hủy lượt thử lại đang chờ, để caller
+ * Trả về hàm gỡ mọi handler nội bộ và hủy lượt thử lại đang chờ, để caller
  * gọi đúng một lần khi release.
  */
 function installAuthRecovery(socket: Socket): () => void {
   let recovering = false;
+  let refusals = 0; // số lần bị từ chối liên tiếp kể từ lần nối được gần nhất
   let retryTimer: ReturnType<typeof setTimeout> | undefined;
 
   // Chỉ socket đã khởi tạo recovery này được connect — và chỉ khi nó vẫn còn
@@ -57,25 +61,35 @@ function installAuthRecovery(socket: Socket): () => void {
           recovering = false;
           return;
         }
-        const delay = RECOVERY_DELAYS_MS[Math.min(failures, RECOVERY_DELAYS_MS.length - 1)];
-        retryTimer = setTimeout(() => {
-          // Trong lúc chờ, khách có thể đã đăng xuất hoặc socket đã tự nối lại.
-          if (session.load().token && needsRecovery()) attempt(failures + 1);
-          else recovering = false;
-        }, delay);
+        attemptLater(failures);
       },
     );
+  };
+
+  const attemptLater = (failures: number): void => {
+    const delay = RECOVERY_DELAYS_MS[Math.min(failures, RECOVERY_DELAYS_MS.length - 1)];
+    retryTimer = setTimeout(() => {
+      // Trong lúc chờ, khách có thể đã đăng xuất hoặc socket đã tự nối lại.
+      if (session.load().token && needsRecovery()) attempt(failures + 1);
+      else recovering = false;
+    }, delay);
   };
 
   const recover = (): void => {
     if (recovering) return;
     recovering = true;
-    attempt(0);
+    if (refusals > 1) attemptLater(refusals - 2);
+    else attempt(0);
   };
 
   const onConnectError = (): void => {
     if (socket.active) return; // Socket.IO đang tự lo phần reconnect
+    if (!recovering) refusals += 1;
     recover();
+  };
+
+  const onConnect = (): void => {
+    refusals = 0;
   };
 
   const onDisconnect = (reason: string): void => {
@@ -85,11 +99,13 @@ function installAuthRecovery(socket: Socket): () => void {
     recover();
   };
 
+  socket.on("connect", onConnect);
   socket.on("connect_error", onConnectError);
   socket.on("disconnect", onDisconnect);
 
   return () => {
     clearTimeout(retryTimer);
+    socket.off("connect", onConnect);
     socket.off("connect_error", onConnectError);
     socket.off("disconnect", onDisconnect);
   };
@@ -127,7 +143,7 @@ export function releaseSocket(): void {
   refCount -= 1;
   if (refCount <= 0 && shared) {
     const s = shared;
-    // Gỡ ĐÚNG hai handler nội bộ mình đã đăng ký — không wildcard off(event),
+    // Gỡ ĐÚNG các handler nội bộ mình đã đăng ký — không wildcard off(event),
     // để không vô tình gỡ listener của consumer khác cùng nghe sự kiện này.
     if (disposeAuthRecovery) {
       disposeAuthRecovery();
