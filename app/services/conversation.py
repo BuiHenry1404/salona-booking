@@ -49,6 +49,9 @@ def day_append_pipeline(
     current = {"$ifNull": ["$messages", []]}
     merged = {"$sortArray": {
         "input": {"$concatArrays": [current, {"$literal": entries}]},
+        # Trùng giờ (`user`/`assistant` cùng `created_at`, như một lượt bắt đầu
+        # và trả lời cùng mốc): "assistant" < "user" theo thứ tự chữ, nên
+        # `role: -1` (giảm dần) xếp "user" trước — khách nói trước AI đáp.
         "sortBy": {"created_at": 1, "role": -1},
     }}
     touched = {"$max": ["$updated_at", updated_at]}
@@ -80,9 +83,9 @@ class ConversationService:
         qua nửa đêm)."""
         for day, day_messages in split_by_day(messages).items():
             entries = [m.model_dump() for m in day_messages]
-            touched_at = max(m.created_at for m in day_messages)
+            times = [m.created_at for m in day_messages]
             pipeline = day_append_pipeline(
-                entries, created_at=touched_at, updated_at=touched_at, cap=MAX_MESSAGES_PER_DAY,
+                entries, created_at=min(times), updated_at=max(times), cap=MAX_MESSAGES_PER_DAY,
             )
             result = await self.collection.update_one(
                 {"user_id": user_id, "day": day}, pipeline, upsert=True, session=session,

@@ -428,8 +428,8 @@ async def test_button_approve_replies_in_code_without_calling_the_model(test_db,
     assert (row["kind"], row["ended_by"], row["answer_source"]) == ("button", "button", "code")
     assert row["decision"]["outcome"] == "approved" and row["complete"] == done
     log = await test_db["conversation_days"].find_one({"user_id": str(user.id)})
-    assert [(m["role"], m["content"]) for m in log["messages"]] == [
-        ("user", "Đồng ý"), ("assistant", done["answer"])]
+    assert [(m["role"], m["content"], m["source"]) for m in log["messages"]] == [
+        ("user", "Đồng ý", "llm"), ("assistant", done["answer"], "code")]
 
     # Lượt gõ chữ sau vẫn chạy trên thread đó.
     model.replies[:] = [AIMessage("Dạ không có gì ạ, hẹn gặp chị Lan.")]

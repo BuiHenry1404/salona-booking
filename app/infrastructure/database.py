@@ -5,6 +5,7 @@ from motor.motor_asyncio import AsyncIOMotorClient, AsyncIOMotorDatabase
 from pymongo import IndexModel
 
 from app.core.config import settings
+from app.services.conversation import DAYS_COLLECTION
 
 logger = structlog.get_logger(__name__)
 
@@ -126,7 +127,7 @@ async def ensure_indexes(db: AsyncIOMotorDatabase) -> None:
     await db["known_devices"].create_index("expires_at", expireAfterSeconds=0)
 
     # Mỗi khách, mỗi ngày Việt Nam đúng một document lịch sử hiển thị.
-    await db["conversation_days"].create_index(
+    await db[DAYS_COLLECTION].create_index(
         [("user_id", 1), ("day", 1)], unique=True, name="uniq_user_day",
     )
 

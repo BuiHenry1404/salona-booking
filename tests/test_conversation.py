@@ -5,7 +5,6 @@ import structlog.testing
 from motor.motor_asyncio import AsyncIOMotorClient
 from pymongo.monitoring import CommandListener
 
-from app.core.clock import now_utc
 from app.models.conversation import ChatMessage
 from app.services.conversation import (
     MAX_MESSAGES_PER_DAY,
@@ -105,6 +104,54 @@ async def test_a_late_arriving_turn_with_an_earlier_time_is_inserted_before(test
     assert doc["preview"] == "câu đến sau nhưng sớm hơn"
 
 
+async def test_new_day_documents_created_at_is_the_first_messages_time(test_db):
+    """`created_at` chỉ đặt một lần lúc document ngày sinh ra, và phải là mốc
+    SỚM NHẤT trong lượt — `updated_at` mới là mốc trễ nhất."""
+    svc = ConversationService(test_db)
+    await svc.append_turn("u1", [
+        msg("assistant", "mở đầu", T),
+        msg("user", "câu sau một phút", T + timedelta(minutes=1)),
+    ])
+    doc = await test_db.conversation_days.find_one({}, {"_id": 0})
+    assert doc["created_at"] == T
+    assert doc["updated_at"] == T + timedelta(minutes=1)
+
+
+async def test_messages_on_returns_only_the_requested_day(test_db):
+    svc = ConversationService(test_db)
+    await svc.append_turn("u1", [msg("user", "chuyện hôm kia", T)])
+    await svc.append_turn("u1", [msg("user", "chuyện hôm nay", T + timedelta(days=1))])
+
+    day1, day2 = T.date(), (T + timedelta(days=1)).date()
+    assert [m.content for m in await svc.messages_on("u1", day1)] == ["chuyện hôm kia"]
+    assert [m.content for m in await svc.messages_on("u1", day2)] == ["chuyện hôm nay"]
+    assert await svc.messages_on("u1", day2 + timedelta(days=5)) == []
+
+
+async def test_preview_is_the_customers_first_line_even_if_the_assistant_opened_the_day(test_db):
+    svc = ConversationService(test_db)
+    await svc.append_turn("u1", [msg("assistant", "Dạ con nghe đây ạ", T)])
+    await svc.append_turn("u1", [msg("user", "mai 3 giờ chiều được không", T + timedelta(minutes=1))])
+
+    [today] = await svc.list_days("u1")
+    assert today.preview == "mai 3 giờ chiều được không"
+
+
+async def test_messages_on_a_day_is_not_trimmed(test_db):
+    """Màn lịch sử là để đọc lại, không phải để nhồi vào prompt — không cắt."""
+    await _seed_day(test_db, "u1", "2026-12-28", 80)
+    svc = ConversationService(test_db)
+    assert len(await svc.messages_on("u1", T.date())) == 80
+
+
+async def test_source_code_survives_append_turn_and_messages_on(test_db):
+    svc = ConversationService(test_db)
+    await svc.append_turn("u1", [msg("assistant", "câu mẫu khi lỗi", T, source="code")])
+
+    [message] = await svc.messages_on("u1", T.date())
+    assert message.source == "code"
+
+
 async def test_customer_text_starting_with_dollar_sign_is_stored_verbatim(test_db):
     svc = ConversationService(test_db)
     await svc.append_turn("u1", [msg("user", "$messages", T), msg("assistant", "$$ROOT", T + timedelta(seconds=1))])
@@ -132,9 +179,10 @@ async def test_a_turn_fits_under_the_cap_and_is_saved(test_db):
 
     doc = await test_db.conversation_days.find_one({"user_id": "u1", "day": "2026-12-28"})
     assert doc["message_count"] == 2001
+    assert [m["content"] for m in doc["messages"][-2:]] == ["câu mới", "trả lời mới"]
 
 
-async def test_a_turn_at_the_cap_is_dropped_whole_and_logged_without_customer_words(test_db, caplog):
+async def test_a_turn_at_the_cap_is_dropped_whole_and_logged_without_customer_words(test_db):
     await _seed_day(test_db, "u1", "2026-12-28", MAX_MESSAGES_PER_DAY)
     before = await test_db.conversation_days.find_one({"user_id": "u1", "day": "2026-12-28"})
     svc = ConversationService(test_db)
@@ -152,7 +200,6 @@ async def test_a_turn_at_the_cap_is_dropped_whole_and_logged_without_customer_wo
     full_logs = [e for e in logs if e["event"] == "chat_history_day_full"]
     assert [e["extra"] for e in full_logs] == [{"user_id": "u1", "day": "2026-12-28"}]
     assert secret not in repr(logs)
-    assert not caplog.records
 
 
 async def test_list_days_is_newest_first_and_does_not_fetch_messages(test_db):
@@ -168,9 +215,7 @@ async def test_list_days_is_newest_first_and_does_not_fetch_messages(test_db):
         client.close()
 
     assert [d.day.isoformat() for d in days] == ["2026-12-29", "2026-12-28"]
-    assert listener.find_projections and all(
-        "messages" not in p for p in listener.find_projections
-    )
+    assert listener.find_projections == [{"_id": 0, "day": 1, "message_count": 1, "preview": 1}]
 
 
 async def test_messages_on_a_day_are_isolated_per_user(test_db):
@@ -179,7 +224,7 @@ async def test_messages_on_a_day_are_isolated_per_user(test_db):
     assert await svc.messages_on("u2", T.date()) == []
 
 
-async def test_list_days_is_empty_for_a_day_with_no_turns(test_db):
+async def test_list_days_is_empty_for_a_customer_with_no_turns(test_db):
     assert await ConversationService(test_db).list_days("u-ghost") == []
 
 
