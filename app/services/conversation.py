@@ -54,16 +54,18 @@ def day_append_pipeline(
         # `role: -1` (giảm dần) xếp "user" trước — khách nói trước AI đáp.
         "sortBy": {"created_at": 1, "role": -1},
     }}
+    # `$min` / `$max` bỏ qua trường chưa có, nên đúng cả khi document vừa sinh ra.
+    opened = {"$min": ["$created_at", created_at]}
     touched = {"$max": ["$updated_at", updated_at]}
     if cap is not None:
         full = {"$gte": [{"$size": current}, cap]}
         merged = {"$cond": [full, "$messages", merged]}
+        opened = {"$cond": [full, "$created_at", opened]}
         touched = {"$cond": [full, "$updated_at", touched]}
     first_user = {"$first": {"$filter": {
         "input": "$messages", "as": "m", "cond": {"$eq": ["$$m.role", "user"]}}}}
     return [
-        {"$set": {"messages": merged, "updated_at": touched,
-                  "created_at": {"$ifNull": ["$created_at", created_at]}}},
+        {"$set": {"messages": merged, "created_at": opened, "updated_at": touched}},
         {"$set": {"message_count": {"$size": "$messages"},
                   "preview": {"$let": {
                       "vars": {"m": {"$ifNull": [first_user, {"$first": "$messages"}]}},

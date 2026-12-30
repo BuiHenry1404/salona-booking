@@ -26,7 +26,12 @@ from pymongo.errors import DuplicateKeyError
 from app.agents.salon.shared.ledger import TurnLedger
 from app.core.clock import now_utc
 from app.models.conversation import ChatMessage
-from app.services.conversation import ConversationService
+from app.services.conversation import (
+    MAX_MESSAGES_PER_DAY,
+    ConversationService,
+    day_append_pipeline,
+    split_by_day,
+)
 
 
 async def _start_turn(ledger, *, user_id, asked_at):
@@ -174,3 +179,27 @@ async def test_other_duplicate_keys_are_not_retried(test_db, monkeypatch):
         )
 
     assert calls["count"] == 1
+
+
+async def test_a_full_day_still_saves_the_reply(test_db):
+    """Ngày đã đầy thì lịch sử bỏ lượt này, nhưng câu trả lời vẫn phải lưu và tới khách."""
+    ledger = TurnLedger(test_db)
+    user_id = str(uuid.uuid4())
+    asked_at = now_utc()
+    day, = split_by_day([ChatMessage(role="user", content="x", created_at=asked_at)])
+    entries = [ChatMessage(role="user", content="x", created_at=asked_at).model_dump()] * MAX_MESSAGES_PER_DAY
+    await test_db["conversation_days"].update_one(
+        {"user_id": user_id, "day": day},
+        day_append_pipeline(entries, created_at=asked_at, updated_at=asked_at, cap=None), upsert=True,
+    )
+    turn_id = await _start_turn(ledger, user_id=user_id, asked_at=asked_at)
+
+    returned = await ledger.complete(
+        turn_id, {"answer": "ok"}, facts=[], ended_by="answer", source="llm",
+        customer_text="câu hỏi", answered_at=asked_at,
+    )
+
+    assert returned == {"answer": "ok"}
+    assert (await ledger.record(turn_id)).complete == {"answer": "ok"}
+    doc = await test_db["conversation_days"].find_one({"user_id": user_id})
+    assert doc["message_count"] == MAX_MESSAGES_PER_DAY

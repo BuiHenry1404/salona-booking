@@ -1,4 +1,4 @@
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 
 import pytest
 import structlog.testing
@@ -115,6 +115,20 @@ async def test_new_day_documents_created_at_is_the_first_messages_time(test_db):
     doc = await test_db.conversation_days.find_one({}, {"_id": 0})
     assert doc["created_at"] == T
     assert doc["updated_at"] == T + timedelta(minutes=1)
+
+
+async def test_an_earlier_turn_that_arrives_late_moves_created_at_back(test_db):
+    svc = ConversationService(test_db)
+    await svc.append_turn("u1", [msg("user", "đến trước", T)])
+    await svc.append_turn("u1", [msg("user", "đến sau, giờ sớm hơn", T - timedelta(minutes=5))])
+    doc = await test_db.conversation_days.find_one({}, {"_id": 0})
+    assert (doc["created_at"], doc["updated_at"]) == (T - timedelta(minutes=5), T)
+
+
+async def test_customer_comes_first_when_both_messages_share_a_timestamp(test_db):
+    svc = ConversationService(test_db)
+    await svc.append_turn("u1", [msg("assistant", "dạ", T), msg("user", "chào", T)])
+    assert [m.role for m in await svc.messages_on("u1", date(2026, 12, 28))] == ["user", "assistant"]
 
 
 async def test_messages_on_returns_only_the_requested_day(test_db):
