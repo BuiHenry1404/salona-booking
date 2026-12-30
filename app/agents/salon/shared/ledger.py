@@ -138,7 +138,14 @@ class TurnLedger:
 
     async def complete(self, turn_id: str, payload: dict, *, facts, ended_by, source,
                        customer_text: str, answered_at: datetime) -> dict:
-        """Publish the replay envelope and the two visible history messages in one transaction."""
+        """Publish the replay envelope and the two visible history messages in one transaction.
+
+        Two turns opening the same day's `conversation_days` document at once
+        can both miss each other's upsert and hit `uniq_user_day` with
+        `DuplicateKeyError` (11000) instead of the `WriteConflict` that
+        `with_transaction` already retries on its own — so that one case gets
+        its own retry loop, a fresh session each time.
+        """
         async def write(session):
             record = await self._collection.find_one_and_update(
                 {"turn_id": turn_id, "complete": {"$exists": False}},
@@ -160,8 +167,13 @@ class TurnLedger:
             ], session=session)
             return payload
 
-        async with await self._db.client.start_session() as session:
-            return await session.with_transaction(write)
+        for attempt in range(3):
+            try:
+                async with await self._db.client.start_session() as session:
+                    return await session.with_transaction(write)
+            except DuplicateKeyError as exc:
+                if (exc.details or {}).get("keyPattern") != {"user_id": 1, "day": 1} or attempt == 2:
+                    raise
 
     async def add_facts(self, turn_id: str, facts: Sequence[TurnFact]) -> None:
         if not facts:
