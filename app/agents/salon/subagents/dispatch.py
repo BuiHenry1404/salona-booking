@@ -529,7 +529,12 @@ def _normalize_subagent_output(
             and len({target["appointment_id"] for target in targets}) == 1
         ):
             out["status"] = "ok"
-            out["summary"] = f"Resolved the booking to cancel: {targets[-1]['previous_at']['spoken']}."
+            # Keep its note: it may say this is not the booking the customer named.
+            out["summary"] = (
+                f"Found the booking on {targets[-1]['previous_at']['spoken']}; "
+                "only the receptionist can propose cancelling it. "
+                f"Specialist note: {out.get('summary') or 'none'}"
+            )
             out["question_fields"] = []
             out["question_text"] = None
             out["error_code"] = None

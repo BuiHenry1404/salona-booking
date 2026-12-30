@@ -50,7 +50,7 @@ Thêm vào cuối dòng `- cancel:`:
 - có ít nhất một kết quả `resolve_target`, **mọi** kết quả đó đều có `target` với cùng một `appointment_id`;
 - **mọi** kết quả đó đều có `applied_filters` không rỗng, tức là lịch được tìm theo ngày, giờ hoặc dịch vụ khách nói.
 
-Khi đó kết quả thành `status="ok"`, `question_fields=[]`, `question_text=None`, `error_code=None`, và `summary="Resolved the booking to cancel: <giờ đọc được>."`. Viết lại `summary` cả khi model đã báo `ok`, vì có lần nó báo `ok` nhưng kèm câu "không có công cụ huỷ". Orchestrator vẫn nhận đủ `results`.
+Khi đó kết quả thành `status="ok"`, `question_fields=[]`, `question_text=None`, `error_code=None`, và `summary="Found the booking on <giờ đọc được>; only the receptionist can propose cancelling it. Specialist note: <lời gốc>"`. Áp dụng cả khi model đã báo `ok`, vì có lần nó báo `ok` nhưng kèm câu "không có công cụ huỷ". Giữ lời gốc vì nó có thể báo điều quan trọng: khách nói 9 giờ, agent chỉ tìm theo ngày, thấy lịch 15 giờ và ghi "không có lịch 9 giờ". Orchestrator vẫn nhận đủ `results`.
 
 **Hai trường hợp giữ nguyên lời của agent:**
 
@@ -78,6 +78,7 @@ Lỗi hệ thống (hết giờ, bị lọc nội dung) đi qua nhánh `error` v
 | "làm móng" | 2 | Cả 2 hỏi lại, không có thẻ |
 | Cuộc chat đặt, dời, rồi "hủy lịch nhuộm giúp chị" | 6 | Cả 6 ra thẻ huỷ đúng lịch |
 | "hủy lịch ngày mai" khi chỉ có lịch ngày kia | 3 | Không có thẻ; bot nói ngày mai không có lịch |
+| "hủy lịch 9 giờ sáng mai" khi ngày mai chỉ có lịch 15 giờ | 2 | Bot nói rõ không có lịch 9 giờ; không báo là đã tìm thấy lịch 9 giờ |
 | Một tin hai lịch, hai giờ | 2 | Thẻ thứ hai hiện sau khi xác nhận thẻ thứ nhất, mỗi thẻ đúng dịch vụ của nó |
 
 Mỗi lần ghi cả kết quả gốc của agent trước khi code sửa, để ca hỏng nào còn lại cũng truy được nguyên nhân.

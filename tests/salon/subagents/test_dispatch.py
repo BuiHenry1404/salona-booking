@@ -1212,12 +1212,23 @@ def test_normalize_cancel_reports_the_found_booking(results, status):
     out = _normalize_subagent_output("appointment", "cancel", said, results, None)
     assert out == {
         "status": "ok",
-        "summary": "Resolved the booking to cancel: Thứ Năm 31/12, 9 giờ sáng.",
+        "summary": (
+            "Found the booking on Thứ Năm 31/12, 9 giờ sáng; only the receptionist can propose cancelling it. "
+            f"Specialist note: {_READ_ONLY['summary']}"
+        ),
         "question_fields": [],
         "question_text": None,
         "error_code": None,
     }
     assert said["summary"] == _READ_ONLY["summary"]
+
+
+def test_normalize_cancel_keeps_the_specialists_mismatch_note():
+    # Customer asked for 3pm; the lookup used only the day and found the 9am booking.
+    note = "No booking at 3pm that day; the only one is at 9am."
+    said = {**_READ_ONLY, "summary": note, "error_code": None}
+    out = _normalize_subagent_output("appointment", "cancel", said, [_resolved("a1", filters=("day",))], None)
+    assert note in out["summary"]
 
 
 @pytest.mark.parametrize("results", [
