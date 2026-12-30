@@ -300,11 +300,14 @@ async def test_listed_appointments_keep_their_utc_offset(async_client, user_head
 async def test_chat_history_days_are_listed_for_the_logged_in_customer(
     async_client, user_headers, test_db
 ):
+    from app.models.conversation import ChatMessage
     from app.repositories.user import UserRepository
     from app.services.conversation import ConversationService
 
     user = await UserRepository(test_db).get_by_phone("0912345678")
-    await ConversationService(test_db).append(str(user.id), "user", "mai 3 giờ chiều nhé con")
+    await ConversationService(test_db).append_turn(
+        str(user.id), [ChatMessage(role="user", content="mai 3 giờ chiều nhé con")],
+    )
 
     resp = await async_client.get("/api/v1/conversations/days", headers=user_headers)
     assert resp.status_code == 200, resp.text
@@ -327,14 +330,15 @@ async def test_chat_history_requires_login(async_client):
 
 async def test_an_old_day_is_marked_read_only(async_client, user_headers, test_db):
     from app.core.clock import now_utc
+    from app.models.conversation import ChatMessage
     from app.repositories.user import UserRepository
     from app.services.conversation import ConversationService
 
     user = await UserRepository(test_db).get_by_phone("0912345678")
-    await ConversationService(test_db).append(str(user.id), "user", "chuyện hôm kia")
-    await test_db["conversations"].update_one(
-        {"user_id": str(user.id)},
-        {"$set": {"messages.0.created_at": now_utc() - timedelta(days=2)}},
+    two_days_ago = now_utc() - timedelta(days=2)
+    await ConversationService(test_db).append_turn(
+        str(user.id),
+        [ChatMessage(role="user", content="chuyện hôm kia", created_at=two_days_ago)],
     )
 
     [old_day] = (

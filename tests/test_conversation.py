@@ -1,132 +1,198 @@
 from datetime import datetime, timedelta, timezone
 
 import pytest
+import structlog.testing
+from motor.motor_asyncio import AsyncIOMotorClient
+from pymongo.monitoring import CommandListener
 
-from app.core.clock import now_utc, to_local
-from app.services.conversation import ConversationService
+from app.core.clock import now_utc
+from app.models.conversation import ChatMessage
+from app.services.conversation import (
+    MAX_MESSAGES_PER_DAY,
+    ConversationService,
+    day_append_pipeline,
+)
+from tests.conftest import TEST_DB_NAME, TEST_MONGO_URI
 
 pytestmark = pytest.mark.asyncio
 
+T = datetime(2026, 12, 28, 7, 0, tzinfo=timezone.utc)
 
-async def test_append_then_read_back_today(test_db):
-    svc = ConversationService(test_db)
-    await svc.append("u1", "user", "mai 3h chiều được không")
-    await svc.append("u1", "assistant", "dạ được ạ")
+# 23:59:50 / 00:00:05 giờ Việt Nam (UTC+7): nửa đêm VN là 17:00 UTC.
+JUST_BEFORE_MIDNIGHT_VN = datetime(2026, 12, 28, 16, 59, 50, tzinfo=timezone.utc)
+JUST_AFTER_MIDNIGHT_VN = datetime(2026, 12, 28, 17, 0, 5, tzinfo=timezone.utc)
 
-    today = to_local(now_utc()).date()
-    assert [(m.role, m.content) for m in await svc.messages_on("u1", today)] == [
-        ("user", "mai 3h chiều được không"),
-        ("assistant", "dạ được ạ"),
+
+def msg(role, content, at, source="llm"):
+    return ChatMessage(role=role, content=content, created_at=at, source=source)
+
+
+async def _seed_day(test_db, user_id, day, count):
+    """Dựng sẵn `count` tin trong document ngày bằng `day_append_pipeline(...,
+    cap=None)` — không chèn tay vì lệch cách tính `preview`/`message_count`."""
+    entries = [
+        {
+            "role": "user" if i % 2 == 0 else "assistant",
+            "content": f"tin cũ số {i}",
+            "created_at": T + timedelta(seconds=i),
+            "source": "llm",
+        }
+        for i in range(count)
     ]
+    touched = T + timedelta(seconds=count - 1 if count else 0)
+    pipeline = day_append_pipeline(entries, created_at=touched, updated_at=touched, cap=None)
+    await test_db.conversation_days.update_one(
+        {"user_id": user_id, "day": day}, pipeline, upsert=True
+    )
 
 
-async def test_append_uses_the_given_created_at(test_db):
+async def test_first_turn_of_a_day_upserts_inside_a_transaction(test_db):
     svc = ConversationService(test_db)
-    at = datetime(2026, 10, 17, 1, 2, 3, 456000, tzinfo=timezone.utc)
-    await svc.append("u1", "user", "chào", created_at=at)
-    await svc.append("u1", "assistant", "dạ")
-    msgs = await svc._all_messages("u1")
-    assert msgs[0].created_at == at
-    assert msgs[1].created_at != at
+    async with await test_db.client.start_session() as s:
+        async with s.start_transaction():
+            await svc.append_turn("u1", [msg("user", "chào", T), msg("assistant", "dạ", T)], session=s)
+    doc = await test_db.conversation_days.find_one({}, {"_id": 0})
+    assert (doc["user_id"], doc["day"], doc["message_count"], doc["preview"]) == ("u1", "2026-12-28", 2, "chào")
+    assert [m["role"] for m in doc["messages"]] == ["user", "assistant"]
+    assert set(doc["messages"][0]) == {"role", "content", "created_at", "source"}
 
 
-async def test_list_days_groups_by_vietnam_local_day(test_db):
-    """Gom theo UTC là cắt vào 7 giờ sáng ở VN — một buổi làm việc bị xé đôi."""
+async def test_a_turn_spanning_midnight_writes_two_day_documents(test_db):
     svc = ConversationService(test_db)
-    await svc.append("u1", "user", "tin lúc nửa đêm UTC")
-    await svc.append("u1", "user", "tin ngay sau đó")
+    async with await test_db.client.start_session() as s:
+        async with s.start_transaction():
+            await svc.append_turn(
+                "u1",
+                [
+                    msg("user", "hỏi lúc nửa đêm", JUST_BEFORE_MIDNIGHT_VN),
+                    msg("assistant", "đáp lúc nửa đêm", JUST_AFTER_MIDNIGHT_VN),
+                ],
+                session=s,
+            )
+    docs = {d["day"]: d async for d in test_db.conversation_days.find({}, {"_id": 0})}
+    assert set(docs) == {"2026-12-28", "2026-12-29"}
+    assert docs["2026-12-28"]["preview"] == "hỏi lúc nửa đêm"
+    # Ngày sau không có tin khách: preview lấy tin đầu tiên (của AI).
+    assert docs["2026-12-29"]["preview"] == "đáp lúc nửa đêm"
 
-    days = await svc.list_days("u1")
-    assert len(days) == 1
 
-
-async def test_list_days_previews_the_first_thing_the_customer_said(test_db):
+async def test_aborting_a_midnight_turn_leaves_no_day_documents(test_db):
     svc = ConversationService(test_db)
-    await svc.append("u1", "assistant", "Dạ con nghe đây ạ")
-    await svc.append("u1", "user", "mai 3 giờ chiều làm tóc được không con")
+    with pytest.raises(RuntimeError):
+        async with await test_db.client.start_session() as s:
+            async with s.start_transaction():
+                await svc.append_turn(
+                    "u1",
+                    [
+                        msg("user", "hỏi lúc nửa đêm", JUST_BEFORE_MIDNIGHT_VN),
+                        msg("assistant", "đáp lúc nửa đêm", JUST_AFTER_MIDNIGHT_VN),
+                    ],
+                    session=s,
+                )
+                raise RuntimeError("giả lập lỗi giữa lượt")
+    assert await test_db.conversation_days.count_documents({}) == 0
+
+
+async def test_a_late_arriving_turn_with_an_earlier_time_is_inserted_before(test_db):
+    svc = ConversationService(test_db)
+    await svc.append_turn("u1", [msg("user", "câu đến sau nhưng muộn hơn", T + timedelta(hours=1))])
+    await svc.append_turn("u1", [msg("user", "câu đến sau nhưng sớm hơn", T)])
+
+    doc = await test_db.conversation_days.find_one({}, {"_id": 0})
+    assert [m["content"] for m in doc["messages"]] == [
+        "câu đến sau nhưng sớm hơn", "câu đến sau nhưng muộn hơn",
+    ]
+    assert doc["preview"] == "câu đến sau nhưng sớm hơn"
+
+
+async def test_customer_text_starting_with_dollar_sign_is_stored_verbatim(test_db):
+    svc = ConversationService(test_db)
+    await svc.append_turn("u1", [msg("user", "$messages", T), msg("assistant", "$$ROOT", T + timedelta(seconds=1))])
+
+    messages = await svc.messages_on("u1", T.date())
+    assert [m.content for m in messages] == ["$messages", "$$ROOT"]
+
+
+async def test_preview_is_the_first_80_code_points_not_bytes(test_db):
+    svc = ConversationService(test_db)
+    content = ("Xin chào quý khách, tiệm nail của chị Lan xin thông báo giờ mở cửa mới ạ 😍🎉 " * 3)[:200]
+    await svc.append_turn("u1", [msg("user", content, T)])
 
     [today] = await svc.list_days("u1")
-    assert today.preview.startswith("mai 3 giờ chiều")
+    assert today.preview == content[:80]
 
 
-async def test_list_days_is_newest_first(test_db):
+async def test_a_turn_fits_under_the_cap_and_is_saved(test_db):
+    await _seed_day(test_db, "u1", "2026-12-28", 1999)
     svc = ConversationService(test_db)
-    await svc.append("u1", "user", "chuyện hôm kia")
-    await svc.append("u1", "user", "chuyện hôm nay")
-    stale = now_utc() - timedelta(days=2)
-    await test_db["conversations"].update_one(
-        {"user_id": "u1"}, {"$set": {"messages.0.created_at": stale}}
-    )
+    await svc.append_turn("u1", [
+        msg("user", "câu mới", T + timedelta(hours=1)),
+        msg("assistant", "trả lời mới", T + timedelta(hours=1, seconds=1)),
+    ])
 
-    days = await svc.list_days("u1")
-    assert [d.message_count for d in days] == [1, 1]
-    assert days[0].day > days[1].day
+    doc = await test_db.conversation_days.find_one({"user_id": "u1", "day": "2026-12-28"})
+    assert doc["message_count"] == 2001
 
 
-async def test_messages_on_returns_only_that_day(test_db):
+async def test_a_turn_at_the_cap_is_dropped_whole_and_logged_without_customer_words(test_db, caplog):
+    await _seed_day(test_db, "u1", "2026-12-28", MAX_MESSAGES_PER_DAY)
+    before = await test_db.conversation_days.find_one({"user_id": "u1", "day": "2026-12-28"})
     svc = ConversationService(test_db)
-    await svc.append("u1", "user", "chuyện hôm kia")
-    await svc.append("u1", "user", "chuyện hôm nay")
-    stale = now_utc() - timedelta(days=2)
-    await test_db["conversations"].update_one(
-        {"user_id": "u1"}, {"$set": {"messages.0.created_at": stale}}
-    )
 
-    today = to_local(now_utc()).date()
-    messages = await svc.messages_on("u1", today)
-    assert [m.content for m in messages] == ["chuyện hôm nay"]
+    secret = "điều khách vừa nói không được xuất hiện trong log"
+    with structlog.testing.capture_logs() as logs:
+        await svc.append_turn("u1", [
+            msg("user", secret, T + timedelta(hours=1)),
+            msg("assistant", "trả lời bị bỏ", T + timedelta(hours=1, seconds=1)),
+        ])
+
+    after = await test_db.conversation_days.find_one({"user_id": "u1", "day": "2026-12-28"})
+    assert after == before
+
+    full_logs = [e for e in logs if e["event"] == "chat_history_day_full"]
+    assert [e["extra"] for e in full_logs] == [{"user_id": "u1", "day": "2026-12-28"}]
+    assert secret not in repr(logs)
+    assert not caplog.records
+
+
+async def test_list_days_is_newest_first_and_does_not_fetch_messages(test_db):
+    svc = ConversationService(test_db)
+    await svc.append_turn("u1", [msg("user", "chuyện hôm kia", T)])
+    await svc.append_turn("u1", [msg("user", "chuyện hôm nay", T + timedelta(days=1))])
+
+    listener = _ProjectionListener()
+    client = AsyncIOMotorClient(TEST_MONGO_URI, tz_aware=True, event_listeners=[listener])
+    try:
+        days = await ConversationService(client[TEST_DB_NAME]).list_days("u1")
+    finally:
+        client.close()
+
+    assert [d.day.isoformat() for d in days] == ["2026-12-29", "2026-12-28"]
+    assert listener.find_projections and all(
+        "messages" not in p for p in listener.find_projections
+    )
 
 
 async def test_messages_on_a_day_are_isolated_per_user(test_db):
     svc = ConversationService(test_db)
-    await svc.append("u1", "user", "của u1")
-    today = to_local(now_utc()).date()
-    assert await svc.messages_on("u2", today) == []
+    await svc.append_turn("u1", [msg("user", "của u1", T)])
+    assert await svc.messages_on("u2", T.date()) == []
 
 
-async def test_messages_on_a_day_is_not_trimmed_by_token_budget(test_db):
-    """Màn lịch sử là để đọc lại, không phải để nhồi vào prompt — không cắt."""
-    svc = ConversationService(test_db)
-    for i in range(80):
-        await svc.append("u1", "user", f"tin nhắn số {i} " * 10)
-
-    today = to_local(now_utc()).date()
-    assert len(await svc.messages_on("u1", today)) == 80
+async def test_list_days_is_empty_for_a_day_with_no_turns(test_db):
+    assert await ConversationService(test_db).list_days("u-ghost") == []
 
 
-async def test_new_conversation_documents_carry_no_pending_flag(test_db):
-    """M3: cờ chờ xác nhận chuyển sang `proposals`; document mới không mang nó."""
-    await ConversationService(test_db).append("u1", "user", "chào")
-    doc = await test_db["conversations"].find_one({"user_id": "u1"})
-    assert "pending_confirmation" not in doc and "state" not in doc
+class _ProjectionListener(CommandListener):
+    def __init__(self):
+        self.find_projections = []
 
+    def started(self, event):
+        if event.command_name == "find":
+            self.find_projections.append(event.command.get("projection") or {})
 
-async def test_an_old_document_with_legacy_fields_still_shows(test_db):
-    """Document cũ còn `pending_confirmation` / `state` (bản nén của gói agent
-    cũ, xoá ở Task 16) vẫn hiện bình thường trên màn lịch sử."""
-    await test_db["conversations"].insert_one({
-        "user_id": "u1",
-        "messages": [{"role": "user", "content": "chào", "created_at": now_utc()}],
-        "pending_confirmation": {"start_at": "x"},
-        "state": {"day": now_utc(), "covers_until": now_utc(), "summary": ["x"],
-                  "slots": {"intent": "book"}, "queued": [], "failures": 0},
-    })
-    svc = ConversationService(test_db)
-    today = to_local(now_utc()).date()
-    assert [m.content for m in await svc.messages_on("u1", today)] == ["chào"]
-    assert [d.preview for d in await svc.list_days("u1")] == ["chào"]
+    def succeeded(self, event):
+        pass
 
-
-class TestMessageSource:
-    async def test_append_defaults_to_llm_and_can_mark_code(self, test_db):
-        svc = ConversationService(test_db)
-        await svc.append("u1", "assistant", "câu LLM")
-        await svc.append("u1", "assistant", "câu code", source="code")
-        msgs = await svc._all_messages("u1")
-        assert [m.source for m in msgs] == ["llm", "code"]
-
-    async def test_old_documents_without_source_read_as_llm(self, test_db):
-        await test_db["conversations"].insert_one({"user_id": "u9", "messages": [
-            {"role": "assistant", "content": "cũ", "created_at": now_utc()}]})
-        msgs = await ConversationService(test_db)._all_messages("u9")
-        assert msgs[0].source == "llm"
+    def failed(self, event):
+        pass

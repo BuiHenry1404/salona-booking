@@ -280,7 +280,7 @@ async def test_typed_turn_emits_started_tools_status_tokens_and_complete(test_db
     assert done["answer"] == HOURS_TEXT and done["proposal"] is done["interrupt"] is None
     [row] = await ledger_rows(test_db, user)
     assert (row["kind"], row["ended_by"], row["answer_source"]) == ("typed", "answer", "llm")
-    log = await test_db["conversations"].find_one({"user_id": str(user.id)})
+    log = await test_db["conversation_days"].find_one({"user_id": str(user.id)})
     assert [(m["role"], m["content"], m["source"]) for m in log["messages"]] == [
         ("user", "tiệm mở cửa mấy giờ vậy em", "llm"), ("assistant", HOURS_TEXT, "llm")]
 
@@ -299,7 +299,7 @@ async def test_customer_text_is_one_line_and_capped_at_1000_chars(test_db, monke
 
     humans = [m.content for m in model.calls[0] if isinstance(m, HumanMessage)]
     assert humans and humans[-1] == f"{context_module.UNTRUSTED_LABEL}\n{expected}"
-    log = await test_db["conversations"].find_one({"user_id": str(user.id)})
+    log = await test_db["conversation_days"].find_one({"user_id": str(user.id)})
     assert log["messages"][0]["content"] == expected
 
 
@@ -427,7 +427,7 @@ async def test_button_approve_replies_in_code_without_calling_the_model(test_db,
     [row] = await ledger_rows(test_db, user)
     assert (row["kind"], row["ended_by"], row["answer_source"]) == ("button", "button", "code")
     assert row["decision"]["outcome"] == "approved" and row["complete"] == done
-    log = await test_db["conversations"].find_one({"user_id": str(user.id)})
+    log = await test_db["conversation_days"].find_one({"user_id": str(user.id)})
     assert [(m["role"], m["content"]) for m in log["messages"]] == [
         ("user", "Đồng ý"), ("assistant", done["answer"])]
 
@@ -668,7 +668,7 @@ async def test_new_turn_supersedes_the_running_one(test_db, monkeypatch):
     messages = await thread_messages(test_db, user)
     assert_valid_thread(messages)
     assert [m.content for m in messages if isinstance(m, HumanMessage)] == ["alo", "alo em ơi"]
-    log = await test_db["conversations"].find_one({"user_id": str(user.id)})
+    log = await test_db["conversation_days"].find_one({"user_id": str(user.id)})
     assert [m["content"] for m in log["messages"]] == ["alo em ơi", "Dạ em đây ạ."]
     assert run_module._ACTIVE_TURNS == {}
 
@@ -1267,7 +1267,7 @@ async def test_stale_native_request_preserves_running_inquiry(test_db, monkeypat
     ]
     row = await test_db.salon_turns.find_one({"client_message_id": "inquiry"})
     assert row["complete"] == done and done["interrupt"] is None
-    history = await test_db.conversations.find_one({"user_id": str(user.id)})
+    history = await test_db.conversation_days.find_one({"user_id": str(user.id)})
     assert [m["content"] for m in history["messages"] if m["role"] == "user"] == ["Chọn giờ khác", "Chị hỏi thêm"]
     assert (await test_db.proposals.find_one({"_id": proposal.id}))["status"] == "superseded"
     assert len(model.calls) == 1
@@ -1336,7 +1336,7 @@ async def test_button_transaction_and_checkpoint_finish_before_new_action(test_d
     assert await keyed(test_db, user, action, "button", **scope) == [AgentEvent("complete", stored)]
     assert await test_db.appointments.count_documents({}) == 1
     assert await test_db.salon_turns.count_documents({"decision.outcome": "approved"}) == 1
-    assert len((await test_db.conversations.find_one({}))["messages"]) == 4
+    assert len((await test_db.conversation_days.find_one({}))["messages"]) == 4
     assert len(model.calls) == 1
 
 
@@ -1381,7 +1381,7 @@ async def test_receipt_restores_decision_checkpoint_before_publication(test_db, 
     assert state["messages"][-1].text == done["answer"]
     assert len([m for m in state["messages"] if m.id == f"turn-{done['turn_id']}"]) == 1
     assert await test_db.salon_turns.count_documents({"decision.outcome": "superseded"}) == 1
-    assert len((await test_db.conversations.find_one({}))["messages"]) == 4
+    assert len((await test_db.conversation_days.find_one({}))["messages"]) == 4
 
 
 async def test_foreign_thread_and_other_users_gate_are_never_dispatched(test_db, monkeypatch):
@@ -1548,7 +1548,7 @@ async def test_stale_legacy_button_cannot_adopt_unrelated_current_proposal(test_
     stale = completed(await keyed(test_db, user, ButtonReply("0" * 24, "yes"), "wrong"))
     assert "answer" in stale and stale["proposal"] is stale["interrupt"] is None
     assert (await test_db.proposals.find_one({"_id": proposal.id}))["status"] == "pending"
-    assert len(model.calls) == 1 and len((await test_db.conversations.find_one({}))["messages"]) == 2
+    assert len(model.calls) == 1 and len((await test_db.conversation_days.find_one({}))["messages"]) == 2
     assert await keyed(test_db, user, "Chào", "opening") == [AgentEvent("complete", first)]
 
 
@@ -1603,7 +1603,7 @@ async def test_exact_press_after_gate_consumption_before_transaction(test_db, mo
         assert await test_db.appointments.count_documents({}) == 1
         assert await test_db.salon_turns.count_documents({"decision.outcome": "approved"}) == 1
         assert await test_db.rate_limits.count_documents({"key": f"chat:user:{user.id}"}) == 1
-        assert len((await test_db.conversations.find_one({}))["messages"]) == 4 and len(model.calls) == 1
+        assert len((await test_db.conversation_days.find_one({}))["messages"]) == 4 and len(model.calls) == 1
 
 
 @pytest.fixture
@@ -1819,7 +1819,7 @@ async def test_late_retry_cannot_cancel_writer_that_started_during_quota(test_db
     messages = await thread_messages(test_db, user)
     assert [m.text for m in messages if isinstance(m, HumanMessage)] == ["Chào", "Tin cũ", "Tin mới"]
     assert len(model.calls) == 3
-    history = (await test_db.conversations.find_one({}))["messages"]
+    history = (await test_db.conversation_days.find_one({}))["messages"]
     assert [m["content"] for m in history if m["role"] == "user"] == ["Chào", "Tin mới"]
     assert await test_db.rate_limits.count_documents({"key": f"chat:user:{user.id}"}) == 3
 
@@ -1964,7 +1964,7 @@ async def test_authenticated_open_races_first_input_on_same_gate(test_db, monkey
     await asyncio.wait_for(started.wait(), 5)
     assert not model.calls
     assert before == await test_db.conversation_threads.find_one({})
-    for name in ("salon_turns", "conversations", "rate_limits", "appointments"):
+    for name in ("salon_turns", "conversation_days", "rate_limits", "appointments"):
         assert not await test_db[name].count_documents({})
     repeat = asyncio.create_task(open_thread("owner-sid", {"thread_id": p.thread_id}))
     request = "Chào em" if first_input == "text" else ButtonReply(str(p.id), "no")
@@ -2013,7 +2013,7 @@ async def test_authenticated_open_only_prepares_migrated_interrupt(test_db, monk
     assert await op("s", {}) == gate
     assert (await checkpoint.get_checkpointer().aget_tuple(config)).config == snapshot.config
     assert before == await test_db.conversation_threads.find_one({})
-    for name in ("salon_turns", "conversations", "rate_limits", "appointments"):
+    for name in ("salon_turns", "conversation_days", "rate_limits", "appointments"):
         assert not await test_db[name].count_documents({})
     assert (await test_db.proposals.find_one({"_id": p.id}))["status"] == "pending"
     assert not model.calls

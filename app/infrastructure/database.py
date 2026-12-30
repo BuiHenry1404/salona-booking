@@ -125,8 +125,10 @@ async def ensure_indexes(db: AsyncIOMotorDatabase) -> None:
     await db["known_devices"].create_index("user_id")
     await db["known_devices"].create_index("expires_at", expireAfterSeconds=0)
 
-    # Mỗi khách đúng một document hội thoại.
-    await db["conversations"].create_index("user_id", unique=True)
+    # Mỗi khách, mỗi ngày Việt Nam đúng một document lịch sử hiển thị.
+    await db["conversation_days"].create_index(
+        [("user_id", 1), ("day", 1)], unique=True, name="uniq_user_day",
+    )
 
     await ensure_proposal_indexes(db)
 

@@ -150,12 +150,14 @@ class TurnLedger:
                 return saved["complete"]
             if ended_by == "stale_button":
                 return payload
+            from app.models.conversation import ChatMessage
             from app.services.conversation import ConversationService
             history = ConversationService(self._db)
-            await history.append(record["user_id"], "user", customer_text,
-                                 created_at=record["asked_at"], session=session)
-            await history.append(record["user_id"], "assistant", payload["answer"], source=source,
-                                 created_at=answered_at, session=session)
+            await history.append_turn(record["user_id"], [
+                ChatMessage(role="user", content=customer_text, created_at=record["asked_at"]),
+                ChatMessage(role="assistant", content=payload["answer"], source=source,
+                           created_at=answered_at),
+            ], session=session)
             return payload
 
         async with await self._db.client.start_session() as session:
