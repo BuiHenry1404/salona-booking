@@ -205,6 +205,58 @@ Nhóm test gọi Azure thật bị loại khỏi lần chạy mặc định (`-m
 .venv/bin/python -m pytest tests/test_timeparse_llm.py -m llm -v
 ```
 
+## 7b. Chuyển lịch sử chat theo ngày
+
+Chuyển `conversations` (một document mỗi khách) sang `conversation_days` (một
+document mỗi khách mỗi ngày Việt Nam). Script chỉ gộp thêm, không xoá hay sửa
+tin đã có ở `conversation_days`: chạy lại, chạy tiếp sau khi chết giữa chừng,
+hay chạy sau khi khôi phục bản sao lưu đều an toàn. Thiết kế đầy đủ:
+[`docs/superpowers/specs/2026-12-29-chat-history-by-day-design.md`](docs/superpowers/specs/2026-12-29-chat-history-by-day-design.md).
+
+1. Tắt app. Xác nhận bằng tiến trình/container thật đã dừng hẳn, không chỉ
+   bằng việc đã gõ lệnh tắt — một lượt chat còn đang ghi đúng lúc này sẽ bị
+   bỏ sót.
+2. Sao lưu Mongo (mục 1.3 `PROD_CHECKLIST.md`).
+3. Chạy thử (không ghi gì), kiểm số khách/ngày/tin:
+
+   ```bash
+   PYTHONPATH=. .venv/bin/python scripts/migrate_conversation_days.py --db <tên DB>
+   ```
+
+   Dòng đầu, in trước khi làm gì: `target db=<tên> host=<host:port>
+   mode=dry-run|apply` — đối chiếu đúng DB và host trước khi đọc tiếp số
+   liệu. Dòng cuối: `<tên> dry-run|apply users=N days=N messages=N added=N`.
+   Script từ chối chạy (cả chạy thử lẫn `--apply`) nếu DB đó không có
+   collection `conversations` — thường do gõ sai `--db`, nhưng cũng là điều
+   sẽ xảy ra sau khi chủ dự án đã xoá `conversations` (xem cuối mục này). DB
+   hoàn toàn mới (chưa từng có `conversations`) thì không có gì để chuyển,
+   app khởi động thẳng mà không cần chạy script này.
+
+   Tin thiếu `created_at`, document thiếu `user_id`, hoặc hai document cùng
+   `user_id`: script dừng trước khi ghi bất cứ gì (kể cả dấu `completed`),
+   chỉ in `_id` của document để xử lý tay, không in chữ khách. Chạy lại sau
+   khi sửa luôn an toàn.
+4. Chạy thật:
+
+   ```bash
+   PYTHONPATH=. .venv/bin/python scripts/migrate_conversation_days.py --db <tên DB> --apply
+   ```
+
+5. Khởi động lại app.
+6. Xem lại lịch sử vài khách, đối chiếu với `conversations` cũ.
+
+**Quay lại bản app cũ:** bản cũ chỉ đọc `conversations`, nên không thấy tin
+nhắn ghi sau khi chuyển. Lên lại bản mới thì phải chạy lại script (bước 3–4)
+trước khi mở cho khách, để gộp đủ tin. Khôi phục một bản sao lưu cũ hơn cũng
+vậy: chạy lại script sau khi phục hồi.
+
+**Xoá bản cũ:** khoảng 30 ngày sau khi chuyển và đã kiểm tra xong, khi chủ dự
+án đồng ý, xoá `conversations` bằng:
+
+```bash
+docker compose exec -T mongo mongosh salon_booking --quiet --eval 'db.conversations.drop()'
+```
+
 ## 8. Langfuse (tuỳ chọn)
 
 ```bash
@@ -362,7 +414,7 @@ Cả hai có index TTL trên `created_at`: tự xoá sau `CHECKPOINT_TTL_DAYS` n
 lại index; thư viện tự làm thì Mongo ném "equivalent index already exists with
 different options" và app không lên). Checkpoint lưu booking intent, queue và
 interrupt của thread. Giữ checkpoint qua cutover; lịch sử hiển thị vẫn nằm ở
-`conversations`, kết quả đã phát ở `salon_turns.complete`.
+`conversation_days`, kết quả đã phát ở `salon_turns.complete`.
 
 Xem các cuộc trò chuyện gần đây của một khách:
 

@@ -65,7 +65,7 @@ class Settings(BaseSettings):
 
     # Checkpoint của LangGraph (lịch sử model theo thread `<user>:<ngày VN>`)
     # tự xoá sau ngần này ngày. Chỉ là dọn rác: lịch sử model chỉ đọc trong ngày,
-    # nhật ký hiển thị nằm ở `conversations`, không bị TTL này chạm tới.
+    # nhật ký hiển thị nằm ở `conversation_days`, không bị TTL này chạm tới.
     checkpoint_ttl_days: int = 7
 
     # Orchestrator: timeout (giây) của vòng orchestrate, của một task.

@@ -93,7 +93,7 @@ Các ID cũ (`SEC-xx`, `REL-xx`, `DEP-01`, `INFO-xx`) xem `REPO_AUDIT.md`. ID m�
 ### S-07 — Trung bình — tin chat không giới hạn độ dài/kiểu (OWASP LLM10) [đã kiểm]
 
 - **Vị trí:** `app/services/socketio_service.py:88-91` (không có kiểm `len`/`isinstance`), `app/services/conversation.py:120`
-- **Vấn đề:** engine.io mặc định nhận gói ~1 MB. Hạn mức 30 tin/giờ đếm số tin, không đếm token; một lượt gọi LLM nhiều lần (supervisor, respond, timeparse, rewrite). Tin dài lưu vào một document `conversations` duy nhất → có thể chạm trần 16 MB, sau đó mọi append lỗi và chat của user đó hỏng hẳn. `message` là dict/số thì `.strip()` ném lỗi ngoài `try`.
+- **Vấn đề:** engine.io mặc định nhận gói ~1 MB. Hạn mức 30 tin/giờ đếm số tin, không đếm token; một lượt gọi LLM nhiều lần (supervisor, respond, timeparse, rewrite). `message` là dict/số thì `.strip()` ném lỗi ngoài `try`. Rủi ro chạm trần 16 MB của một document lịch sử chat duy nhất mỗi khách đã xử lý: lịch sử hiển thị giờ chia theo ngày trong `conversation_days`, xem `docs/superpowers/specs/2026-12-29-chat-history-by-day-design.md`.
 - **Sửa:** `if not isinstance(message, str) or len(message) > 1000: emit error`; `max_http_buffer_size` ~16 KB trong `AsyncServer`; `maxLength` ở ô nhập frontend.
 - **Nguồn:** `ai-llm-hunt-llm-ai` (medium), reviewer bảo mật.
 

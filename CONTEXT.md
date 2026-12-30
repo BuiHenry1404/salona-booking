@@ -20,7 +20,7 @@ Lịch sử chi tiết hơn: git log, sổ SDD trong `.superpowers/sdd/` (git-ig
 > **13/12/2026 — mục Trạng thái bên dưới dừng ở 24/11.** Từ đó `henry/develop` có thêm hơn 120 commit (spec
 > v1.14, composer lock, BookingState chuyển sang Mongo, Service dùng ObjectId, tách `submit.py` / `run.py`…) chưa
 > được ghi vào đây: phần agent tin `git log` và `docs/architech-agent.md`. Riêng **gói vá bảo mật prod** đã được ghi
-> ở mục **Bảo mật** (cập nhật 30/12).
+> ở mục **Bảo mật**, và **lịch sử chat theo ngày** ở mục cùng tên (cập nhật 30/12).
 
 ## Sản phẩm
 
@@ -265,7 +265,7 @@ riêng); bộ sinh lệnh / model thứ hai phân loại ý định.
 | Ghi lịch | **Agent không có tool ghi, cũng không huỷ ngay** (kể cả bọc HITL). `propose_appointment` / `cancel_appointment` chỉ tạo **đề xuất** trong `proposals`. Chỉ `ProposalService.approve` ghi, và trong `app/agents/` chỉ `orchestrator/decide.py::apply_decision` gọi nó (nút bấm cũng qua đó). `approve` kiểm: đúng chủ, còn hạn 10 phút, tạo trước lượt duyệt, một lần duy nhất, lịch đích của dời/huỷ chưa đổi. | Khách luôn có một bước đồng ý; giá trị lấy từ DB, không từ chữ model gõ lại. `tests/test_write_fence.py` canh |
 | Câu trả lời | **Mọi câu qua guard code trước khi tới khách**; viết lại tối đa 1 lần; vẫn sai thì câu mẫu code | Prompt không chặn được nhận vơ / bịa giờ |
 | Memory | **Theo LangGraph "Add memory"** (chủ dự án 08/11): ngắn hạn = checkpointer theo thread + `SummarizationMiddleware`; dài hạn = `MongoDBStore` namespace `("memories", user_id)`, 3 mục cố định, do bước gom (code + một lời gọi model nhỏ có schema) ghi ở lượt đầu của cuộc trò chuyện mới. **Không vector / embedding** | Mỗi khách chỉ vài mục nên đọc hết namespace; vector cần `mongot` / Atlas và tốn gọi embedding. Không Postgres, namespace theo khách nên không lộ chéo. Memory không chứa giờ / giá / id / mệnh lệnh; hồ sơ do code dựng (`self_address`, `staff_note`) vẫn nằm ngoài memory |
-| Phiên hội thoại | **Một cuộc trò chuyện mỗi ngày VN** (chủ dự án 09/11). `thread_id = conversation_id`, bản ghi trong `conversation_threads` do `ConversationThreadService.current` chọn: tiếp cuộc cũ nếu cùng ngày VN hoặc lượt trước cách chưa tới 30 phút (đáp lúc 00:01 câu hỏi lúc 23:58), không thì mở cuộc mới trỏ `previous_id` về cuộc cũ. `conversations` vẫn là nhật ký hiển thị. | Id riêng cho mỗi cuộc: Langfuse nhóm trace theo cuộc, bước gom memory biết chắc cuộc trước là cuộc nào |
+| Phiên hội thoại | **Một cuộc trò chuyện mỗi ngày VN** (chủ dự án 09/11). `thread_id = conversation_id`, bản ghi trong `conversation_threads` do `ConversationThreadService.current` chọn: tiếp cuộc cũ nếu cùng ngày VN hoặc lượt trước cách chưa tới 30 phút (đáp lúc 00:01 câu hỏi lúc 23:58), không thì mở cuộc mới trỏ `previous_id` về cuộc cũ. Nhật ký hiển thị nằm ở `conversation_days`, một document mỗi khách mỗi ngày (xem mục "Lịch sử chat theo ngày" dưới). | Id riêng cho mỗi cuộc: Langfuse nhóm trace theo cuộc, bước gom memory biết chắc cuộc trước là cuộc nào |
 | Phiên chờ | **Collection Mongo `waiting_sessions`** qua `WaitingSessionService`, mỗi khách một phiên mỗi agent con, hết hạn 10 phút kiểm lúc đọc. **Không** `interrupt()`, không trong state graph | Spike 09/11: resume bằng câu chuyện khác làm sai câu trả lời và mất câu hỏi; tin thường lúc graph treo làm Azure trả 400 và hỏng thread; câu hỏi của `interrupt()` không qua guard |
 | Checkpoint | **Không phải nguồn sự thật** cho lịch / đề xuất (TTL xoá được) | Lịch và đề xuất luôn đọc lại từ DB |
 | Kênh chủ tiệm | **Telegram**, không Zalo OA, không SMS | Bot API miễn phí, không khung 48h |
@@ -443,6 +443,18 @@ Form "Tôi là chủ tiệm, quên mật khẩu" trên `LoginScreen.tsx`: chủ 
 internet vì dải IP private được tin làm proxy.
 - Tiêm prompt qua tên / ghi chú: bán kính thiệt hại chỉ là câu trả lời cho **chính khách đó**; vẫn giữ
   `single_line` + nhãn untrusted.
+
+## Lịch sử chat theo ngày — chốt 29/12/2026 (spec duyệt 29/12/2026, code xong 30/12/2026)
+
+Spec `docs/superpowers/specs/2026-12-29-chat-history-by-day-design.md`. Nhật
+ký hiển thị chuyển từ `conversations` (một document mỗi khách, có thể chạm
+trần 16 MB và hỏng chat của khách đó) sang `conversation_days` (một document
+mỗi khách mỗi ngày Việt Nam). Script `scripts/migrate_conversation_days.py`
+chuyển dữ liệu cũ, cách chạy xem `RUNBOOK.md`. App từ chối khởi động nếu còn
+tin ở `conversations` chưa chuyển, hoặc bản app cũ ghi thêm sau khi đã chuyển.
+`conversations` giữ nguyên làm bản dự phòng, xoá bằng tay sau khoảng 30 ngày
+khi chủ dự án đồng ý. **Chưa lên prod** — còn chờ gói hạ tầng ở
+`PROD_CHECKLIST.md`.
 
 ## Việc còn dở ngoài spec dựng lại
 

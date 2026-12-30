@@ -61,7 +61,7 @@ Lan hỏi lúc 23:59:50, AI đáp lúc 00:00:05: câu hỏi vào document 28/12,
 | `messages` | mảng | Đúng 4 trường hiện có của `ChatMessage`: `role`, `content`, `created_at`, `source` |
 | `message_count` | int | Luôn bằng số phần tử `messages` |
 | `preview` | string | 80 ký tự đầu của câu đầu tiên khách nói trong ngày; ngày không có tin của khách thì lấy tin đầu tiên |
-| `created_at`, `updated_at` | datetime UTC | Lúc tạo, lúc ghi gần nhất |
+| `created_at`, `updated_at` | datetime UTC | `created_at`: giờ tin đầu tiên của ngày. `updated_at`: giờ tin **mới nhất** đang có trong `messages` — không phải lúc ghi (lúc code chạy) |
 
 Index duy nhất `(user_id, day)`, chỉ tạo trong `ensure_indexes` lúc khởi động (và đầu script chuyển dữ liệu), không tạo lười giữa lượt chat. Bỏ dòng tạo index cho `conversations` để server mới không sinh ra collection cũ rỗng.
 

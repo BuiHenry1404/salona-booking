@@ -70,6 +70,7 @@ async def clear_database(db) -> None:
         "checkpoint_writes",
         "checkpoints",
         "conversation_threads",
+        "conversation_days",
         "conversations",
         "proposals",
         "rate_limits",

@@ -54,7 +54,7 @@ async def execute(db, user, request, key, previous=None):
 async def evidence(db):
     """Durable side effects of this isolated three-turn conversation."""
     return {name: await db[name].find().sort("_id", 1).to_list(None) for name in (
-        "appointments", "proposals", "salon_turns", "conversation_threads", "conversations", "rate_limits",
+        "appointments", "proposals", "salon_turns", "conversation_threads", "conversation_days", "rate_limits",
         "checkpoints", "checkpoint_writes", "salon_memories")}
 
 

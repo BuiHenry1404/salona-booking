@@ -1,5 +1,5 @@
 """Cuộc trò chuyện = thread của Orchestrator (spec §3.4). Một document trong
-collection `conversation_threads` — KHÔNG dùng lại `conversations` (lịch sử
+collection `conversation_threads` — KHÔNG dùng lại `conversation_days` (lịch sử
 chat nguyên văn cho màn lịch sử của khách). `thread_id` của checkpointer
 LangGraph là `str(thread.id)`.
 """

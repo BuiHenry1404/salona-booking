@@ -135,8 +135,9 @@ hết hạn.
 
 ## Bước 3 — Khi rảnh
 
-- [ ] REL-05 — `conversations` phình vô hạn, chưa có TTL. Vá bằng
-      `{"messages": {"$slice": -50}}` khi cần, không phải tách bảng
+- [x] REL-05 — lịch sử hiển thị giờ chia theo khách và theo ngày trong
+      `conversation_days`, xem
+      `docs/superpowers/specs/2026-12-29-chat-history-by-day-design.md`
 - [ ] REL-04 — sanitize `VITE_SHOP_PHONE` trước khi đưa vào `tel:`
 - [ ] REL-06 — log path thay vì full URL (query string đang vào log ở mức INFO)
 - [ ] Avatar chatbot — mockup đang trỏ `ai-avatar.jpg` không có trong git

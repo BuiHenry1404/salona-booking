@@ -173,7 +173,7 @@ async def main():
         print("    docker compose exec -T mongo mongosh salon_booking --quiet --eval \\")
         print(f"      'const p={phones}; const u=db.users.find({{phone:{{$in:p}}}})"
               ".toArray().map(x=>String(x._id));"
-              " db.conversations.deleteMany({user_id:{$in:u}});"
+              " db.conversation_days.deleteMany({user_id:{$in:u}});"
               f" db.users.deleteMany({{phone:{{$in:p}}}})'{RESET}")
 
 

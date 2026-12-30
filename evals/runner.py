@@ -47,7 +47,7 @@ from scripts.seed_services import DATA_PATH
 # tiệm phục vụ từng khách một, lịch của kịch bản trước sẽ chặn giờ kịch bản sau.
 EVAL_COLLECTIONS = (
     "appointments", "checkpoint_writes", "checkpoints", "conversation_threads",
-    "conversations", "proposals", "rate_limits", "refresh_tokens",
+    "conversation_days", "conversations", "proposals", "rate_limits", "refresh_tokens",
     "salon_memories", LEDGER_COLLECTION, "services", "users",
 )
 CUSTOMER_PHONE = "0911000001"

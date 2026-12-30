@@ -1,6 +1,6 @@
 """Repository cho `conversation_threads` (spec §3.4) — mỗi document là MỘT
-cuộc trò chuyện (một ngày VN, trừ ca nửa đêm). Khác hẳn `conversations` (lịch
-sử chat nguyên văn, 1 document/khách) — không dùng lại collection đó.
+cuộc trò chuyện (một ngày VN, trừ ca nửa đêm). Khác hẳn `conversation_days` (lịch
+sử chat nguyên văn, 1 document/khách/ngày) — không dùng lại collection đó.
 """
 from datetime import date, datetime
 from typing import Optional

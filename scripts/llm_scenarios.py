@@ -133,7 +133,7 @@ async def main():
         print("""  docker compose exec -T mongo mongosh salon_booking --quiet --eval '
     const u = db.users.find({phone: /^0986/}).toArray().map(x => String(x._id));
     db.appointments.deleteMany({user_id: {$in: u}});
-    db.conversations.deleteMany({user_id: {$in: u}});
+    db.conversation_days.deleteMany({user_id: {$in: u}});
     db.users.deleteMany({phone: /^0986/});'""")
 
 
