@@ -17,6 +17,11 @@ Lịch sử chi tiết hơn: git log, sổ SDD trong `.superpowers/sdd/` (git-ig
 | Gõ lệnh gì · lên prod cần gì · rà bảo mật | [`RUNBOOK.md`](RUNBOOK.md) · [`PROD_CHECKLIST.md`](PROD_CHECKLIST.md) · [`docs/ARCH_SECURITY_REVIEW.md`](docs/ARCH_SECURITY_REVIEW.md) |
 | Spec sản phẩm gốc | [`docs/superpowers/specs/2026-08-06-booking-nail-toc/`](docs/superpowers/specs/2026-08-06-booking-nail-toc/README.md) — phần agent đã cũ |
 
+> **13/12/2026 — mục Trạng thái bên dưới dừng ở 24/11.** Từ đó `henry/develop` có thêm hơn 120 commit (spec
+> v1.14, composer lock, BookingState chuyển sang Mongo, Service dùng ObjectId, tách `submit.py` / `run.py`…) chưa
+> được ghi vào đây: phần agent tin `git log` và `docs/architech-agent.md`. Riêng **gói vá bảo mật prod** đã được ghi
+> ở mục **Bảo mật** (cập nhật 30/12).
+
 ## Sản phẩm
 
 Đặt lịch cho **một tiệm nail–tóc nhỏ ở Việt Nam**. Khách phần lớn lớn tuổi, bấm điện thoại.
@@ -124,7 +129,7 @@ riêng); bộ sinh lệnh / model thứ hai phân loại ý định.
 
 ### Để sau
 - Đặt nhiều lịch một tin + giữ chỗ (đợt B, spec cũ `git show 2a26e28:docs/superpowers/specs/2026-11-08-multi-booking-holds-design.md`, phải viết lại); hai lịch một tin bị gộp, dời lịch hỏi lại giờ (eval 21/11).
-- Đợt 2–3 của `docs/2026-11-18-bugfix-approach.md`: cố định đồng hồ cho test `test_shop_info`, `TEST_DB_NAME` từ biến môi trường, câu mẫu "Dạ … ạ. Dạ …", "15h30" bị cắt, SEC-01, thay `python-jose` bằng `PyJWT`.
+- Đợt 2–3 của `docs/2026-11-18-bugfix-approach.md`: cố định đồng hồ cho test `test_shop_info`, câu mẫu "Dạ … ạ. Dạ …", "15h30" bị cắt. (`TEST_DB_NAME`, SEC-01, PyJWT: xong 29/12.)
 - **Ghi chú tiệm cho câu hỏi chen không có dữ liệu** (chủ dự án chốt 23/11, làm **sau** plan 23/11; DB chủ dự án thiết kế sau, chưa có spec): bản đang chạy cứng khi khách hỏi chen chuyện tiệm ngoài giờ mở cửa (để xe, địa chỉ, thanh toán) hoặc hỏi về dịch vụ ngoài giá / số phút (mô tả, "có nối mi không"), vì `app/models/shop.py` chỉ có giờ / ngày nghỉ / bận-rảnh, `app/models/service.py` chỉ có tên / giá / phút, và validator loại mọi giờ / giá ngoài dữ kiện lượt. Chọn **phương án A**: chủ tiệm viết một ô "Thông tin tiệm" + mô tả ngắn từng dịch vụ ở trang admin; bot đọc mỗi lượt và trả lời từ đó; guard coi giờ / giá trong ghi chú là hợp lệ; ghi chú không có thì bot nói thật "em chưa rõ" kèm số tiệm rồi vẫn nhắc câu đang dở; dịch vụ không có trong danh mục thì nói "tiệm chưa có" thay vì hỏi lại "dịch vụ nào". Đã loại: danh sách hỏi–đáp có tìm kiếm (thừa với tiệm nhỏ), cho bot tự trả lời bằng hiểu biết chung (bịa chuyện tiệm, code không kiểm được). Spec / plan 23/11 đã đổi ví dụ và kịch bản eval "chỗ để xe" sang câu chen có dữ liệu (`455b91a`); "chỗ để xe" để dành cho đợt này.
 - Ý tưởng chưa duyệt: khai intent chung + guard kiểm đủ intent; từ Hachimi (`agentbox-eco-system`): một chỗ duy nhất cắt context, nén theo mục cố định ở ngưỡng 80%, đặt khối bối cảnh sau lịch sử để giữ prompt cache (đụng bẫy 9); thử nghiệm một agent duy nhất; nâng `langchain` 1.4.6 → 1.5.x sau khi xong đợt lớn.
 - Kịch bản eval "khách trả lời sau 15 phút" cần khoá đồng hồ trong `evals/scenarios.py`.
@@ -397,19 +402,51 @@ Khách bấm điện thoại ngoài đường hoặc trong tiệm ồn. Đây kh
 ## Bảo mật — đã rà 2026-08-15 và trong `docs/ARCH_SECURITY_REVIEW.md`
 
 - **Kiểm hạn mức đăng nhập TRƯỚC khi so mật khẩu** — `RateLimitService` tách `check()` và `hit()`.
+  Đăng nhập dùng `reserve()` / `release()`: giữ chỗ trước, quá trần thì xoá dấu vừa giữ và chặn, đúng mật khẩu thì trả
+  lại. Đếm trước rồi mới ghi thì nhiều request song song đều thấy bộ đếm trống và đều được đoán.
 - **`token_version` là số đếm, không phải mốc thời gian.** Đổi mật khẩu phải xoá **mọi** refresh
   token.
 - **Refresh token đi bằng cookie `HttpOnly`**, chuỗi ngẫu nhiên (không JWT), chỉ lưu hash SHA-256, có
   **ân hạn 30 giây**.
-- **`reset-password` phân biệt 204/404 là CỐ Ý** — endpoint đổi mật khẩu ngay, luôn-204 là nói dối.
-- Rủi ro đã chấp nhận: quên mật khẩu của **khách** chỉ cần SĐT. **Admin thì không** — khôi phục qua
-  Telegram, spec `docs/superpowers/specs/2026-08-15-admin-password-reset-telegram-design.md`.
+- Quên mật khẩu: không còn đường công khai chỉ cần SĐT; xem mục "Gói vá bảo mật prod" ngay dưới.
+
+### Gói vá bảo mật prod — chốt 13/12/2026 (spec duyệt 28/12/2026, code xong 29/12/2026)
+
+Spec `docs/superpowers/specs/2026-12-13-prod-security-hardening-design.md` .
+Các nhóm: chặn reset admin + khôi phục, phiên Socket.IO (SEC-01), kiểm cấu
+hình prod + tắt endpoint debug, Docker / proxy / seed / `create_admin.py`.
+
+Chủ dự án đã quyết — đừng mở lại:
+
+- **Khách quên mật khẩu thì chỉ chủ tiệm cấp mật khẩu mới** (chốt 28/12/2026, thay quyết định 13/12 "giữ công khai"):
+  nút ở màn Khách hàng, endpoint chỉ admin gọi được; đóng hẳn `POST /auth/reset-password`. Đã xét và loại: OTP qua
+  Firebase, OTP qua Zalo ZNS.
+- **Máy quen có bộ đếm đăng nhập riêng** (chốt 28/12/2026, cho cả khách lẫn chủ tiệm): cookie `known_device`,
+  để kẻ biết SĐT không nhập sai liên tục mà khoá được chủ của số đó.
+- **nginx tách sang gói hạ tầng riêng**, cùng `docker-compose.prod.yml`, HTTPS và sao lưu Mongo (chốt 28/12/2026).
+- **Admin có endpoint riêng** (`POST /auth/admin/reset-password`, ẩn khỏi OpenAPI): SĐT + **mã khôi phục cố định 6
+  số** + mật khẩu mới. **Sai tối đa 3 lần thì khoá mã**; DB **chỉ lưu hash** của mã. Mọi nhánh hỏng trả cùng một
+  câu 404. Mã cấp lúc tạo admin, cấp lại bằng `scripts/create_admin.py` qua SSH; không làm lệnh Telegram. Đã xét và
+  loại: mã từ app Authenticator (chủ tiệm lớn tuổi), mã gửi qua Telegram (Telegram phải là tuỳ chọn), admin thứ
+  hai cấp lại, chỉ dùng script qua SSH.
+- **Socket.IO kiểm lại phiên ở mỗi event**, kể cả hạn `exp` của token trên socket đang mở. Phiên không hợp lệ thì
+  server **chỉ ngắt, KHÔNG emit `error`**: `useAgentStream.ts` xoá tin đang chờ khi nhận `error`, còn bị ngắt thì
+  nó tự gửi lại đúng tin đó sau khi nối lại. `frontend/src/lib/socket.ts` được sửa để tự xoay token và nối lại khi
+  server chủ động ngắt (không có bước này thì chat đứng sau `JWT_EXPIRE_MINUTES`).
+- **Trước khi báo lịch cho chủ tiệm chỉ kiểm socket trong room `admins`**, không quét mọi socket: khách đang chat dở
+  không bị ngắt. Socket chủ tiệm hết hạn bị ngắt trước khi phát nên lỡ thông báo đó; `useAdminFeed.ts` tải lại lịch mỗi
+  lần nối lại để bù.
+- **Nâng uvicorn**: bản 0.24.0 chỉ so khớp chuỗi IP nên dải CIDR trong `--forwarded-allow-ips` không có tác dụng.
+  Không bao giờ dùng `*`.
+
+Form "Tôi là chủ tiệm, quên mật khẩu" trên `LoginScreen.tsx`: chủ dự án đã chốt 28/12/2026. Lúc lên prod: admin có sẵn chưa có mã 6 số cho tới khi được cấp; cổng 8000 không được mở thẳng ra
+internet vì dải IP private được tin làm proxy.
 - Tiêm prompt qua tên / ghi chú: bán kính thiệt hại chỉ là câu trả lời cho **chính khách đó**; vẫn giữ
   `single_line` + nhãn untrusted.
 
 ## Việc còn dở ngoài spec dựng lại
 
-- **Trước khi mở cho khách thật**: SEC-01 (Socket.IO chưa kiểm `token_version`), tách compose prod,
+- **Trước khi mở cho khách thật**: tách compose prod,
   sao lưu Mongo, HTTPS, CI — ở `PROD_CHECKLIST.md`.
 - Lỗi giờ "15h30" bị cắt về 15:00 (g06) chưa có task.
 - `slot_unavailable` vẫn gộp ba nguyên nhân (tiệm nghỉ, ngoài giờ, giờ quá khứ); `already_yours` đã

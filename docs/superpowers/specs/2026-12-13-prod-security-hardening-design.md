@@ -19,7 +19,7 @@ Trước khi lên prod còn sáu lỗ cho phép chiếm quyền, giữ quyền t
 
 **Không làm:**
 - Không sửa `app/agents/salon/**`, `evals/**`.
-- `frontend/**` chỉ sửa `frontend/src/lib/socket.ts`, `frontend/src/screens/LoginScreen.tsx`, `frontend/src/screens/CustomersScreen.tsx` + `.css` (mục 1c), kiểu dữ liệu response mới trong `frontend/src/lib/api.ts` (chỉ thêm `interface`, không đổi logic), và file test của các file này.
+- `frontend/**` chỉ sửa `frontend/src/lib/socket.ts`, `frontend/src/screens/LoginScreen.tsx`, `frontend/src/screens/CustomersScreen.tsx` + `.css` (mục 1c), kiểu dữ liệu response mới trong `frontend/src/lib/api.ts` (chỉ thêm `interface`, không đổi logic), và file test của các file này. *(thêm 2026-12-30, chủ dự án duyệt: `frontend/src/hooks/useAdminFeed.ts` — tải lại lịch mỗi lần socket nối lại, để bù thông báo bị lỡ ở mục 2)*
 - Không thêm HTTP endpoint công khai nào **ngoài** endpoint khôi phục mật khẩu admin ở mục 1b (chủ dự án quyết).
 - Khách (`role == "user"`) quên mật khẩu: **chỉ chủ tiệm cấp mật khẩu mới** (mục 1c); đóng hẳn `POST /auth/reset-password`. *(Chủ dự án chốt 2026-12-28, thay quyết định 2026-12-13 "công khai, chỉ cần SĐT" và lựa chọn OTP Firebase ngày 2026-12-26.)* Không làm OTP (Firebase, Zalo ZNS). Không làm màn hình cho khách tự đổi mật khẩu khi đang đăng nhập.
 - Không làm nginx, `docker-compose.prod.yml`, HTTPS, sao lưu Mongo: tách sang gói hạ tầng riêng *(chủ dự án chốt 2026-12-28)*. Gói này chỉ chuẩn bị phía app để đọc đúng IP thật sau proxy (mục 4).
