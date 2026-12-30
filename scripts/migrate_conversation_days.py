@@ -24,14 +24,11 @@ def _key(message: ChatMessage) -> tuple:
     return (message.created_at, message.role, message.content, message.source)
 
 
-def _read_legacy(doc: dict[str, Any]) -> tuple[str, list[ChatMessage]]:
-    """Errors name the document only: its messages are private customer text."""
-    user_id = doc.get("user_id")
-    if not isinstance(user_id, str) or not user_id:
-        raise ValueError(f"conversations _id={doc['_id']} has no valid user_id")
+def _parse_messages(collection: str, doc: dict[str, Any]) -> list[ChatMessage]:
+    """Errors name the document and field only: messages are private customer text."""
     messages = []
     for index, raw in enumerate(doc.get("messages") or []):
-        where = f"conversations _id={doc['_id']} message #{index}"
+        where = f"{collection} _id={doc['_id']} message #{index}"
         # Check the raw value: ChatMessage would silently fill in the current time.
         if not isinstance(raw, dict) or not isinstance(raw.get("created_at"), datetime):
             raise ValueError(f"{where} has no valid created_at")
@@ -40,7 +37,24 @@ def _read_legacy(doc: dict[str, Any]) -> tuple[str, list[ChatMessage]]:
         except ValidationError as exc:
             fields = sorted({str(error["loc"][0]) for error in exc.errors()})
             raise ValueError(f"{where} has invalid {', '.join(fields)}") from None
-    return user_id, messages
+    return messages
+
+
+async def _check_legacy(db: AsyncIOMotorDatabase) -> None:
+    """Reject bad input before anything is written."""
+    if "conversations" not in await db.list_collection_names():
+        raise RuntimeError(f"There is no `conversations` collection in database {db.name}")
+    seen: dict[str, Any] = {}
+    async for doc in db["conversations"].find({}):
+        user_id = doc.get("user_id")
+        if not isinstance(user_id, str) or not user_id:
+            raise ValueError(f"conversations _id={doc['_id']} has no valid user_id")
+        if user_id in seen:
+            raise ValueError(
+                f"conversations _id={seen[user_id]} and _id={doc['_id']} have the same user_id"
+            )
+        seen[user_id] = doc["_id"]
+        _parse_messages("conversations", doc)
 
 
 async def _missing(
@@ -48,7 +62,7 @@ async def _missing(
 ) -> list[ChatMessage]:
     """Old messages not yet in the daily document, counting identical ones separately."""
     doc = await db[DAYS_COLLECTION].find_one({"user_id": user_id, "day": day}, {"messages": 1})
-    present = Counter(_key(ChatMessage(**m)) for m in (doc or {}).get("messages", []))
+    present = Counter(_key(m) for m in _parse_messages(DAYS_COLLECTION, doc or {}))
     missing = []
     for message in old:
         key = _key(message)
@@ -60,18 +74,22 @@ async def _missing(
 
 
 async def migrate(db: AsyncIOMotorDatabase, *, apply: bool) -> dict[str, int]:
+    mode = "apply" if apply else "dry-run"
+    # From the client, never the URI: the URI carries the password.
+    servers = db.client.topology_description.server_descriptions()
+    hosts = ",".join(sorted(f"{host}:{port}" for host, port in servers))
+    print(f"target db={db.name} host={hosts} mode={mode}", flush=True)
+
     # Taken before reading: the startup guard compares later legacy writes with it.
     started_at = now_ms()
 
-    async for doc in db["conversations"].find({}):
-        _read_legacy(doc)
-
+    await _check_legacy(db)
     if apply:
         await ensure_indexes(db)
 
     result = {"users": 0, "days": 0, "messages": 0, "added": 0}
     async for doc in db["conversations"].find({}).sort("_id", 1):
-        user_id, messages = _read_legacy(doc)
+        user_id, messages = doc["user_id"], _parse_messages("conversations", doc)
         if not messages:
             continue
         days = split_by_day(messages)
@@ -104,7 +122,6 @@ async def migrate(db: AsyncIOMotorDatabase, *, apply: bool) -> dict[str, int]:
             upsert=True,
         )
 
-    mode = "apply" if apply else "dry-run"
     print(f"{db.name} {mode}", *(f"{k}={v}" for k, v in result.items()))
     return result
 

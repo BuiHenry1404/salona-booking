@@ -1,12 +1,16 @@
 """Tests for scripts/migrate_conversation_days.py and the startup guard."""
 
 import asyncio
+import time
+import traceback
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 
 import pytest
 from bson import ObjectId
 from motor.motor_asyncio import AsyncIOMotorClient
+from pymongo import MongoClient
+from pymongo.errors import OperationFailure
 
 import main
 from app.core.clock import now_utc
@@ -76,12 +80,16 @@ async def _old(db) -> list[dict]:
 async def test_dry_run_counts_and_writes_nothing(test_db):
     await _two_customers(test_db)
     before = await _old(test_db)
+    # `clean_db` đã tạo sẵn index: bỏ cả collection để thấy được nếu chạy thử tạo lại.
+    await test_db.drop_collection("conversation_days")
+    await test_db.drop_collection("migrations")
+    collections = set(await test_db.list_collection_names())
 
     result = await migrate(test_db, apply=False)
 
     assert result == {"users": 2, "days": 3, "messages": 5, "added": 5}
-    assert await _days(test_db) == []
-    assert await test_db["migrations"].count_documents({}) == 0
+    assert set(await test_db.list_collection_names()) == collections
+    assert await test_db["conversation_days"].index_information() == {}
     assert await _old(test_db) == before
 
 
@@ -215,14 +223,129 @@ async def test_bad_document_stops_before_any_write(test_db, broken, apply):
 
 
 async def test_day_cap_does_not_apply(test_db):
+    # Trần tính trên số tin ĐÃ lưu, nên ngày phải đầy sẵn thì test mới có nghĩa.
+    stored = [_msg("user", f"mới {i}", DAY1 + timedelta(seconds=i)) for i in range(2000)]
+    await test_db["conversation_days"].insert_one({
+        "user_id": "u1", "day": "2026-12-20", "messages": stored,
+        "message_count": 2000, "preview": "mới 0",
+        "created_at": DAY1, "updated_at": stored[-1]["created_at"],
+    })
     await _legacy(test_db, "u1", [
-        _msg("user", f"tin {i}", DAY1 + timedelta(seconds=i)) for i in range(2100)
+        _msg("user", f"cũ {i}", DAY1 + timedelta(seconds=i)) for i in range(2100)
     ])
 
     assert (await migrate(test_db, apply=True))["added"] == 2100
 
     [doc] = await _days(test_db)
-    assert doc["message_count"] == len(doc["messages"]) == 2100
+    assert doc["message_count"] == len(doc["messages"]) == 4100
+
+
+async def test_write_during_the_run_is_caught_by_the_guard(test_db, monkeypatch):
+    old_id = await _legacy(test_db, "u1", [_msg("user", "trước", DAY1)])
+    real = script.split_by_day
+
+    def old_app_writes_after_the_read(messages):
+        late = now_utc()
+        with MongoClient(TEST_MONGO_URI) as sync_client:
+            sync_client[TEST_DB_NAME]["conversations"].update_one(
+                {"_id": old_id},
+                {"$push": {"messages": _msg("user", "chen giữa", late)},
+                 "$set": {"updated_at": late}},
+            )
+        time.sleep(0.005)
+        return real(messages)
+
+    monkeypatch.setattr(script, "split_by_day", old_app_writes_after_the_read)
+    assert (await migrate(test_db, apply=True))["added"] == 1
+    with pytest.raises(RuntimeError, match="scripts/migrate_conversation_days.py --db"):
+        await verify_conversations_migrated(test_db)
+
+    monkeypatch.setattr(script, "split_by_day", real)
+    assert (await migrate(test_db, apply=True))["added"] == 1
+    await verify_conversations_migrated(test_db)
+
+
+@pytest.mark.parametrize("side", ["conversations", "conversation_days"])
+async def test_malformed_message_traceback_has_no_customer_text(test_db, side):
+    good, bad = _msg("user", "ok", DAY1), _msg(SECRET, SECRET, DAY1)
+    bad_id = await _legacy(test_db, "u1", [bad if side == "conversations" else good])
+    if side == "conversation_days":
+        bad_id = ObjectId()
+        await test_db["conversation_days"].insert_one(
+            {"_id": bad_id, "user_id": "u1", "day": "2026-12-20", "messages": [bad]}
+        )
+
+    with pytest.raises(ValueError) as caught:
+        await migrate(test_db, apply=True)
+
+    printed = "".join(traceback.format_exception(caught.value))
+    assert f"{side} _id={bad_id} message #0 has invalid role" in printed
+    assert SECRET not in printed
+    assert await test_db["migrations"].count_documents({}) == 0
+
+
+async def test_repeated_user_id_stops_before_any_write(test_db):
+    old = test_db["conversations"]
+    unique = {
+        name: info["key"] for name, info in (await old.index_information()).items()
+        if info["key"] == [("user_id", 1)] and info.get("unique")
+    }
+    for name in unique:
+        await old.drop_index(name)
+    try:
+        first = await _legacy(test_db, "u1", [_msg("user", "một", DAY1)])
+        second = await _legacy(test_db, "u1", [_msg("user", "hai", DAY1)])
+
+        with pytest.raises(ValueError) as caught:
+            await migrate(test_db, apply=True)
+
+        assert str(first) in str(caught.value) and str(second) in str(caught.value)
+        assert await _days(test_db) == []
+        assert await test_db["migrations"].count_documents({}) == 0
+    finally:
+        await old.delete_many({})
+        for name, key in unique.items():
+            await old.create_index(key, unique=True, name=name)
+
+
+@pytest.mark.parametrize("apply", [False, True])
+async def test_missing_old_collection_stops_and_creates_nothing(test_db, apply):
+    mistyped = test_db.client[f"{TEST_DB_NAME}_typo"]
+    try:
+        with pytest.raises(RuntimeError, match=f"no `conversations` collection.*{mistyped.name}"):
+            await migrate(mistyped, apply=apply)
+        assert mistyped.name not in await test_db.client.list_database_names()
+    finally:
+        await test_db.client.drop_database(mistyped.name)
+
+
+async def test_existing_but_empty_old_collection_is_migrated(test_db):
+    await test_db.drop_collection("conversations")
+    await test_db.create_collection("conversations")
+
+    result = await migrate(test_db, apply=True)
+
+    assert result == {"users": 0, "days": 0, "messages": 0, "added": 0}
+    marker = await test_db["migrations"].find_one({"_id": CONVERSATION_DAYS_MIGRATION_ID})
+    assert marker["status"] == "completed"
+
+
+@pytest.mark.parametrize("apply, mode", [(False, "dry-run"), (True, "apply")])
+async def test_target_is_printed_before_any_work_without_credentials(capsys, apply, mode):
+    """Tài khoản sai: lệnh đầu tiên gửi tới MongoDB đã lỗi, nên dòng in ra
+    chắc chắn có trước mọi việc."""
+    client = AsyncIOMotorClient(
+        "mongodb://secret-user:secret-pass@localhost:27017/?directConnection=true", tz_aware=True,
+    )
+    try:
+        with pytest.raises(OperationFailure):
+            await migrate(client[TEST_DB_NAME], apply=apply)
+    finally:
+        client.close()
+
+    captured = capsys.readouterr()
+    assert captured.out == f"target db={TEST_DB_NAME} host=localhost:27017 mode={mode}\n"
+    assert "secret" not in captured.out + captured.err
 
 
 async def test_lost_message_fails_the_final_check(test_db, monkeypatch):
