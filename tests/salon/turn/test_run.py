@@ -936,6 +936,35 @@ async def test_dye_booking_uses_current_service_evidence(test_db, monkeypatch, p
         "service_task", "search_services", "hold_slot", "propose_book"}
 
 
+async def test_two_services_at_one_time_make_one_proposal(test_db, monkeypatch):
+    await default_hours(test_db)
+    ids = await seed_mock_catalogue(test_db)
+    user = await a_user(test_db)
+    both = [ids["Nhuộm"], ids["Sơn gel"]]
+    orchestrator(monkeypatch, [
+        tool_call("service_task", {"request": "nhuộm tóc với sơn gel", "purpose": "book"}),
+        tool_call("appointment_task", {"request": "Book tomorrow at 9am.", "purpose": "book"}),
+        tool_call("propose_book", {"start_at": ISO9, "service_ids": both}),
+        AIMessage(OFFER_9_DYE_TEXT),
+    ])
+    subagents(monkeypatch, [
+        tool_call("search_services", {"query": "nhuộm tóc"}),
+        tool_call("search_services", {"query": "sơn gel"}),
+        result(status="ok"),
+        tool_call("parse_time", {
+            "date_kind": "relative_day", "relative_day": "tomorrow",
+            "hour": 9, "part_of_day": "sang", "purpose": "booking_slot",
+        }),
+        tool_call("hold_slot", {"iso": ISO9}), result(status="ok"),
+    ])
+
+    done = completed(await turn(test_db, user, "đặt nhuộm tóc với sơn gel 9 giờ sáng mai"))
+
+    assert done["proposal"]["when_spoken"] == S9
+    proposal = await ProposalService(test_db).latest(user, thread_id=done["thread_id"])
+    assert (proposal.service_ids, proposal.duration_minutes) == (both, 165)
+
+
 async def test_named_but_unclear_service_is_asked_not_proposed(test_db, monkeypatch):
     await default_hours(test_db)
     await seed_mock_catalogue(test_db)

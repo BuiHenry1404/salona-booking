@@ -141,7 +141,7 @@ def test_prompts_stay_within_character_ceilings():
 
     assert len(ORCHESTRATOR_PROMPT) <= 6500, len(ORCHESTRATOR_PROMPT)
     assert len(APPOINTMENT_PROMPT) <= 3500, len(APPOINTMENT_PROMPT)
-    assert len(SERVICE_PROMPT) <= 700, len(SERVICE_PROMPT)
+    assert len(SERVICE_PROMPT) <= 900, len(SERVICE_PROMPT)
 
 
 def test_appointment_prompt_grounds_alternatives_after_failed_checks():
@@ -204,6 +204,15 @@ def test_service_prompt_identifies_a_single_search_match():
     assert "inquiry" in flat
     assert "only part of a service name" not in flat
     assert "whole catalogue name" not in flat
+
+
+def test_service_prompt_separates_services_together_from_a_choice():
+    from app.agents.salon.subagents.service.prompt import SERVICE_PROMPT
+
+    flat = _flat(SERVICE_PROMPT)
+    assert "several services to do together, search each one separately" in flat
+    assert "if every search has one full hit, finish ok with all of them" in flat
+    assert "or the customer is choosing between services, finish need_info" in flat
 
 
 def _section(prompt: str, heading: str) -> str:
