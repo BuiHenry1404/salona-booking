@@ -1188,6 +1188,63 @@ def test_normalize_appointment_inquiry_does_not_force_need_info():
         assert out["question_fields"] == [], purpose
 
 
+_READ_ONLY = {
+    "status": "failed",
+    "summary": "No cancel action tool is available in this read-only workflow.",
+    "question_fields": ["service"],
+    "question_text": "x",
+    "error_code": "READ_ONLY",
+}
+
+
+def _resolved(appointment_id, filters=("service_query",)):
+    target = appointment_id and {
+        "appointment_id": appointment_id,
+        "previous_at": {"iso": "2026-12-31T09:00:00+07:00", "spoken": "Thứ Năm 31/12, 9 giờ sáng"},
+    }
+    return {"source_tool": "resolve_target", "result": {"target": target, "applied_filters": list(filters)}}
+
+
+@pytest.mark.parametrize("status", ["failed", "ok"])
+@pytest.mark.parametrize("results", [[_resolved("a1")], [_resolved("a1"), _resolved("a1")]])
+def test_normalize_cancel_reports_the_found_booking(results, status):
+    said = {**_READ_ONLY, "status": status}
+    out = _normalize_subagent_output("appointment", "cancel", said, results, None)
+    assert out == {
+        "status": "ok",
+        "summary": "Resolved the booking to cancel: Thứ Năm 31/12, 9 giờ sáng.",
+        "question_fields": [],
+        "question_text": None,
+        "error_code": None,
+    }
+    assert said["summary"] == _READ_ONLY["summary"]
+
+
+@pytest.mark.parametrize("results", [
+    [],
+    [_resolved(None)],
+    [_resolved("a1"), _resolved(None)],
+    [_resolved("a1"), _resolved("a2")],
+    [_resolved("a1", filters=())],
+    [_resolved("a1"), _resolved("a1", filters=())],
+])
+def test_normalize_cancel_keeps_failed_without_one_clear_target(results):
+    out = _normalize_subagent_output("appointment", "cancel", _READ_ONLY, results, None)
+    assert out == _READ_ONLY
+
+
+def test_normalize_cancel_keeps_need_info_and_system_errors():
+    ask = {**_READ_ONLY, "status": "need_info", "error_code": None}
+    assert _normalize_subagent_output("appointment", "cancel", ask, [_resolved("a1")], None) == ask
+    late = {**_READ_ONLY, "error_code": "timeout"}
+    assert _normalize_subagent_output("appointment", "cancel", late, [_resolved("a1")], "timeout") == late
+
+
+def test_normalize_failed_with_target_is_only_corrected_for_cancel():
+    out = _normalize_subagent_output("appointment", "move", _READ_ONLY, [_resolved("a1")], None)
+    assert out["status"] == "failed"
+
+
 async def test_run_subagent_appointment_purpose_and_normalization_integration(test_db, monkeypatch):
     await default_hours(test_db)
     await seed_services(test_db)

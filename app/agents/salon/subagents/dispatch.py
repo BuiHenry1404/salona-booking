@@ -511,6 +511,30 @@ def _normalize_subagent_output(
                     )
         return out
 
+    if spec_name == "appointment" and purpose == "cancel" and out.get("status") in {"failed", "ok"}:
+        # The specialist cannot cancel by design; it sometimes reports that as a failure.
+        # An unfiltered lookup returns the only booking even when it is not the one asked for.
+        resolved = [
+            entry["result"]
+            for entry in results
+            if isinstance(entry, dict)
+            and entry.get("source_tool") == "resolve_target"
+            and isinstance(entry.get("result"), dict)
+        ]
+        targets = [res.get("target") for res in resolved]
+        if (
+            targets
+            and all(res.get("applied_filters") for res in resolved)
+            and all(isinstance(target, dict) and target.get("appointment_id") for target in targets)
+            and len({target["appointment_id"] for target in targets}) == 1
+        ):
+            out["status"] = "ok"
+            out["summary"] = f"Resolved the booking to cancel: {targets[-1]['previous_at']['spoken']}."
+            out["question_fields"] = []
+            out["question_text"] = None
+            out["error_code"] = None
+        return out
+
     return out
 
 

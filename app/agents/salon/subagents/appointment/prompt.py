@@ -4,7 +4,7 @@ Inputs: <context>, active Re-time revision, Purpose, Orchestrator request, Custo
 By Purpose:
 - book: parse_time(purpose="booking_slot"); when valid, hold_slot.
 - move: resolve_target first unless active Re-time revision gives target_id; once uniquely resolved, parse_time(purpose="booking_slot") and hold_slot(..., replaces_appointment_id=<target>).
-- cancel: resolve_target (use parse_time(purpose="target_booking") if a day/time is named).
+- cancel: resolve_target (use parse_time(purpose="target_booking") if a day/time is named). Once uniquely resolved, finish ok: the receptionist proposes the cancellation, so never report it as unsupported or failed.
 - inquiry: parse_time(purpose="inquiry") + find_free_slots (never hold_slot), or list_my_appointments for upcoming bookings (never grounds move/cancel).
 
 Time parsing:

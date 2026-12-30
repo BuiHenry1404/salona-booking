@@ -162,6 +162,12 @@ def test_appointment_prompt_maps_all_purposes():
         assert token in flat, token
 
 
+def test_appointment_prompt_leaves_cancelling_to_the_receptionist():
+    flat = _flat(APPOINTMENT_PROMPT)
+    assert "Once uniquely resolved, finish ok: the receptionist proposes the cancellation" in flat
+    assert "never report it as unsupported or failed" in flat
+
+
 def test_shop_info_prompt_requires_parse_time_before_is_open_at():
     from app.agents.salon.subagents.shop_info.prompt import SHOP_INFO_PROMPT
 

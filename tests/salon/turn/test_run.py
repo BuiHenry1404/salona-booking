@@ -1058,6 +1058,29 @@ async def test_list_and_cancel_after_a_price_list_are_allowed(test_db, monkeypat
     assert done["proposal"]["kind"] == "cancel"
 
 
+async def test_cancel_is_proposed_when_the_specialist_calls_itself_read_only(test_db, monkeypatch):
+    await default_hours(test_db)
+    await seed_mock_catalogue(test_db)
+    user = await a_user(test_db)
+    appt = await gel_at_10(test_db, user)
+    main = orchestrator(monkeypatch, [
+        tool_call("appointment_task", {"request": "Cancel the sơn gel appointment.", "purpose": "cancel"}),
+        tool_call("propose_cancel", {"target_id": str(appt.id)}),
+        AIMessage(CANCEL_10_TEXT),
+    ])
+    subagents(monkeypatch, [
+        tool_call("resolve_target", {"service_query": "sơn gel"}),
+        result(status="failed", summary="Read-only.", error_code="READ_ONLY"),
+    ])
+
+    done = completed(await turn(test_db, user, "huỷ lịch sơn gel giúp chị"))
+
+    assert done["proposal"]["kind"] == "cancel"
+    [task] = [m for m in main.calls[1] if isinstance(m, ToolMessage) and m.name == "appointment_task"]
+    assert json.loads(task.content)["status"] == "ok"
+    assert "READ_ONLY" not in task.content
+
+
 async def test_booking_after_a_price_list_uses_the_default_length(test_db, monkeypatch):
     await default_hours(test_db)
     await seed_mock_catalogue(test_db)
