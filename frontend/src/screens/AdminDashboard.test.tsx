@@ -44,6 +44,7 @@ const feed = {
   }>,
   newIds: new Set<string>(),
   error: null as string | null,
+  offline: false,
   reload: vi.fn(),
 };
 
@@ -118,6 +119,7 @@ beforeEach(() => {
   feed.appointments = [];
   feed.newIds = new Set();
   feed.error = null;
+  feed.offline = false;
   stats.loading = false;
   stats.error = null;
   auth.logout.mockClear();
@@ -312,5 +314,24 @@ describe("AdminDashboard", () => {
     expect(
       screen.queryByRole("heading", { name: /khách theo tháng/i }),
     ).not.toBeInTheDocument();
+  });
+
+  it("19. mất kết nối: báo bằng chữ, danh sách đang có vẫn còn", () => {
+    feed.appointments = [appointment];
+    feed.offline = true;
+    renderScreen();
+    expect(screen.getByRole("status")).toHaveTextContent("Đang mất kết nối, đang thử lại");
+    expect(screen.getByText(/Cô Lan/)).toBeInTheDocument();
+  });
+
+  it("20. mất kết nối mà danh sách trống: không khẳng định hôm nay chưa có lịch", () => {
+    feed.offline = true;
+    renderScreen();
+    expect(screen.queryByText(/chưa có lịch nào/i)).not.toBeInTheDocument();
+  });
+
+  it("21. đang nối bình thường: không có dòng mất kết nối", () => {
+    renderScreen();
+    expect(screen.queryByText(/mất kết nối/i)).not.toBeInTheDocument();
   });
 });

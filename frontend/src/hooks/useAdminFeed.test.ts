@@ -474,3 +474,201 @@ describe("useAdminFeed — lần connect đầu tiên phải nạp bù", () => {
     expect([...(socket.handlers.get("connect_error") ?? [])]).toEqual([other]);
   });
 });
+
+describe("useAdminFeed — nhãn MỚI cho lịch hiện ra nhờ nạp lại", () => {
+  const A2 = { ...APPT_A1, id: "a2" };
+
+  async function reconnect() {
+    act(() => socket.fire("disconnect", "transport close"));
+    act(() => socket.fire("connect"));
+    await flush();
+  }
+
+  it("23. lịch có sẵn lúc mở màn không phải lịch mới; lịch bị lỡ thì có", async () => {
+    mockFetch([APPT_A1], [APPT_A1, A2]);
+    const { result } = renderHook(() => useAdminFeed());
+    act(() => socket.fire("connect"));
+    await flush();
+    expect([...result.current.newIds]).toEqual([]);
+
+    await reconnect();
+
+    expect([...result.current.newIds]).toEqual(["a2"]);
+  });
+
+  it("24. nhãn cũ còn nguyên sau khi nạp lại; lịch đã hủy thì mất nhãn", async () => {
+    mockFetch([], [APPT_A1], []);
+    const { result } = renderHook(() => useAdminFeed());
+    act(() => socket.fire("connect"));
+    await flush();
+    act(() => socket.fire("appointment_created", APPT_A1));
+
+    await reconnect();
+    expect([...result.current.newIds]).toEqual(["a1"]);
+
+    await reconnect();
+    expect([...result.current.newIds]).toEqual([]);
+  });
+
+  it("25. lượt nạp đầu lỗi: lượt nạp được đầu tiên không gắn nhãn cả danh sách", async () => {
+    const fn = vi
+      .fn()
+      .mockRejectedValueOnce(new TypeError("offline"))
+      .mockResolvedValue(respond([APPT_A1, A2]));
+    vi.stubGlobal("fetch", fn);
+    const { result } = renderHook(() => useAdminFeed());
+    await flush();
+
+    act(() => socket.fire("connect"));
+    await flush();
+
+    expect(result.current.appointments).toHaveLength(2);
+    expect([...result.current.newIds]).toEqual([]);
+  });
+});
+
+describe("useAdminFeed — báo mất kết nối", () => {
+  beforeEach(() => {
+    vi.useFakeTimers();
+    mockFetch();
+  });
+
+  function mountConnected() {
+    socket.connected = true;
+    return renderHook(() => useAdminFeed());
+  }
+
+  function drop() {
+    socket.connected = false;
+    act(() => socket.fire("disconnect", "transport close"));
+  }
+
+  function connect() {
+    socket.connected = true;
+    act(() => socket.fire("connect"));
+  }
+
+  const wait = (ms: number) => act(() => vi.advanceTimersByTimeAsync(ms));
+
+  it("26. mất quá 3 giây mới báo; nối lại thì hết ngay", async () => {
+    const { result } = mountConnected();
+    await wait(10_000);
+    expect(result.current.offline).toBe(false);
+
+    drop();
+    await wait(2_999);
+    expect(result.current.offline).toBe(false);
+    await wait(1);
+    expect(result.current.offline).toBe(true);
+
+    connect();
+    expect(result.current.offline).toBe(false);
+    await wait(10_000);
+    expect(result.current.offline).toBe(false);
+  });
+
+  it("27. nối lại trong vòng 3 giây (xoay phiên): không nháy thông báo", async () => {
+    const { result } = mountConnected();
+    drop();
+    await wait(1_000);
+    connect();
+    await wait(10_000);
+    expect(result.current.offline).toBe(false);
+  });
+
+  it("28. connect_error dồn dập không đẩy lùi mốc 3 giây", async () => {
+    const { result } = mountConnected();
+    drop();
+    await wait(2_000);
+    act(() => socket.fire("connect_error", new Error("x")));
+    await wait(1_000);
+    expect(result.current.offline).toBe(true);
+  });
+
+  it("29. mở màn mà mãi không nối được, kể cả khi socket im lặng: vẫn báo", async () => {
+    const { result } = renderHook(() => useAdminFeed());
+    await wait(3_000);
+    expect(result.current.offline).toBe(true);
+  });
+
+  it("30. socket bị thay lúc đang mất kết nối: vẫn báo cho tới khi nối được", async () => {
+    const { result, rerender } = mountConnected();
+    drop();
+    await wait(3_000);
+    socket = new FakeSocket();
+    token = "tok-moi";
+    rerender();
+    expect(result.current.offline).toBe(true);
+    connect();
+    expect(result.current.offline).toBe(false);
+  });
+
+  it("31. unmount: gỡ handler disconnect của mình, không còn hẹn giờ nào", async () => {
+    const view = mountConnected();
+    drop();
+    view.unmount();
+    expect(socket.handlers.get("disconnect")?.size).toBe(0);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+});
+
+describe("useAdminFeed — qua nửa đêm giờ Việt Nam", () => {
+  const LATE = { ...APPT_A1, id: "toi", start_at: "2026-08-20T14:00:00Z" };
+  const NEXT = { ...APPT_A1, id: "mai", start_at: "2026-08-21T02:00:00Z" };
+
+  beforeEach(() => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date("2026-08-20T16:59:30Z")); // 23:59:30 ở VN
+    socket.connected = true;
+  });
+
+  const wait = (ms: number) => act(() => vi.advanceTimersByTimeAsync(ms));
+
+  it("32. tự sang ngày mới, nạp đúng ngày, không gắn nhãn MỚI cả danh sách", async () => {
+    const fn = mockFetch([LATE], [NEXT]);
+    const { result } = renderHook(() => useAdminFeed());
+    await wait(0);
+    expect(result.current.appointments).toEqual([LATE]);
+
+    await wait(60_000);
+
+    expect(fn).toHaveBeenCalledTimes(2);
+    expect(String(fn.mock.calls[1]?.[0])).toContain("/appointments/day/2026-08-21");
+    expect(result.current.appointments).toEqual([NEXT]);
+    expect([...result.current.newIds]).toEqual([]);
+  });
+
+  it("33. ngày mới nạp lỗi: không để lịch hôm qua dưới chữ Lịch hôm nay", async () => {
+    const fn = vi
+      .fn()
+      .mockResolvedValueOnce(respond([LATE]))
+      .mockRejectedValue(new TypeError("offline"));
+    vi.stubGlobal("fetch", fn);
+    const { result } = renderHook(() => useAdminFeed());
+    await wait(60_000);
+
+    expect(result.current.appointments).toEqual([]);
+    expect(result.current.error).not.toBeNull();
+  });
+
+  it("34. máy ngủ qua đêm, mở lại màn hình: sang ngày mới ngay, không chờ hẹn giờ", async () => {
+    const fn = mockFetch([LATE], [NEXT]);
+    const { result } = renderHook(() => useAdminFeed());
+    await wait(0);
+
+    vi.setSystemTime(new Date("2026-08-21T01:00:00Z"));
+    act(() => void document.dispatchEvent(new Event("visibilitychange")));
+    await wait(0);
+
+    expect(fn).toHaveBeenCalledTimes(2);
+    expect(result.current.appointments).toEqual([NEXT]);
+  });
+
+  it("35. chưa qua ngày thì không nạp lại", async () => {
+    vi.setSystemTime(new Date("2026-08-20T05:00:00Z"));
+    const fn = mockFetch([LATE]);
+    renderHook(() => useAdminFeed());
+    await wait(3_600_000);
+    expect(fn).toHaveBeenCalledTimes(1);
+  });
+});

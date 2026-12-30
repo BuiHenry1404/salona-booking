@@ -52,3 +52,5 @@ body {
   margin-bottom: var(--s3);
 }
 .alert--danger { background: var(--color-danger-weak); color: var(--color-danger); }
+/* Cảnh báo mất mạng. Chữ #92400e trên nền này đạt tương phản AA. */
+.alert--warn { background: var(--color-warn-weak); color: #92400e; }
