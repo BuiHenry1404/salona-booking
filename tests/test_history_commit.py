@@ -57,20 +57,23 @@ async def test_two_first_turns_of_a_day_keep_four_messages(test_db, monkeypatch)
 
     monkeypatch.setattr(conversation_module.ConversationService, "append_turn", _noting_append_turn)
 
-    task_b = asyncio.create_task(ledger.complete(
-        turn_b, {"answer": "b"}, facts=[], ended_by="answer", source="llm",
-        customer_text="câu hỏi B", answered_at=asked_at,
-    ))
+    task_b = None
     try:
         async with await test_db.client.start_session() as session_a:
             session_a.start_transaction()
             # Bypass the monkeypatch for A's own write — only B's write
-            # (through `complete`) should set `reached_append_turn`.
+            # (through `complete`) should set `reached_append_turn`. A's
+            # write must return (uncommitted) before B even starts, or B
+            # could win the race and finish before A ever conflicts with it.
             await real_append_turn(service, user_id, [
                 ChatMessage(role="user", content="câu hỏi A", created_at=asked_at),
                 ChatMessage(role="assistant", content="a", created_at=asked_at),
             ], session=session_a)
 
+            task_b = asyncio.create_task(ledger.complete(
+                turn_b, {"answer": "b"}, facts=[], ended_by="answer", source="llm",
+                customer_text="câu hỏi B", answered_at=asked_at,
+            ))
             await asyncio.wait_for(reached_append_turn.wait(), timeout=10)
             assert not task_b.done()
 
@@ -78,7 +81,8 @@ async def test_two_first_turns_of_a_day_keep_four_messages(test_db, monkeypatch)
 
         await asyncio.wait_for(task_b, timeout=10)
     finally:
-        task_b.cancel()
+        if task_b is not None:
+            task_b.cancel()
 
     docs = [doc async for doc in test_db["conversation_days"].find({"user_id": user_id})]
     assert len(docs) == 1
