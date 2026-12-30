@@ -5,9 +5,10 @@ from motor.motor_asyncio import AsyncIOMotorClient, AsyncIOMotorDatabase
 from pymongo import IndexModel
 
 from app.core.config import settings
-from app.services.conversation import DAYS_COLLECTION
 
 logger = structlog.get_logger(__name__)
+
+CONVERSATION_DAYS_MIGRATION_ID = "conversation_days_v1"
 
 
 class MongoDatabase:
@@ -127,7 +128,7 @@ async def ensure_indexes(db: AsyncIOMotorDatabase) -> None:
     await db["known_devices"].create_index("expires_at", expireAfterSeconds=0)
 
     # Mỗi khách, mỗi ngày Việt Nam đúng một document lịch sử hiển thị.
-    await db[DAYS_COLLECTION].create_index(
+    await db["conversation_days"].create_index(
         [("user_id", 1), ("day", 1)], unique=True, name="uniq_user_day",
     )
 
@@ -176,6 +177,23 @@ async def verify_service_schema_migrated(db: AsyncIOMotorDatabase) -> None:
         raise RuntimeError(
             "Legacy services schema detected; run "
             "scripts/migrate_service_ids.py --db <name> --apply first"
+        )
+
+
+async def verify_conversations_migrated(db: AsyncIOMotorDatabase) -> None:
+    """Fail startup if `conversations` holds messages not yet in `conversation_days`."""
+    pending: dict = {"messages.0": {"$exists": True}}
+    marker = await db["migrations"].find_one(
+        {"_id": CONVERSATION_DAYS_MIGRATION_ID, "status": "completed"}
+    )
+    if marker is not None:
+        # Bản app cũ vẫn ghi sau khi chuyển. So giờ bên trong MongoDB nên đúng cả
+        # khi client trả datetime naive (pymongo coi naive là UTC khi gửi lại).
+        pending["updated_at"] = {"$gte": marker["started_at"]}
+    if await db["conversations"].find_one(pending, {"_id": 1}) is not None:
+        raise RuntimeError(
+            "Chat history not migrated to conversation_days; run "
+            f"scripts/migrate_conversation_days.py --db {db.name} --apply first"
         )
 
 
