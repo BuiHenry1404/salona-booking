@@ -16,7 +16,7 @@ import { useShopStatus } from "../hooks/useShopStatus";
  */
 export function AdminDashboard() {
   const { status, loading, apply } = useShopStatus();
-  const { appointments, newIds, error } = useAdminFeed();
+  const { appointments, newIds, error, offline } = useAdminFeed();
   const { logout } = useAuth();
   const monthlyStats = useMonthlyCustomerStats();
 
@@ -50,7 +50,14 @@ export function AdminDashboard() {
         </p>
       )}
 
-      {appointments.length === 0 && !error && (
+      {/* Danh sách có thể đã cũ: phải nói ra, không để màn hình trông như bình thường. */}
+      {offline && (
+        <p role="status" className="alert alert--warn">
+          Đang mất kết nối, đang thử lại
+        </p>
+      )}
+
+      {appointments.length === 0 && !error && !offline && (
         <p style={{ fontSize: 20, color: "var(--color-fg-muted)" }}>Hôm nay chưa có lịch nào ạ.</p>
       )}
 

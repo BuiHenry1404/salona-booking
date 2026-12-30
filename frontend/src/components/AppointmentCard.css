@@ -62,3 +62,6 @@
 .appt > .btn {
   margin-top: var(--s3);
 }
+
+/* Chừa chỗ cho nhãn MỚI, không thì nó đè lên giờ hẹn trên màn hẹp. */
+.appt__new + .appt__when { padding-right: 72px; }

@@ -23,13 +23,6 @@
   color: var(--color-fg-muted);
 }
 
-/* Cảnh báo mất mạng — dùng kèm .alert của tokens.css. Chữ #92400e trên nền
-   --color-warn-weak đạt tương phản AA, và luôn có CHỮ, không chỉ màu. */
-.alert--warn {
-  background: var(--color-warn-weak);
-  color: #92400e;
-}
-
 /* To ngang nút gửi: lúc AI hỏng thì đây mới là đường đi thật của khách. */
 .callbtn {
   display: block;
