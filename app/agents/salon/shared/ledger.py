@@ -140,11 +140,10 @@ class TurnLedger:
                        customer_text: str, answered_at: datetime) -> dict:
         """Publish the replay envelope and the two visible history messages in one transaction.
 
-        Two turns opening the same day's `conversation_days` document at once
-        can both miss each other's upsert and hit `uniq_user_day` with
-        `DuplicateKeyError` (11000) instead of the `WriteConflict` that
-        `with_transaction` already retries on its own — so that one case gets
-        its own retry loop, a fresh session each time.
+        Two turns racing to open the same day's `conversation_days` document
+        raise `WriteConflict`, already retried by `with_transaction`; the
+        loop below is a safeguard for the rarer case where `uniq_user_day`
+        instead reports the duplicate as `DuplicateKeyError` (11000).
         """
         async def write(session):
             record = await self._collection.find_one_and_update(
@@ -174,6 +173,7 @@ class TurnLedger:
             except DuplicateKeyError as exc:
                 if (exc.details or {}).get("keyPattern") != {"user_id": 1, "day": 1} or attempt == 2:
                     raise
+                logger.warning("chat_history_day_retry", extra={"turn_id": turn_id, "attempt": attempt})
 
     async def add_facts(self, turn_id: str, facts: Sequence[TurnFact]) -> None:
         if not facts:
