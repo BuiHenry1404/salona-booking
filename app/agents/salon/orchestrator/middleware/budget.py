@@ -1,10 +1,11 @@
 """Ngân sách lời gọi LLM theo khách (spec §3.3 hàng "Ngân sách", §8).
 
 `BudgetMiddleware.awrap_model_call` đếm MỖI lời gọi model thật (kể cả lần thử
-lại — nó nằm trong cùng, dưới `ModelRetryMiddleware`) vào khoá
-`llm:user:{id}`, cửa sổ 1 giờ, trần `orch_llm_calls_per_user_per_hour`. Đã
-chạm trần → `LlmBudgetExceeded`, KHÔNG gọi model; `run_turn` bắt lỗi và trả
-câu mẫu code.
+lại — nó nằm trong cùng, dưới `ModelRetryMiddleware`), cửa sổ 1 giờ, trần
+`orch_llm_calls_per_user_per_hour`. Đếm bằng lệnh cộng số của Redis khi có,
+khoá `quota:llm:<tên database>:<user_id>`; mất Redis thì đếm bằng MongoDB như
+cũ, khoá `llm:user:{id}` (`LLM_KEY` dưới đây). Đã chạm trần →
+`LlmBudgetExceeded`, KHÔNG gọi model; `run_turn` bắt lỗi và trả câu mẫu code.
 
 Dùng cho Orchestrator VÀ mọi agent con (`orchestrator/tools.py` truyền vào
 `run_subagent`). Lời gọi của `SummarizationMiddleware` gọi thẳng model, không

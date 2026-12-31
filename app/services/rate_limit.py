@@ -11,7 +11,9 @@ class RateLimitService:
     """Đếm số lần thử trong một cửa sổ thời gian, lưu ở Mongo.
 
     Không giữ trong bộ nhớ tiến trình: biến RAM mất khi restart và không dùng
-    được nếu về sau chạy nhiều tiến trình. Stack không có Redis (xem README spec).
+    được nếu về sau chạy nhiều tiến trình. Dùng cho đăng nhập và các nơi cần
+    giữ đúng từng lần thử; bộ đếm lời gọi AI theo giờ dùng Redis khi có, xem
+    `budget.py`.
     """
 
     def __init__(self, db: AsyncIOMotorDatabase):

@@ -5,7 +5,7 @@ Conversational booking platform for a nail & hair salon. Customers book and mana
 ## Highlights
 
 - **Deterministic booking writes:** A LangGraph orchestrator delegates lookups to read-only subagents and only drafts booking proposals. Backend code validates availability and commits appointments inside a MongoDB transaction after explicit customer confirmation.
-- **Optional Redis hot cache:** Caches frequently read, rarely changing data (service catalog, shop hours/status, customer memory, 12-month admin stats) and per-user AI call quotas. MongoDB remains the source of truth with clean fallback if Redis is unavailable.
+- **Optional Redis hot cache:** Caches frequently read, rarely changing data (service catalog, shop hours/status, customer memory) and per-user AI call quotas. MongoDB remains the source of truth with clean fallback if Redis is unavailable.
 - **Accessible customer UI:** React + TypeScript + Vite SPA built for everyday walk-in customers, with high-contrast large controls, resilient Socket.IO streaming, offline message queuing, and a direct call-the-shop fallback when AI is unavailable.
 - **Hardened auth & operations:** Phone + password authentication with `HttpOnly` refresh cookies, login/chat/booking rate limits, fail-fast production config validation, and a Telegram admin allowlist.
 
@@ -33,7 +33,7 @@ Target production setup. Click the diagram to open it full size.
 - **Web UI:** nginx delivers the React files once; the UI then runs in the browser and calls the API and chat through nginx.
 - **Booking agent:** the orchestrator talks to the customer and delegates lookups to three read-only subagents. The AI only drafts a proposal; the booking is written by code after the customer confirms it.
 - **MongoDB** is one database; the collections are grouped by their main user. The AI reads schedules and prices through the business modules and never writes bookings itself.
-- **Redis** caches data that is read often and rarely changes (services and prices, shop hours, open/busy status, each customer's long-term memory, and 12-month admin stats) and counts each customer's AI calls per hour. MongoDB stays the source of truth (with LangGraph checkpoints saved on turn exit): if Redis goes down, the app uses MongoDB directly.
+- **Redis** caches data that is read often and rarely changes (services and prices, shop hours, open/busy status, and each customer's long-term memory) and counts each customer's AI calls per hour. MongoDB stays the source of truth (with LangGraph checkpoints saved on turn exit): if Redis goes down, the app uses MongoDB directly.
 - The REST API also uses the Bookings and Shop modules directly; those arrows are left out for readability.
 - Customer chat messages are sent to Azure OpenAI.
 

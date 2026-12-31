@@ -13,6 +13,11 @@ services:
     depends_on:
       mongo:
         condition: service_healthy
+      # Không `service_healthy`: Redis không có healthcheck và app vẫn phải
+      # lên được kể cả khi Redis hỏng (chỉ là bản nhớ tạm, Mongo mới là
+      # nguồn sự thật).
+      redis:
+        condition: service_started
     volumes:
       - .:/app
       # Settings chỉ đọc file, không đọc biến môi trường — nên không có khối
@@ -63,11 +68,16 @@ services:
       start_period: 30s
       start_interval: 1s
 
-  # Dedupe tin nhắn (Task 10) — tuỳ chọn. Không publish cổng ra host: chỉ app
-  # trong cùng network compose gọi tới qua REDIS_URL=redis://redis:6379/0.
+  # Nhớ tạm danh mục dịch vụ, giờ mở cửa, trạng thái bận/rảnh, trí nhớ dài
+  # hạn của khách và bộ đếm lời gọi AI theo giờ — tuỳ chọn, Mongo vẫn là
+  # nguồn sự thật. Không publish cổng ra host: chỉ app trong cùng network
+  # compose gọi tới qua REDIS_URL=redis://redis:6379/0.
   redis:
     image: redis:7-alpine
     restart: unless-stopped
+    # Không ghi dữ liệu khách xuống đĩa (trí nhớ, bộ đếm chỉ là bản nhớ tạm);
+    # đầy bộ nhớ thì tự bỏ khoá ít dùng thay vì từ chối ghi.
+    command: redis-server --save "" --appendonly no --maxmemory 128mb --maxmemory-policy volatile-lru
 
   # CHỈ dùng ở dev: cổng 8081, user/pass admin/admin, ai vào cũng sửa được dữ
   # liệu khách. Không có `restart:` để nó không tự sống lại sau reboot. Phải bỏ

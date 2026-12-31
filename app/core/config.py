@@ -99,8 +99,9 @@ class Settings(BaseSettings):
     telegram_bot_token: Optional[SecretStr] = None
     telegram_admin_chat_ids: str
 
-    # Redis cache giờ/trạng thái tiệm. Để trống thì đọc trực tiếp Mongo
-    # fallback — đường mặc định, không phải chế độ suy giảm.
+    # Redis cache danh mục dịch vụ, giờ/trạng thái tiệm, trí nhớ khách và bộ
+    # đếm lời gọi AI. Để trống thì đọc trực tiếp Mongo fallback — đường mặc
+    # định, không phải chế độ suy giảm.
     redis_url: Optional[str] = None
 
     @field_validator("allowed_origins", mode="before")

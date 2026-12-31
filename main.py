@@ -86,15 +86,16 @@ async def lifespan(app: FastAPI):
         logger.error("Failed to initialize database", error=str(e))
         raise
 
-    # Redis tuỳ chọn (Task 10, dedupe tin nhắn) — KHÔNG fail-hard như Mongo.
-    # Không cấu hình REDIS_URL thì bỏ qua hẳn; cấu hình mà ping lỗi thì chỉ
-    # warning, app chạy tiếp bằng Mongo fallback (MessageDedupe tự xử lý).
+    # Redis tuỳ chọn (nhớ tạm danh mục dịch vụ, giờ mở cửa, bận/rảnh, trí nhớ
+    # khách và bộ đếm lời gọi AI) — KHÔNG fail-hard như Mongo. Không cấu hình
+    # REDIS_URL thì bỏ qua hẳn; cấu hình mà ping lỗi thì chỉ warning, app chạy
+    # tiếp bằng Mongo fallback.
     from app.infrastructure.redis import ping_redis
     if settings.redis_url:
         if await ping_redis():
-            logger.info("Redis connected", url=settings.redis_url)
+            logger.info("Redis connected")
         else:
-            logger.warning("Redis unavailable at startup, falling back to Mongo dedupe")
+            logger.warning("Redis unavailable at startup, falling back to Mongo")
 
     # Initialize Socket.IO service (cũng không fail-hard, cùng lý do)
     app.state.socketio_service = None
