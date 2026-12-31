@@ -89,12 +89,23 @@ async def lifespan(app: FastAPI):
     # Redis tuỳ chọn (Task 10, dedupe tin nhắn) — KHÔNG fail-hard như Mongo.
     # Không cấu hình REDIS_URL thì bỏ qua hẳn; cấu hình mà ping lỗi thì chỉ
     # warning, app chạy tiếp bằng Mongo fallback (MessageDedupe tự xử lý).
-    from app.infrastructure.redis import ping_redis
+    from app.infrastructure.redis import mark_keys_dirty, ping_redis
+    from app.services.service_catalog import services_cache_key
+    from app.services.shop import shop_hours_key, shop_status_key
     if settings.redis_url:
         if await ping_redis():
             logger.info("Redis connected", url=settings.redis_url)
         else:
             logger.warning("Redis unavailable at startup, falling back to Mongo dedupe")
+
+        # `_dirty_keys` chỉ ở RAM nên mất khi khởi động lại — không đánh dấu
+        # lại thì một bản Redis ghi TRƯỚC lần restart này (giá/giờ/trạng thái
+        # cũ) có thể sống lại tới hết TTL của nó dù Mongo đã đổi (Task 3).
+        mark_keys_dirty([
+            shop_status_key(settings.mongo_db_name),
+            shop_hours_key(settings.mongo_db_name),
+            services_cache_key(settings.mongo_db_name),
+        ])
 
     # Initialize Socket.IO service (cũng không fail-hard, cùng lý do)
     app.state.socketio_service = None

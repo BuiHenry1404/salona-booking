@@ -216,11 +216,12 @@ async def test_prepare_sets_shop_busy_and_reset_db_clears_busy_cache(test_db):
 
 async def test_prepare_and_reset_db_write_through_shop_status_cache(test_db, monkeypatch):
     from app.infrastructure import redis as redis_module
-    from app.services.shop import STATUS_CACHE_KEY, ShopService
+    from app.services.shop import ShopService, shop_status_key
     from tests.fake_redis import FakeAsyncRedis
 
     fake_redis = FakeAsyncRedis()
     monkeypatch.setattr(redis_module, "get_redis", lambda: fake_redis)
+    key = shop_status_key(test_db.name)
 
     busy_sc = Scenario.model_validate({
         "id": "busy-cache", "title": "t", "source": "s", "customer": {"full_name": "A"},
@@ -231,10 +232,10 @@ async def test_prepare_and_reset_db_write_through_shop_status_cache(test_db, mon
         yield AgentEvent("complete", {"answer": "Chào chị ạ.", "thread_id": "eval", "turn_id": scope["client_message_id"]})
 
     await run_scenario(test_db, busy_sc, turn_fn=quiet, today=TODAY)
-    assert '"is_busy": true' in fake_redis.store[STATUS_CACHE_KEY]
+    assert '"is_busy": true' in fake_redis.store[key]
 
     await reset_db(test_db)
-    assert '"is_busy": false' in fake_redis.store[STATUS_CACHE_KEY]
+    assert '"is_busy": false' in fake_redis.store[key]
     assert (await ShopService(test_db).get_status()).is_busy is False
 
 

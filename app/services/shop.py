@@ -11,12 +11,20 @@ from app.models.shop import ShopHours, ShopStatusView
 
 _SINGLETON = {"_id": "singleton"}
 
-# Khoá cache — TTL ngắn cho status (đổi liên tục, admin bấm bận/rảnh), TTL dài
-# hơn cho hours (gần như tĩnh, chỉ đổi khi admin sửa giờ mở cửa).
-STATUS_CACHE_KEY = "shop:status"
+# Khoá cache theo từng database (script chạy trên database khác, vd.
+# evals/runner.py, nhờ vậy không đổi trạng thái/giờ của app thật) — TTL ngắn
+# cho status (đổi liên tục, admin bấm bận/rảnh), TTL dài hơn cho hours (gần
+# như tĩnh, chỉ đổi khi admin sửa giờ mở cửa).
 STATUS_CACHE_TTL_SECONDS = 30
-HOURS_CACHE_KEY = "shop:hours"
 HOURS_CACHE_TTL_SECONDS = 600
+
+
+def shop_status_key(db_name: str) -> str:
+    return f"shop:status:{db_name}"
+
+
+def shop_hours_key(db_name: str) -> str:
+    return f"shop:hours:{db_name}"
 
 
 def _encode_json(value: dict) -> str:
@@ -69,6 +77,7 @@ class ShopService:
     def __init__(self, db: AsyncIOMotorDatabase):
         self.hours = db["shop_hours"]
         self.status = db["shop_status"]
+        self._db_name = db.name
 
     async def _load_hours_raw(self, *, session=None) -> dict:
         doc = await self.hours.find_one(_SINGLETON, session=session)
@@ -80,7 +89,7 @@ class ShopService:
 
     async def get_hours(self) -> ShopHours:
         raw = await cache_get_or_load(
-            HOURS_CACHE_KEY,
+            shop_hours_key(self._db_name),
             HOURS_CACHE_TTL_SECONDS,
             self._load_hours_raw,
             encode=_encode_json,
@@ -100,7 +109,9 @@ class ShopService:
         # bắt đầu TRƯỚC lần ghi này nhưng hoàn tất SAU nó vẫn có thể ghi đè
         # cache bằng dữ liệu cũ hơn; chấp nhận được vì admin đổi giờ hiếm,
         # tiến trình chỉ có một worker.
-        await cache_set(HOURS_CACHE_KEY, hours.model_dump(), HOURS_CACHE_TTL_SECONDS, encode=_encode_json)
+        await cache_set(
+            shop_hours_key(self._db_name), hours.model_dump(), HOURS_CACHE_TTL_SECONDS, encode=_encode_json
+        )
         return hours
 
     async def _load_status_raw(self) -> dict:
@@ -109,7 +120,7 @@ class ShopService:
 
     async def get_status(self) -> ShopStatusView:
         raw = await cache_get_or_load(
-            STATUS_CACHE_KEY,
+            shop_status_key(self._db_name),
             STATUS_CACHE_TTL_SECONDS,
             self._load_status_raw,
             encode=_encode_json,
@@ -138,8 +149,7 @@ class ShopService:
         await self._write_through_status(raw)
         return _status_raw_to_view(raw)
 
-    @staticmethod
-    async def _write_through_status(raw: dict) -> None:
+    async def _write_through_status(self, raw: dict) -> None:
         """Ghi thẳng dữ liệu THÔ vừa lưu vào cache thay vì `cache_delete` rồi
         để `get_status()` tự nạp lại (Task 11 review fix).
 
@@ -154,7 +164,7 @@ class ShopService:
         bấm bận/rảnh là thao tác hiếm, tiến trình chỉ chạy MỘT worker
         (AGENTS.md), và cache tự đúng lại sau tối đa 30s.
         """
-        await cache_set(STATUS_CACHE_KEY, raw, STATUS_CACHE_TTL_SECONDS, encode=_encode_json)
+        await cache_set(shop_status_key(self._db_name), raw, STATUS_CACHE_TTL_SECONDS, encode=_encode_json)
 
     async def is_open_at(self, dt: datetime) -> bool:
         return is_within(await self.get_hours(), dt)

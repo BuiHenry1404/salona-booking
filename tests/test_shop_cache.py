@@ -14,7 +14,7 @@ from app.core.clock import now_utc
 from app.infrastructure import redis as redis_module
 from app.infrastructure.redis import cache_set
 from app.services import shop as shop_module
-from app.services.shop import ShopService
+from app.services.shop import ShopService, shop_hours_key, shop_status_key
 
 pytestmark = pytest.mark.asyncio
 
@@ -77,7 +77,7 @@ async def test_set_busy_writes_through_new_status_without_mongo_reload(test_db, 
 
     status = await svc.set_busy(30)
     assert status.is_busy is True
-    cached = json.loads(fake_redis.store["shop:status"])
+    cached = json.loads(fake_redis.store[shop_status_key(test_db.name)])
     assert cached["is_busy"] is True
     assert cached["busy_until"] is not None
 
@@ -89,7 +89,7 @@ async def test_set_busy_writes_through_new_status_without_mongo_reload(test_db, 
 
     freed = await svc.set_free()
     assert freed.is_busy is False
-    cached = json.loads(fake_redis.store["shop:status"])
+    cached = json.loads(fake_redis.store[shop_status_key(test_db.name)])
     assert cached == {"is_busy": False, "busy_until": None}
     assert calls["n"] == 0
 
@@ -107,7 +107,7 @@ async def test_set_hours_writes_through_new_hours_without_mongo_reload(test_db, 
     monkeypatch.setattr(svc.hours, "find_one", counting_find_one)
 
     await svc.set_hours("09:00", "18:00", [0])
-    cached = json.loads(fake_redis.store["shop:hours"])
+    cached = json.loads(fake_redis.store[shop_hours_key(test_db.name)])
     assert cached == {"open_time": "09:00", "close_time": "18:00", "closed_days": [0]}
 
     hours = await svc.get_hours()
@@ -134,12 +134,12 @@ async def test_admin_write_landing_last_wins_over_a_stale_concurrent_load(test_d
     svc = ShopService(test_db)
     stale_raw = {"is_busy": False, "busy_until": None}
     # Bản đọc cũ (từ trước khi set_busy chạy) "hoàn tất" và tự ghi cache trước.
-    await cache_set("shop:status", stale_raw, 30, encode=json.dumps)
+    await cache_set(shop_status_key(test_db.name), stale_raw, 30, encode=json.dumps)
 
     status = await svc.set_busy(30)  # ghi Mongo rồi ghi thẳng cache — tới sau cùng
 
     assert status.is_busy is True
-    cached = json.loads(fake_redis.store["shop:status"])
+    cached = json.loads(fake_redis.store[shop_status_key(test_db.name)])
     assert cached["is_busy"] is True
     assert cached["busy_until"] is not None
 
@@ -200,3 +200,21 @@ async def test_redis_disabled_behaves_like_today(test_db, monkeypatch):
 
     assert status.is_busy is True
     assert 28 <= status.minutes_left <= 30
+
+
+async def test_shop_cache_is_scoped_by_database(test_db, fake_redis):
+    """Khoá cache theo tên database — script chạy trên database khác (vd.
+    `evals/runner.py`) không đổi trạng thái tiệm thật."""
+    db_a = test_db.client[f"{test_db.name}_a"]
+    db_b = test_db.client[f"{test_db.name}_b"]
+    try:
+        svc_a = ShopService(db_a)
+        svc_b = ShopService(db_b)
+
+        await svc_a.set_busy(30)
+        status_b = await svc_b.get_status()
+
+        assert status_b.is_busy is False
+    finally:
+        await test_db.client.drop_database(db_a.name)
+        await test_db.client.drop_database(db_b.name)
