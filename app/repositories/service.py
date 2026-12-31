@@ -3,11 +3,15 @@ from typing import Optional
 
 from bson import ObjectId
 from motor.motor_asyncio import AsyncIOMotorDatabase
+from pydantic import ValidationError
 from pymongo import ReturnDocument
 
 from app.core.clock import now_utc
+from app.core.logging import get_logger
 from app.models.service import Service, ServiceCategory
 from app.repositories.base import BaseRepository
+
+logger = get_logger(__name__)
 
 
 class ServiceRepository(BaseRepository[Service]):
@@ -74,6 +78,22 @@ class ServiceRepository(BaseRepository[Service]):
         cursor = self.collection.find(query).sort([("category", 1), ("name", 1)])
         docs = await cursor.to_list(length=None)
         return [Service(**doc) for doc in docs]
+
+    async def find_all(self) -> list[Service]:
+        """Gồm cả dịch vụ đã ngừng (`active=False`) — nạp bản nhớ Redis.
+
+        Một dòng không dựng được `Service` (dữ liệu hỏng) bị bỏ qua và chỉ
+        log, không ném — thông báo cho chủ tiệm cũng đi qua đây nên một dòng
+        hỏng không được làm mất tên mọi dịch vụ khác."""
+        cursor = self.collection.find({}).sort([("category", 1), ("name", 1)])
+        docs = await cursor.to_list(length=None)
+        services = []
+        for doc in docs:
+            try:
+                services.append(Service(**doc))
+            except ValidationError as exc:
+                logger.warning("service_row_invalid", doc_id=str(doc.get("_id")), error=str(exc))
+        return services
 
     async def upsert_many(
         self, services: Sequence[Service], *, overwrite: bool = False
