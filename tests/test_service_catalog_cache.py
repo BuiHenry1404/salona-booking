@@ -32,22 +32,30 @@ def _nail_art(active=False):
     )
 
 
-def count_find(monkeypatch, extra=()):
-    """Bọc ba hàm đọc Mongo của `ServiceRepository` để đếm số lần gọi — `extra`
-    chỉ thêm hàm khác bị bọc (vd. `find_valid_by_ids`) mà không đổi 3 khoá mà
-    brief đã chốt (`calls == {"find_all": ..., "find_by_ids": ..., "find_by_service_id": ...}`)."""
-    names = ("find_all", "find_by_ids", "find_by_service_id", *extra)
-    calls = {name: 0 for name in names}
-    for name in names:
+def count_find(monkeypatch):
+    """Bọc các hàm đọc Mongo của `ServiceRepository` để đếm số lần gọi, dưới
+    đúng 3 khoá mà brief đã chốt. `find_valid_by_ids` (phiên bản khoan dung
+    của `find_by_ids`, dùng trong `lookup_by_ids`) được tính GỘP vào khoá
+    `find_by_ids` — khác hàm Python nhưng cùng một lượt đọc Mongo qua id, nên
+    Task 2 cần số đó phản ánh đúng mọi lượt đọc kiểu này, không chỉ đường
+    nghiêm ngặt."""
+    calls = {"find_all": 0, "find_by_ids": 0, "find_by_service_id": 0}
+    counted_as = {
+        "find_all": "find_all",
+        "find_by_ids": "find_by_ids",
+        "find_valid_by_ids": "find_by_ids",
+        "find_by_service_id": "find_by_service_id",
+    }
+    for name, key in counted_as.items():
         real = getattr(ServiceRepository, name)
 
-        def _wrap(real_fn):
+        def _wrap(real_fn, key):
             async def _counting(self, *args, **kwargs):
-                calls[real_fn.__name__] += 1
+                calls[key] += 1
                 return await real_fn(self, *args, **kwargs)
             return _counting
 
-        monkeypatch.setattr(ServiceRepository, name, _wrap(real))
+        monkeypatch.setattr(ServiceRepository, name, _wrap(real, key))
     return calls
 
 
@@ -95,18 +103,23 @@ async def test_lookup_keeps_inactive_service_names(catalog, fake_redis, ids, mon
     assert calls == {"find_all": 0, "find_by_ids": 0, "find_by_service_id": 0}
 
 
-async def test_lookup_falls_back_to_mongo_for_id_missing_from_cache(catalog, fake_redis):
+async def test_lookup_falls_back_to_mongo_for_id_missing_from_cache(catalog, fake_redis, monkeypatch):
     await catalog.list()
     added = await catalog.repo.create({"category": "nail", "name": "Vẽ móng",
         "price_min": 50000, "price_max": 50000, "duration_minutes": 15})
+    calls = count_find(monkeypatch)
     assert (await catalog.lookup_by_ids([str(added.id)]))[str(added.id)].name == "Vẽ móng"
+    assert calls["find_by_ids"] == 1
 
 
 async def test_lookup_accepts_uppercase_id_and_ignores_invalid(catalog, fake_redis, ids, monkeypatch):
     calls = count_find(monkeypatch)
     found = await catalog.lookup_by_ids([ids["Sơn gel"].upper(), "khong-phai-id"])
     assert list(found) == [ids["Sơn gel"]]
-    assert calls == {"find_all": 0, "find_by_ids": 0, "find_by_service_id": 0}
+    # "Sơn gel" (canonicalised) vẫn ra từ bản nhớ, không chạm Mongo; "khong-phai-id"
+    # không khớp cache nên vẫn gọi `find_valid_by_ids` cho riêng id lạ đó (dù
+    # bản thân hàm đó lọc id không hợp lệ trước khi thật sự hỏi Mongo).
+    assert calls == {"find_all": 0, "find_by_ids": 1, "find_by_service_id": 0}
 
 
 async def test_lookup_by_ids_empty_list_skips_redis_and_mongo(catalog, fake_redis, monkeypatch):
