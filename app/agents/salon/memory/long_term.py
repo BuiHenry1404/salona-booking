@@ -37,11 +37,24 @@ from app.core.clock import to_local
 from app.core.config import settings
 from app.core.logging import get_logger
 from app.core.text import single_line
+from app.infrastructure.redis import cache_delete, cache_get_or_load, cache_set
 from app.models.user import User
 
 logger = get_logger(__name__)
 
 MEMORY_NAMESPACE = "memories"
+
+# L1: Redis, mỗi khách một khoá, TTL 30 phút (Global Constraints) — tên
+# database lấy từ `settings.mongo_db_name` (đúng DB `make_store()` dùng),
+# không phải `db.name` của tham số truyền vào (gói này không đọc Mongo trực
+# tiếp, mọi thứ đi qua `store`).
+MEMORY_CACHE_TTL_SECONDS = 1800
+
+# Tiến trình ghi nền của `consolidate_memory` (mẫu `_INFLIGHT_APPROVALS` của
+# `app/services/proposal.py`, `_INFLIGHT` của `app/agents/salon/turn/run.py`):
+# lượt chat bị huỷ giữa lúc ghi vẫn để việc ghi ba khoá + làm mới cache chạy
+# xong, không kẹt bộ nhớ cũ.
+_INFLIGHT: set[asyncio.Future] = set()
 
 # "Tóm tắt + 6 message khách/bot cuối" (task brief) — đủ cho model viết bộ
 # nhớ mà không phải đọc lại cả cuộc trò chuyện trước.
@@ -137,36 +150,86 @@ def sanitize_memory(memory: CustomerMemory, *, max_chars: int) -> CustomerMemory
 
 
 # ---------------------------------------------------------------------------
-# read_memory / render_memory
+# read_memory / read_memory_cached / render_memory
 # ---------------------------------------------------------------------------
 
 
-async def read_memory(store: BaseStore, user_id: str) -> CustomerMemory:
+def memory_cache_key(user_id: str) -> str:
+    return f"memory:{settings.mongo_db_name}:{user_id}"
+
+
+async def _load_memory(store: BaseStore, user_id: str) -> CustomerMemory:
     """Đọc ba mục cố định của namespace `("memories", user_id)` — khách mới,
-    chưa từng được gom, trả về bộ nhớ rỗng (không phải lỗi).
+    chưa từng được gom, trả về bộ nhớ rỗng. KHÔNG fail-soft: mọi lỗi đọc/parse
+    ném ra ngoài, để nơi gọi (`read_memory`, `read_memory_cached`) tự quyết có
+    nuốt lỗi hay không — `ContextMiddleware` cần phân biệt "lỗi đọc store" với
+    "khách chưa có gì" để không nhớ nhầm bộ nhớ rỗng 30 phút ở Redis.
+
+    `refresh_ttl=False`: mặc định của `MongoDBStore` là ghi lại `updated_at`
+    ở MỖI lần đọc — review focus Task 4 (đọc không được ghi Mongo)."""
+    namespace = (MEMORY_NAMESPACE, user_id)
+    preferences_item = await store.aget(namespace, "preferences", refresh_ttl=False)
+    notes_item = await store.aget(namespace, "notes", refresh_ttl=False)
+    last_visit_item = await store.aget(namespace, "last_visit", refresh_ttl=False)
+
+    last_visit: Optional[LastVisit] = None
+    if last_visit_item is not None:
+        data = last_visit_item.value.get("data") or {}
+        if data.get("day") and data.get("lines"):
+            last_visit = LastVisit(day=data["day"], lines=list(data["lines"]))
+
+    return CustomerMemory(
+        preferences=list((preferences_item.value.get("data") if preferences_item else None) or []),
+        notes=list((notes_item.value.get("data") if notes_item else None) or []),
+        last_visit=last_visit,
+    )
+
+
+async def read_memory(store: BaseStore, user_id: str) -> CustomerMemory:
+    """Đọc thẳng Mongo qua `store`, không qua Redis — bước gom trí nhớ dùng
+    hàm này (Global Constraints: đường gom không đi qua bản nhớ).
 
     FAIL-SOFT (review round 1, controller re-chấm): một bản ghi hỏng (vd
     `last_visit.day` không parse được thành `date`) không được làm hỏng cả
     lượt của khách đó — mọi lỗi đọc/parse chỉ log `memory_read_failed` và trả
     bộ nhớ rỗng, để `ContextMiddleware` vẫn dựng được khối bối cảnh."""
-    namespace = (MEMORY_NAMESPACE, user_id)
     try:
-        preferences_item = await store.aget(namespace, "preferences")
-        notes_item = await store.aget(namespace, "notes")
-        last_visit_item = await store.aget(namespace, "last_visit")
+        return await _load_memory(store, user_id)
+    except Exception as exc:
+        logger.warning("memory_read_failed", extra={
+            "user_id": user_id, "error": str(exc), "error_type": type(exc).__name__,
+        })
+        return CustomerMemory()
 
-        last_visit: Optional[LastVisit] = None
-        if last_visit_item is not None:
-            data = last_visit_item.value.get("data") or {}
-            if data.get("day") and data.get("lines"):
-                last_visit = LastVisit(day=data["day"], lines=list(data["lines"]))
 
-        return CustomerMemory(
-            preferences=list((preferences_item.value.get("data") if preferences_item else None) or []),
-            notes=list((notes_item.value.get("data") if notes_item else None) or []),
-            last_visit=last_visit,
+async def read_memory_cached(
+    store: BaseStore, user_id: str, *, raise_on_error: bool = False,
+) -> CustomerMemory:
+    """`read_memory` qua Redis (L1, 30 phút, một khoá mỗi khách). Cache hỏng
+    hoặc theo cấu trúc cũ (`model_validate_json` ném lỗi) đọc lại store ngay
+    trong `cache_get_or_load` (`decode` nằm trong khối `try` của hàm đó).
+
+    `raise_on_error=True`: cho `ContextMiddleware` bọc qua `holder.memory_once`
+    — lỗi đọc store (Mongo lỗi) phải NÉM ra ngoài để vòng gọi đó dùng bối cảnh
+    rỗng mà KHÔNG đánh dấu đã nạp, thay vì nuốt lỗi rồi để `memory_once` nhớ
+    nhầm "khách chưa có gì" suốt phần còn lại của lượt. Mặc định (`False`,
+    dùng ở nơi khác nếu có) giữ cách xử lý lỗi fail-soft như `read_memory`."""
+    key = memory_cache_key(user_id)
+
+    async def _loader() -> CustomerMemory:
+        return await _load_memory(store, user_id)
+
+    try:
+        return await cache_get_or_load(
+            key,
+            MEMORY_CACHE_TTL_SECONDS,
+            _loader,
+            encode=lambda memory: memory.model_dump_json(),
+            decode=lambda raw: CustomerMemory.model_validate_json(raw),
         )
     except Exception as exc:
+        if raise_on_error:
+            raise
         logger.warning("memory_read_failed", extra={
             "user_id": user_id, "error": str(exc), "error_type": type(exc).__name__,
         })
@@ -233,6 +296,43 @@ def _format_group(items: Sequence[str]) -> str:
     return "; ".join(items) or "(none)"
 
 
+async def _write_and_refresh(
+    store: BaseStore, user_id: str, namespace: tuple[str, str],
+    cleaned: CustomerMemory, now: datetime,
+) -> None:
+    """Ba `aput` rồi làm mới cache Redis (L1) với bản VỪA ghi — chạy thành
+    task riêng (`_INFLIGHT`), huỷ `consolidate_memory` giữa chừng không dừng
+    được luồng này (`asyncio.shield`). `finally` PHẢI nằm trong coroutine này:
+    đặt ở `consolidate_memory` thì khi bị huỷ, `finally` ở đó cũng bị huỷ theo
+    — cache sẽ giữ bản trí nhớ CŨ suốt 30 phút dù Mongo đã có bản mới.
+
+    Lỗi `aput` (giữa ba lần ghi) vẫn ném ra ngoài sau `finally` — nơi gọi
+    (`consolidate_memory`) bắt và trả `False`. Lỗi ở bước làm mới cache (đọc
+    lại hoặc `cache_set`) chỉ log, không ảnh hưởng kết quả `aput` — thà bỏ bản
+    nhớ cache (`cache_delete`, đọc lại Mongo lượt sau) còn hơn để cache dính
+    một bản chỉ đọc được MỘT PHẦN của ba khoá vừa ghi."""
+    try:
+        await store.aput(namespace, "preferences",
+                         {"data": cleaned.preferences, "updated_at": now.isoformat()})
+        await store.aput(namespace, "notes",
+                         {"data": cleaned.notes, "updated_at": now.isoformat()})
+        if cleaned.last_visit is not None:
+            await store.aput(namespace, "last_visit", {
+                "data": {"day": cleaned.last_visit.day.isoformat(), "lines": cleaned.last_visit.lines},
+                "updated_at": now.isoformat(),
+            })
+    finally:
+        key = memory_cache_key(user_id)
+        try:
+            fresh = await _load_memory(store, user_id)
+            await cache_set(key, fresh, MEMORY_CACHE_TTL_SECONDS, encode=lambda memory: memory.model_dump_json())
+        except Exception as exc:
+            logger.warning("memory_cache_refresh_failed", extra={
+                "user_id": user_id, "error": str(exc), "error_type": type(exc).__name__,
+            })
+            await cache_delete(key)
+
+
 async def consolidate_memory(
     db: AsyncIOMotorDatabase, store: BaseStore, user: User, *,
     previous_thread_id: str, now: datetime, turn_id: Optional[str] = None,
@@ -291,15 +391,10 @@ async def consolidate_memory(
 
         cleaned = sanitize_memory(result, max_chars=settings.salon_memory_max_chars)
         namespace = (MEMORY_NAMESPACE, user_id)
-        await store.aput(namespace, "preferences",
-                         {"data": cleaned.preferences, "updated_at": now.isoformat()})
-        await store.aput(namespace, "notes",
-                         {"data": cleaned.notes, "updated_at": now.isoformat()})
-        if cleaned.last_visit is not None:
-            await store.aput(namespace, "last_visit", {
-                "data": {"day": cleaned.last_visit.day.isoformat(), "lines": cleaned.last_visit.lines},
-                "updated_at": now.isoformat(),
-            })
+        task = asyncio.ensure_future(_write_and_refresh(store, user_id, namespace, cleaned, now))
+        _INFLIGHT.add(task)
+        task.add_done_callback(_INFLIGHT.discard)
+        await asyncio.shield(task)
     except Exception as exc:
         logger.warning("memory_consolidate_failed", extra={
             **log_extra, "error": str(exc), "error_type": type(exc).__name__,
