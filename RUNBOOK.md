@@ -412,12 +412,14 @@ Lịch sử model nằm trong hai collection của chính DB `MONGO_DB_NAME`
 
 - `checkpoints` — state graph lúc kết thúc mỗi lượt (không ghi sau từng bước), theo `thread_id = conversation_id`
   (id của bản ghi trong `conversation_threads` — một cuộc mỗi ngày VN).
-- `checkpoint_writes` — phần ghi kèm khi lượt dừng chờ khách xác nhận.
+- `checkpoint_writes` — phần ghi kèm khi lượt dừng chờ khách xác nhận hoặc kết thúc
+  vì lỗi.
 
 App sập giữa lượt: lượt đó chưa có checkpoint, khách gửi lại thì chạy lại từ đầu.
 Lịch và đề xuất đã lưu thì không mất. Quay về ghi từng bước: đổi
 `CHECKPOINT_DURABILITY` trong `orchestrator/graph.py` thành `"async"`; dữ liệu cũ
-và mới đọc được lẫn nhau.
+và mới đọc được lẫn nhau. Khi đó `test_inquiry_saves_one_checkpoint` và
+`test_open_thread_after_crash_shows_the_card` đỏ là đúng, vì chúng canh `"exit"`.
 
 Cả hai có index TTL trên `created_at`: tự xoá sau `CHECKPOINT_TTL_DAYS` ngày
 (mặc định 7, đặt trong `.env`). Đổi TTL rồi khởi động lại là đủ: lúc khởi động
