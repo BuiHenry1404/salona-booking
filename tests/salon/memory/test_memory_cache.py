@@ -8,6 +8,8 @@ một test riêng (`test_reading_memory_does_not_write_mongo`) dùng
 from __future__ import annotations
 
 import asyncio
+import contextlib
+import gc
 import uuid
 from types import SimpleNamespace
 from typing import Annotated, Any, TypedDict
@@ -59,6 +61,23 @@ async def _seed_thread(memory_checkpointer, thread_id: str, messages: list) -> N
     graph.add_edge("n", END)
     compiled = graph.compile(checkpointer=memory_checkpointer)
     await compiled.ainvoke({"messages": messages}, {"configurable": {"thread_id": thread_id}})
+
+
+@contextlib.contextmanager
+def _capture_unretrieved_task_warnings():
+    """`asyncio` tự gọi `loop.call_exception_handler` với message chứa "was
+    never retrieved" khi một `Task` giữ lỗi chưa ai lấy ra bị dọn rác — bắt
+    lại message đó (không phải chỉ suy luận từ code) để chứng minh
+    `_log_dropped_failure` thật sự lấy lỗi ra, không chỉ log rồi vẫn để
+    `asyncio` phàn nàn thêm lần nữa."""
+    loop = asyncio.get_event_loop()
+    messages: list[str] = []
+    previous = loop.get_exception_handler()
+    loop.set_exception_handler(lambda loop, context: messages.append(context.get("message", "")))
+    try:
+        yield messages
+    finally:
+        loop.set_exception_handler(previous)
 
 
 class _CountingStore:
@@ -282,34 +301,91 @@ async def test_timeout_during_write_still_caches_the_final_memory(
     assert cached.preferences == ["mới"]
 
 
-async def test_logs_consolidate_failed_when_caller_is_cancelled_and_write_then_fails(
+class _StallThenFailPutStore:
+    """`aput` đứng chờ `gate` rồi lỗi — mô phỏng "huỷ TRƯỚC khi ghi lỗi"."""
+
+    def __init__(self, inner: BaseStore, gate: asyncio.Event) -> None:
+        self._inner = inner
+        self._gate = gate
+        self._puts = 0
+
+    async def aget(self, namespace, key, **kwargs):
+        return await self._inner.aget(namespace, key, **kwargs)
+
+    async def aput(self, namespace, key, value, **kwargs):
+        self._puts += 1
+        if self._puts == 1:
+            await self._gate.wait()
+            raise RuntimeError("mongo lỗi sau khi caller đã bỏ cuộc")
+        return await self._inner.aput(namespace, key, value, **kwargs)
+
+
+class _ImmediateFailPutStore:
+    """`aput` lỗi NGAY ở lần ghi đầu, không chờ gì — mô phỏng "ghi lỗi TRƯỚC
+    khi lệnh huỷ tới", để test còn lại kiểm các khoảng cách (1, 2, 3 bước
+    vòng lặp) giữa lúc ghi lỗi và lúc lệnh huỷ thật sự được xử lý."""
+
+    def __init__(self, inner: BaseStore) -> None:
+        self._inner = inner
+
+    async def aget(self, namespace, key, **kwargs):
+        return await self._inner.aget(namespace, key, **kwargs)
+
+    async def aput(self, namespace, key, value, **kwargs):
+        raise RuntimeError("mongo lỗi ngay lập tức")
+
+
+async def _wait_for_write_task_done() -> None:
+    """Chờ tới khi task ghi nền (trong `_INFLIGHT`) tự báo xong — mốc để đếm
+    "N bước vòng lặp SAU KHI ghi lỗi" từ một sự kiện quan sát được, không
+    phải đoán số `sleep(0)` cần để `consolidate_memory` đi hết các bước TRƯỚC
+    lúc ghi (đọc checkpoint, gọi model giả...)."""
+    while not long_term_module._INFLIGHT:
+        await asyncio.sleep(0)
+    write_task = next(iter(long_term_module._INFLIGHT))
+    while not write_task.done():
+        await asyncio.sleep(0)
+
+
+async def _run_consolidate_and_cancel(
+    test_db, memory_checkpointer, store, user, *, steps_after_write_done: int,
+) -> None:
+    """Dựng checkpoint + model giả, chạy `consolidate_memory` thành task, chờ
+    task ghi nền BÁO XONG, chờ thêm `steps_after_write_done` lượt
+    `asyncio.sleep(0)`, rồi huỷ. `task.cancel()` có thể là no-op (lệnh huỷ
+    tới sau khi `consolidate_memory` đã tự trả `False` xong) — cả hai trường
+    hợp đều hợp lệ, bài test không ép `CancelledError` phải xảy ra."""
+    thread_id = f"thread-{uuid.uuid4().hex}"
+    await _seed_thread(memory_checkpointer, thread_id, [
+        HumanMessage("chị muốn làm nail"),
+        AIMessage("Dạ, anh chị muốn ngày nào ạ?"),
+    ])
+    task = asyncio.ensure_future(consolidate_memory(
+        test_db, store, user, previous_thread_id=thread_id, now=now_utc(),
+    ))
+    await _wait_for_write_task_done()
+    for _ in range(steps_after_write_done):
+        await asyncio.sleep(0)
+    task.cancel()
+    with contextlib.suppress(asyncio.CancelledError):
+        await task
+    if long_term_module._INFLIGHT:
+        await asyncio.wait(long_term_module._INFLIGHT, timeout=3)
+    del task
+
+
+async def test_logs_consolidate_failed_when_cancel_lands_before_the_write_fails(
         test_db, memory_checkpointer, fake_redis, monkeypatch):
     """Huỷ `consolidate_memory` giữa lúc ghi, RỒI task nền lỗi (không phải
     xong việc) — không còn ai `await` lại nó để bắt lỗi (caller đã bỏ cuộc).
-    `asyncio` tự in "Task exception was never retrieved"; mình phải tự log
-    `memory_consolidate_failed` ĐÚNG MỘT LẦN (không trùng với log của
-    `consolidate_memory`, vì caller không còn chạy tới `except` của nó nữa)."""
+    Không có fix này, `asyncio` chỉ tự in "Task exception was never retrieved"
+    và log có cấu trúc của mình không có gì; có fix, đúng một
+    `memory_consolidate_failed` xuất hiện, mang `user_id`/`turn_id`/`thread_id`
+    như mọi log khác của gói, và không còn cảnh báo "never retrieved" nào."""
     user = _user("0901234584")
     user_id = str(user.id)
     inner = InMemoryStore()
     gate = asyncio.Event()
-
-    class _StallThenFailPutStore:
-        def __init__(self, inner: BaseStore, gate: asyncio.Event) -> None:
-            self._inner = inner
-            self._gate = gate
-            self._puts = 0
-
-        async def aget(self, namespace, key, **kwargs):
-            return await self._inner.aget(namespace, key, **kwargs)
-
-        async def aput(self, namespace, key, value, **kwargs):
-            self._puts += 1
-            if self._puts == 1:
-                await self._gate.wait()
-                raise RuntimeError("mongo lỗi sau khi caller đã bỏ cuộc")
-            return await self._inner.aput(namespace, key, value, **kwargs)
-
     failing = _StallThenFailPutStore(inner, gate)
     thread_id = f"thread-{uuid.uuid4().hex}"
     await _seed_thread(memory_checkpointer, thread_id, [
@@ -319,22 +395,172 @@ async def test_logs_consolidate_failed_when_caller_is_cancelled_and_write_then_f
     model = scripted([CustomerMemory(preferences=["mới"])], tags=("memory",))
     monkeypatch.setattr(long_term_module, "build_chat_model", lambda **kwargs: model)
 
-    with structlog.testing.capture_logs() as logs:
+    with _capture_unretrieved_task_warnings() as warnings:
+        with structlog.testing.capture_logs() as logs:
+            task = asyncio.ensure_future(consolidate_memory(
+                test_db, failing, user, previous_thread_id=thread_id, now=now_utc(),
+            ))
+            await asyncio.sleep(0.05)
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+
+            gate.set()
+            await asyncio.wait(long_term_module._INFLIGHT, timeout=3)
+            del task
+        gc.collect()
+
+    failures = [e for e in logs if e["event"] == "memory_consolidate_failed"]
+    assert len(failures) == 1
+    assert failures[0]["extra"]["user_id"] == user_id
+    assert failures[0]["extra"]["turn_id"] is None
+    assert failures[0]["extra"]["thread_id"] == thread_id
+    assert failures[0]["extra"]["error_type"] == "RuntimeError"
+    assert not any("never retrieved" in w for w in warnings)
+
+
+@pytest.mark.parametrize("steps_after_write_done", [1, 2, 3])
+async def test_logs_consolidate_failed_exactly_once_regardless_of_cancel_timing(
+        test_db, memory_checkpointer, fake_redis, monkeypatch, steps_after_write_done):
+    """Ghi lỗi TRƯỚC (task ghi nền tự báo xong), lệnh huỷ tới sau 1/2/3 bước
+    vòng lặp — đúng ca round 2 nêu ra: nếu một cờ kiểu `caller_gone` được một
+    done-callback đăng ký SẴN từ lúc tạo task kiểm tra, có thể nó chạy TRƯỚC
+    lúc cờ kịp đặt, bỏ lỡ lỗi ghi vĩnh viễn. Fix hiện tại chỉ thêm
+    done-callback MỚI, NGAY lúc bắt được `CancelledError` (nhắm thẳng vào
+    task ghi — dù task đó đã xong từ trước hay chưa), nên đúng một
+    `memory_consolidate_failed` luôn xuất hiện, bất kể khoảng cách."""
+    user = _user(f"090123460{steps_after_write_done}")
+    inner = InMemoryStore()
+    failing = _ImmediateFailPutStore(inner)
+    model = scripted([CustomerMemory(preferences=["mới"])], tags=("memory",))
+    monkeypatch.setattr(long_term_module, "build_chat_model", lambda **kwargs: model)
+
+    with _capture_unretrieved_task_warnings() as warnings:
+        with structlog.testing.capture_logs() as logs:
+            await _run_consolidate_and_cancel(
+                test_db, memory_checkpointer, failing, user,
+                steps_after_write_done=steps_after_write_done,
+            )
+        gc.collect()
+
+    failures = [e for e in logs if e["event"] == "memory_consolidate_failed"]
+    assert len(failures) == 1
+    assert failures[0]["extra"]["error_type"] == "RuntimeError"
+    assert not any("never retrieved" in w for w in warnings)
+
+
+async def test_write_failure_does_not_leak_customer_data_into_logs(
+        test_db, memory_checkpointer, fake_redis, monkeypatch):
+    """`pymongo.errors.BulkWriteError` chép cả tài liệu lỗi vào `str(exc)` —
+    xác nhận bằng `MongoDBStore` thật trong `test_bulk_write_error_message_contains_the_document`
+    (file này). Một `marker` giả làm "chữ khách" phải không bao giờ lọt vào
+    log có cấu trúc, dù caller còn chờ (đường thường) hay đã huỷ (đường
+    `_log_dropped_failure`)."""
+    from bson.objectid import ObjectId
+    from pymongo.errors import BulkWriteError
+
+    marker = f"BÍ-MẬT-CỦA-KHÁCH-{uuid.uuid4().hex}"
+
+    def _make_error() -> BulkWriteError:
+        return BulkWriteError({
+            "writeErrors": [{
+                "index": 0, "code": 11000,
+                "errmsg": f"E11000 duplicate key error: {{ preferences: \"{marker}\" }}",
+                "op": {"_id": ObjectId(), "data": marker},
+            }],
+            "writeConcernErrors": [], "nInserted": 0, "nUpserted": 0, "nMatched": 0,
+            "nModified": 0, "nRemoved": 0, "upserted": [],
+        })
+
+    model = scripted(
+        [CustomerMemory(preferences=["mới"]), CustomerMemory(preferences=["mới"])],
+        tags=("memory",),
+    )
+    monkeypatch.setattr(long_term_module, "build_chat_model", lambda **kwargs: model)
+
+    # Ca 1: caller còn chờ bình thường — lỗi lọt qua `except Exception` của
+    # `consolidate_memory`.
+    class _BulkFailStore:
+        def __init__(self, inner):
+            self._inner = inner
+
+        async def aget(self, namespace, key, **kwargs):
+            return await self._inner.aget(namespace, key, **kwargs)
+
+        async def aput(self, namespace, key, value, **kwargs):
+            raise _make_error()
+
+    user1 = _user("0901234610")
+    thread1 = f"thread-{uuid.uuid4().hex}"
+    await _seed_thread(memory_checkpointer, thread1, [
+        HumanMessage("chị muốn làm nail"), AIMessage("Dạ, anh chị muốn ngày nào ạ?"),
+    ])
+    with structlog.testing.capture_logs() as logs_waiting:
+        ok = await consolidate_memory(
+            test_db, _BulkFailStore(InMemoryStore()), user1, previous_thread_id=thread1, now=now_utc(),
+        )
+    assert ok is False
+    rendered_waiting = repr(logs_waiting)
+    assert marker not in rendered_waiting
+    failures_waiting = [e for e in logs_waiting if e["event"] == "memory_consolidate_failed"]
+    assert len(failures_waiting) == 1
+    assert failures_waiting[0]["extra"]["error_type"] == "BulkWriteError"
+    assert failures_waiting[0]["extra"]["error_code"] == 65
+    assert "error" not in failures_waiting[0]["extra"]
+
+    # Ca 2: caller đã huỷ — lỗi lọt qua `_log_dropped_failure`.
+    class _BulkFailAfterGateStore:
+        def __init__(self, inner, gate):
+            self._inner = inner
+            self._gate = gate
+
+        async def aget(self, namespace, key, **kwargs):
+            return await self._inner.aget(namespace, key, **kwargs)
+
+        async def aput(self, namespace, key, value, **kwargs):
+            await self._gate.wait()
+            raise _make_error()
+
+    user2 = _user("0901234611")
+    thread2 = f"thread-{uuid.uuid4().hex}"
+    await _seed_thread(memory_checkpointer, thread2, [
+        HumanMessage("chị muốn làm nail"), AIMessage("Dạ, anh chị muốn ngày nào ạ?"),
+    ])
+    gate = asyncio.Event()
+    with structlog.testing.capture_logs() as logs_cancelled:
         task = asyncio.ensure_future(consolidate_memory(
-            test_db, failing, user, previous_thread_id=thread_id, now=now_utc(),
+            test_db, _BulkFailAfterGateStore(InMemoryStore(), gate), user2,
+            previous_thread_id=thread2, now=now_utc(),
         ))
         await asyncio.sleep(0.05)
         task.cancel()
         with pytest.raises(asyncio.CancelledError):
             await task
-
         gate.set()
         await asyncio.wait(long_term_module._INFLIGHT, timeout=3)
+    rendered_cancelled = repr(logs_cancelled)
+    assert marker not in rendered_cancelled
+    failures_cancelled = [e for e in logs_cancelled if e["event"] == "memory_consolidate_failed"]
+    assert len(failures_cancelled) == 1
+    assert failures_cancelled[0]["extra"]["error_type"] == "BulkWriteError"
+    assert failures_cancelled[0]["extra"]["error_code"] == 65
+    assert "error" not in failures_cancelled[0]["extra"]
 
-    failures = [e for e in logs if e["event"] == "memory_consolidate_failed"]
-    assert len(failures) == 1
-    assert failures[0]["extra"]["user_id"] == user_id
-    assert failures[0]["extra"]["error_type"] == "RuntimeError"
+
+async def test_bulk_write_error_message_contains_the_document():
+    """Xác nhận tiền đề của fix: `str(BulkWriteError(...))` CÓ mang nguyên
+    văn tài liệu lỗi — không phải suy đoán, review round 2 yêu cầu xác nhận
+    bằng `MongoDBStore`/`pymongo` thật."""
+    from pymongo.errors import BulkWriteError
+
+    marker = f"BÍ-MẬT-{uuid.uuid4().hex}"
+    exc = BulkWriteError({
+        "writeErrors": [{"index": 0, "code": 11000, "errmsg": f"lỗi chứa {marker}"}],
+        "writeConcernErrors": [], "nInserted": 0, "nUpserted": 0, "nMatched": 0,
+        "nModified": 0, "nRemoved": 0, "upserted": [],
+    })
+    assert marker in str(exc)
+    assert exc.code == 65
 
 
 async def test_reading_memory_does_not_write_mongo(test_db):

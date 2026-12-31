@@ -56,6 +56,21 @@ MEMORY_CACHE_TTL_SECONDS = 1800
 # xong, không kẹt bộ nhớ cũ.
 _INFLIGHT: set[asyncio.Future] = set()
 
+
+def _safe_error_extra(exc: Exception) -> dict:
+    """KHÔNG log `str(exc)` ở module này: thông điệp lỗi Mongo/pydantic có
+    thể mang nguyên văn bản ghi đang đọc/ghi — chữ khách (sở thích, ghi chú,
+    trích đoạn trò chuyện), vd `pymongo.errors.BulkWriteError` chép cả tài
+    liệu lỗi vào message (review round 2, xác nhận bằng `MongoDBStore` thật).
+    Chỉ giữ `error_type`; cộng `error_code` khi exception có `code` kiểu int
+    (`OperationFailure`/`BulkWriteError` và họ hàng)."""
+    extra: dict = {"error_type": type(exc).__name__}
+    code = getattr(exc, "code", None)
+    if isinstance(code, int):
+        extra["error_code"] = code
+    return extra
+
+
 # "Tóm tắt + 6 message khách/bot cuối" (task brief) — đủ cho model viết bộ
 # nhớ mà không phải đọc lại cả cuộc trò chuyện trước.
 _RECENT_MESSAGE_COUNT = 6
@@ -196,9 +211,7 @@ async def read_memory(store: BaseStore, user_id: str) -> CustomerMemory:
     try:
         return await _load_memory(store, user_id)
     except Exception as exc:
-        logger.warning("memory_read_failed", extra={
-            "user_id": user_id, "error": str(exc), "error_type": type(exc).__name__,
-        })
+        logger.warning("memory_read_failed", extra={"user_id": user_id, **_safe_error_extra(exc)})
         return CustomerMemory()
 
 
@@ -230,9 +243,7 @@ async def read_memory_cached(
     except Exception as exc:
         if raise_on_error:
             raise
-        logger.warning("memory_read_failed", extra={
-            "user_id": user_id, "error": str(exc), "error_type": type(exc).__name__,
-        })
+        logger.warning("memory_read_failed", extra={"user_id": user_id, **_safe_error_extra(exc)})
         return CustomerMemory()
 
 
@@ -327,46 +338,39 @@ async def _write_and_refresh(
             fresh = await _load_memory(store, user_id)
             await cache_set(key, fresh, MEMORY_CACHE_TTL_SECONDS, encode=lambda memory: memory.model_dump_json())
         except Exception as exc:
-            logger.warning("memory_cache_refresh_failed", extra={
-                "user_id": user_id, "error": str(exc), "error_type": type(exc).__name__,
-            })
+            logger.warning("memory_cache_refresh_failed", extra={"user_id": user_id, **_safe_error_extra(exc)})
             await cache_delete(key)
 
 
 async def _run_shielded_write(
     store: BaseStore, user_id: str, namespace: tuple[str, str],
-    cleaned: CustomerMemory, now: datetime,
+    cleaned: CustomerMemory, now: datetime, log_extra: dict,
 ) -> None:
-    """Chạy `_write_and_refresh` thành task trong `_INFLIGHT`, `await
-    asyncio.shield(task)`. `consolidate_memory` bị huỷ (lượt mới thay) giữa
-    lúc ghi: `CancelledError` bay ra ở ĐÂY, không chạm `_write_and_refresh`
-    (task vẫn chạy tiếp) — caller của `consolidate_memory` coi như đã bỏ
-    cuộc, không còn ai `await` lại `task` để lấy lỗi ghi (nếu có) về sau.
+    """Chạy `_write_and_refresh` thành task trong `_INFLIGHT`, chờ qua
+    `asyncio.shield` — hết giờ (bộ bọc `wait_for` của `turn/run.py`, canceller
+    thật ở production; lượt mới thay đã được `turn/run.py` tự shield khỏi đó
+    rồi) chỉ dừng việc CHỜ ở đây, không dừng `_write_and_refresh`.
 
-    `asyncio` tự in "Task exception was never retrieved" ra stderr cho một
-    task bị bỏ rơi như vậy, và log có cấu trúc của mình thì không có gì —
-    `_on_done` bắt đúng ca đó (caller đã bỏ cuộc KHI task xong) và tự log
-    `memory_consolidate_failed`. Caller CÒN chờ (đường thường): `_on_done`
-    chạy khi task xong, `caller_gone` vẫn `False` nên không log — lỗi (nếu
-    có) được chính `except Exception` của `consolidate_memory` log, tránh
-    log đôi."""
+    Bị huỷ: không còn ai `await` lại `task` để lấy lỗi ghi (nếu có) — `asyncio`
+    tự in "Task exception was never retrieved", log của mình thì không có gì.
+    Thêm `_log_dropped_failure` làm done-callback NGAY LÚC bị huỷ (không phải
+    lúc tạo `task`): `task` xong trước hay sau thời điểm này đều không quan
+    trọng — một callback thêm vào task ĐÃ xong vẫn tự chạy đúng một lần."""
     task = asyncio.ensure_future(_write_and_refresh(store, user_id, namespace, cleaned, now))
     _INFLIGHT.add(task)
-    caller_gone = False
+    task.add_done_callback(_INFLIGHT.discard)
 
-    def _on_done(done_task: asyncio.Future) -> None:
-        _INFLIGHT.discard(done_task)
-        if caller_gone and not done_task.cancelled() and done_task.exception() is not None:
-            exc = done_task.exception()
-            logger.warning("memory_consolidate_failed", extra={
-                "user_id": user_id, "error": str(exc), "error_type": type(exc).__name__,
-            })
+    def _log_dropped_failure(done_task: asyncio.Future) -> None:
+        if done_task.cancelled():
+            return
+        exc = done_task.exception()
+        if exc is not None:
+            logger.warning("memory_consolidate_failed", extra={**log_extra, **_safe_error_extra(exc)})
 
-    task.add_done_callback(_on_done)
     try:
         await asyncio.shield(task)
     except asyncio.CancelledError:
-        caller_gone = True
+        task.add_done_callback(_log_dropped_failure)
         raise
 
 
@@ -428,10 +432,8 @@ async def consolidate_memory(
 
         cleaned = sanitize_memory(result, max_chars=settings.salon_memory_max_chars)
         namespace = (MEMORY_NAMESPACE, user_id)
-        await _run_shielded_write(store, user_id, namespace, cleaned, now)
+        await _run_shielded_write(store, user_id, namespace, cleaned, now, log_extra)
     except Exception as exc:
-        logger.warning("memory_consolidate_failed", extra={
-            **log_extra, "error": str(exc), "error_type": type(exc).__name__,
-        })
+        logger.warning("memory_consolidate_failed", extra={**log_extra, **_safe_error_extra(exc)})
         return False
     return True
