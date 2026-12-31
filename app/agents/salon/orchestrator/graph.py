@@ -37,9 +37,12 @@ from app.models.user import User
 from app.services.proposal import ProposalService
 from app.services.service_catalog import ServiceCatalogService
 
-# Khi nào LangGraph ghi checkpoint. Mọi chỗ chạy SalonGraph truyền giá trị này;
+# Ghi checkpoint một lần khi lượt xong, lỗi hoặc dừng chờ khách xác nhận, thay
+# vì sau từng bước. App sập giữa lượt thì khách gửi lại và lượt chạy lại từ đầu;
+# lịch và đề xuất ghi riêng nên không mất. Đừng dùng "sync": LangGraph 1.2.16 lỗi
+# với agent con `checkpointer=False`. Mọi chỗ chạy SalonGraph truyền giá trị này,
 # đọc qua module (`graph_module.CHECKPOINT_DURABILITY`) để test thay được.
-CHECKPOINT_DURABILITY: Durability = "async"
+CHECKPOINT_DURABILITY: Durability = "exit"
 
 
 class GraphInput(TypedDict):

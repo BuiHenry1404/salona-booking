@@ -410,9 +410,14 @@ Log cần theo dõi (qua `structlog`, không ném lỗi ra khách):
 Lịch sử model nằm trong hai collection của chính DB `MONGO_DB_NAME`
 (không phải DB `checkpointing_db` mặc định của thư viện):
 
-- `checkpoints` — state graph sau mỗi bước, theo `thread_id = conversation_id`
+- `checkpoints` — state graph lúc kết thúc mỗi lượt (không ghi sau từng bước), theo `thread_id = conversation_id`
   (id của bản ghi trong `conversation_threads` — một cuộc mỗi ngày VN).
-- `checkpoint_writes` — ghi tạm giữa các bước.
+- `checkpoint_writes` — phần ghi kèm khi lượt dừng chờ khách xác nhận.
+
+App sập giữa lượt: lượt đó chưa có checkpoint, khách gửi lại thì chạy lại từ đầu.
+Lịch và đề xuất đã lưu thì không mất. Quay về ghi từng bước: đổi
+`CHECKPOINT_DURABILITY` trong `orchestrator/graph.py` thành `"async"`; dữ liệu cũ
+và mới đọc được lẫn nhau.
 
 Cả hai có index TTL trên `created_at`: tự xoá sau `CHECKPOINT_TTL_DAYS` ngày
 (mặc định 7, đặt trong `.env`). Đổi TTL rồi khởi động lại là đủ: lúc khởi động

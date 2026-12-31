@@ -35,8 +35,7 @@ from tests.salon.subagents import result
 from tests.salon.turn import test_run as helpers
 
 EXIT_CODE = 9
-# Chế độ "async" ghi checkpoint ở luồng nền; chờ nó ghi xong rồi mới chết để
-# trạng thái lúc chết luôn giống nhau.
+# Chờ việc chạy nền (nếu có) xong rồi mới chết để trạng thái lúc chết luôn giống nhau.
 SETTLE_SECONDS = 0.7
 
 INQUIRY = "inquiry"
@@ -127,7 +126,6 @@ def boot() -> None:
     checkpoint.set_checkpointer(
         MongoDBSaver(client, db_name=TEST_DB_NAME, serde=checkpoint.make_serde()))
     memory_store_module.set_store(InMemoryStore())
-    graph_module.CHECKPOINT_DURABILITY = os.environ["SALON_TEST_DURABILITY"]
     graph_module.reset_salon_graph()
     middleware_pkg.build_chat_model = lambda **kwargs: scripted([], tags=("summary",))
     long_term.build_chat_model = lambda **kwargs: scripted([], tags=("memory",))

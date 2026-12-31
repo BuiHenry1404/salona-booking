@@ -29,27 +29,20 @@ ROOT = Path(__file__).resolve().parents[3]
 APPROVE = run_module.ResumeAction("approve")
 
 
-@pytest.fixture(params=["async", "exit"])
-def durability(request, monkeypatch):
-    monkeypatch.setattr(graph_module, "CHECKPOINT_DURABILITY", request.param)
-    return request.param
-
-
 @pytest.fixture
-async def user(test_db, durability, restart_mongo_saver):  # noqa: F811
+async def user(test_db, restart_mongo_saver):  # noqa: F811
     await default_hours(test_db)
     await seed_mock_catalogue(test_db)
     return await a_user(test_db)
 
 
 @pytest.fixture
-def crash(user, durability, restart_mongo_saver):  # noqa: F811
+def crash(user, restart_mongo_saver):  # noqa: F811
     async def run(scenario, message_id, scope=None):
         process = await asyncio.create_subprocess_exec(
             sys.executable, "-m", "tests.salon.turn.crash_worker", scenario, str(user.id), message_id,
             cwd=ROOT, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT,
-            env={**os.environ, "TEST_DB_NAME": TEST_DB_NAME, "SALON_TEST_DURABILITY": durability,
-                 "CRASH_SCOPE": json.dumps(scope or {})},
+            env={**os.environ, "TEST_DB_NAME": TEST_DB_NAME, "CRASH_SCOPE": json.dumps(scope or {})},
         )
         output, _ = await asyncio.wait_for(process.communicate(), 60)
         assert process.returncode == worker.EXIT_CODE, output.decode()[-3000:]
@@ -119,15 +112,12 @@ async def test_crash_after_proposal_is_saved(test_db, monkeypatch, user, crash):
     assert await booked(test_db) == 1
 
 
-async def test_open_thread_after_crash_shows_the_card(test_db, monkeypatch, user, crash, durability):
+async def test_open_thread_after_crash_shows_the_card(test_db, monkeypatch, user, crash):
     await crash(worker.PROPOSAL, "msg-1")
 
     opened = await run_module.open_booking_thread(test_db, user)
 
-    if durability == "exit":
-        assert opened["interrupt"]
-    if not opened["interrupt"]:
-        opened = await resend(test_db, user, monkeypatch, worker.PROPOSAL)
+    assert opened["interrupt"]
     completed(await keyed(test_db, user, APPROVE, "ok", **gate(opened)))
     assert await booked(test_db) == 1
     assert await test_db.proposals.count_documents({}) == 1
