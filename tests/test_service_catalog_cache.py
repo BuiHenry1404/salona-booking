@@ -18,9 +18,9 @@ def gel(price=150000):
     )
 
 
-def _haircut():
+def _haircut(price=100000):
     return Service(
-        category="toc", name="Cắt tóc", price_min=100000, price_max=100000,
+        category="toc", name="Cắt tóc", price_min=price, price_max=price,
         duration_minutes=30,
     )
 
@@ -32,9 +32,13 @@ def _nail_art(active=False):
     )
 
 
-def count_find(monkeypatch):
-    calls = {"find_all": 0, "find_by_ids": 0, "find_by_service_id": 0}
-    for name in calls:
+def count_find(monkeypatch, extra=()):
+    """Bọc ba hàm đọc Mongo của `ServiceRepository` để đếm số lần gọi — `extra`
+    chỉ thêm hàm khác bị bọc (vd. `find_valid_by_ids`) mà không đổi 3 khoá mà
+    brief đã chốt (`calls == {"find_all": ..., "find_by_ids": ..., "find_by_service_id": ...}`)."""
+    names = ("find_all", "find_by_ids", "find_by_service_id", *extra)
+    calls = {name: 0 for name in names}
+    for name in names:
         real = getattr(ServiceRepository, name)
 
         def _wrap(real_fn):
@@ -48,7 +52,10 @@ def count_find(monkeypatch):
 
 
 @pytest.fixture
-async def catalog(test_db):
+async def catalog(test_db, fake_redis):
+    """`fake_redis` phải là tham số TRỰC TIẾP (không chỉ ở test) để fixture
+    này chạy sau khi `get_redis` đã được monkeypatch — nếu không, `upsert_many`
+    dưới đây thấy Redis "tắt" (chưa patch) và không làm ấm được bản nhớ."""
     svc = ServiceCatalogService(test_db)
     svc._test_ids = await svc.upsert_many([gel(), _haircut(), _nail_art()])
     return svc
@@ -82,8 +89,10 @@ async def test_overwrite_replaces_cached_price_immediately(catalog, fake_redis):
     assert (new.id, new.price_min) == (old.id, 180000)
 
 
-async def test_lookup_keeps_inactive_service_names(catalog, fake_redis, ids):
+async def test_lookup_keeps_inactive_service_names(catalog, fake_redis, ids, monkeypatch):
+    calls = count_find(monkeypatch)
     assert (await catalog.lookup_by_ids([ids["Đắp bột"]]))[ids["Đắp bột"]].name == "Đắp bột"
+    assert calls == {"find_all": 0, "find_by_ids": 0, "find_by_service_id": 0}
 
 
 async def test_lookup_falls_back_to_mongo_for_id_missing_from_cache(catalog, fake_redis):
@@ -93,9 +102,52 @@ async def test_lookup_falls_back_to_mongo_for_id_missing_from_cache(catalog, fak
     assert (await catalog.lookup_by_ids([str(added.id)]))[str(added.id)].name == "Vẽ móng"
 
 
-async def test_lookup_accepts_uppercase_id_and_ignores_invalid(catalog, fake_redis, ids):
+async def test_lookup_accepts_uppercase_id_and_ignores_invalid(catalog, fake_redis, ids, monkeypatch):
+    calls = count_find(monkeypatch)
     found = await catalog.lookup_by_ids([ids["Sơn gel"].upper(), "khong-phai-id"])
     assert list(found) == [ids["Sơn gel"]]
+    assert calls == {"find_all": 0, "find_by_ids": 0, "find_by_service_id": 0}
+
+
+async def test_lookup_by_ids_empty_list_skips_redis_and_mongo(catalog, fake_redis, monkeypatch):
+    calls = count_find(monkeypatch)
+    fake_redis.get_calls.clear()
+    assert await catalog.lookup_by_ids([]) == {}
+    assert fake_redis.get_calls == []
+    assert calls == {"find_all": 0, "find_by_ids": 0, "find_by_service_id": 0}
+
+
+async def test_lookup_skips_invalid_row_but_keeps_good_names_cache_warm(catalog, fake_redis, ids):
+    bad = await catalog.repo.collection.insert_one({
+        "category": "nail", "name": "Dòng hỏng", "aliases": [],
+        "price_min": 10000, "price_max": 10000, "duration_minutes": 7,
+        "active": False,
+    })
+    bad_id = str(bad.inserted_id)
+
+    found = await catalog.lookup_by_ids([ids["Sơn gel"], bad_id])
+
+    assert found[ids["Sơn gel"]].name == "Sơn gel"
+    assert bad_id not in found
+
+
+async def test_lookup_skips_invalid_row_when_load_all_fails(catalog, fake_redis, ids, monkeypatch):
+    bad = await catalog.repo.collection.insert_one({
+        "category": "nail", "name": "Dòng hỏng", "aliases": [],
+        "price_min": 10000, "price_max": 10000, "duration_minutes": 7,
+        "active": False,
+    })
+    bad_id = str(bad.inserted_id)
+
+    async def _boom(self, *args, **kwargs):
+        raise RuntimeError("mongo lỗi")
+
+    monkeypatch.setattr(ServiceRepository, "find_all", _boom)
+
+    found = await catalog.lookup_by_ids([ids["Sơn gel"], bad_id])
+
+    assert found[ids["Sơn gel"]].name == "Sơn gel"
+    assert bad_id not in found
 
 
 @pytest.mark.parametrize("raw", ["{hỏng", '[{"name": "thiếu trường"}]', "null"])
@@ -140,6 +192,28 @@ async def test_one_bad_row_does_not_hide_the_others(test_db, catalog, fake_redis
 
     looked = await catalog.lookup_by_ids([ids["Đắp bột"]])
     assert looked[ids["Đắp bột"]].name == "Đắp bột"
+
+
+async def test_partial_upsert_failure_still_refreshes_the_written_row(catalog, fake_redis, monkeypatch):
+    """Dòng đầu ghi xong, dòng sau ném lỗi giữa chừng: lỗi gốc phải nổi lên
+    (không bị `finally`/`refresh_cache` che), nhưng bản nhớ vẫn phải được làm
+    mới với dòng ĐÃ ghi — đọc lại sau đó thấy giá mới của dòng đó."""
+    real_find_one_and_update = catalog.repo.collection.find_one_and_update
+    calls = {"n": 0}
+
+    async def flaky(*args, **kwargs):
+        calls["n"] += 1
+        if calls["n"] == 2:
+            raise RuntimeError("mongo lỗi giữa chừng")
+        return await real_find_one_and_update(*args, **kwargs)
+
+    monkeypatch.setattr(catalog.repo.collection, "find_one_and_update", flaky)
+
+    with pytest.raises(RuntimeError):
+        await catalog.upsert_many([gel(price=200000), _haircut(price=120000)], overwrite=True)
+
+    [cached_gel] = await catalog.search("sơn gel")
+    assert cached_gel.price_min == 200000
 
 
 async def test_lookup_survives_a_failing_catalogue_load(catalog, fake_redis, ids, monkeypatch):

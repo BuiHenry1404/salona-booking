@@ -102,19 +102,23 @@ class ServiceCatalogService:
 
     async def lookup_by_ids(self, ids: Sequence[str]) -> dict[str, Service]:
         """Chỉ dùng để hiển thị/tra cứu — đọc qua bản nhớ, id thiếu khỏi bản
-        nhớ (hoặc cả bản nhớ lỗi) thì rơi về Mongo cho riêng các id đó."""
+        nhớ (hoặc cả bản nhớ lỗi) thì rơi về Mongo cho riêng các id đó, bằng
+        `find_valid_by_ids` (bỏ qua dòng hỏng) chứ không phải `find_by_ids`
+        nghiêm ngặt — một id hỏng không được làm mất tên các id lành khác."""
+        if not ids:
+            return {}
         canonical_ids = [canonical_service_id(i) for i in ids]
         try:
             cached = await self._load_all()
             by_id = {str(s.id): s for s in cached}
         except Exception as exc:
             logger.warning("service_lookup_cache_failed", error=str(exc), error_type=type(exc).__name__)
-            return await self.repo.find_by_ids(canonical_ids)
+            return await self.repo.find_valid_by_ids(canonical_ids)
 
         missing = [i for i in canonical_ids if i not in by_id]
         result = {i: by_id[i] for i in canonical_ids if i in by_id}
         if missing:
-            result.update(await self.repo.find_by_ids(missing))
+            result.update(await self.repo.find_valid_by_ids(missing))
         return result
 
     async def get(self, service_id: str) -> Optional[Service]:
