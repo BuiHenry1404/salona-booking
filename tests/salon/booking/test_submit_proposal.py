@@ -402,6 +402,31 @@ async def test_submit_proposal_refuses_bad_iso_needs_confirmation_target_overrid
 
 
 @pytest.mark.asyncio
+async def test_proposal_refuses_service_disabled_after_cache_fill(test_db, fake_redis):
+    """Bản nhớ danh mục còn ấm (đã nạp trước khi dịch vụ bị tắt thẳng trong
+    Mongo) nhưng `check_service_grounding` phải đọc lại Mongo nên vẫn từ chối
+    `unknown_service` — không được lấy tên/trạng thái cũ từ bản nhớ."""
+    user = await a_user(test_db)
+    ids = await seed_mock_catalogue(test_db)
+    catalog = ServiceCatalogService(test_db)
+    await catalog.list()  # làm ấm bản nhớ TRƯỚC khi tắt dịch vụ
+    await catalog.repo.update(ids["Sơn gel"], {"active": False})
+
+    now = to_local(now_utc())
+    d1 = _future_day(2)
+    dt_10 = datetime(d1.year, d1.month, d1.day, 10, 0, tzinfo=TZ)
+    holder = SnapshotHolder(test_db, user, asked_at=now, thread_id="th-cache")
+    pt_10 = _appt_msg([{"source_tool": "parse_time", "result": {"status": "valid", "purpose": "booking_slot", "iso": dt_10.isoformat(), "date": d1.isoformat(), "time": "10:00", "spoken": "10 giờ"}}], turn_id="t1")
+
+    c_unk, _ = await submit_proposal(
+        db=test_db, user=user, thread_id="th-cache", turn_id="t1", asked_at=now,
+        holder=holder, messages=[HumanMessage("10h"), pt_10],
+        kind="book", start_at=dt_10.isoformat(), service_ids=[ids["Sơn gel"]],
+    )
+    assert c_unk["error"] == "unknown_service"
+
+
+@pytest.mark.asyncio
 async def test_submit_proposal_validator_held_reasons_and_pending_invariant(test_db):
     user = await a_user(test_db)
     other = await a_user(test_db, phone="0988776655")

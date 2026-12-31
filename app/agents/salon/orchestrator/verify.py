@@ -120,7 +120,7 @@ async def _resolve_service_info(
         needed.update(canonical_service_id(s) for s in (retime_revision.get("service_ids") or []))
         for q in retime_revision.get("next_requests") or []:
             needed.update(canonical_service_id(s) for s in (q.get("service_ids") or []))
-    found = await ServiceCatalogService(db).find_by_ids(list(needed)) if needed else {}
+    found = await ServiceCatalogService(db).lookup_by_ids(list(needed)) if needed else {}
     names = {sid: svc.name for sid, svc in found.items()}
     ranges = [(svc.price_min, svc.price_max) for svc in found.values()]
     return names, [names[s] for s in pending_sids if s in names], ranges

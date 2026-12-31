@@ -144,7 +144,7 @@ def build_salon_graph(
                 for q in (exp_prop.recovery.request.get("next_requests") if exp_prop.recovery else []) or []:
                     needed_sids.update(canonical_service_id(s) for s in (q.get("service_ids") or []))
 
-            found_svcs = await ServiceCatalogService(db).find_by_ids(list(needed_sids)) if needed_sids else {}
+            found_svcs = await ServiceCatalogService(db).lookup_by_ids(list(needed_sids)) if needed_sids else {}
             catalog_names = {sid: svc.name for sid, svc in found_svcs.items()}
             addr = address_phrase(active_user)
             for prop_id, items in retime_item_groups:

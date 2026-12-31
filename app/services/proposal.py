@@ -288,7 +288,7 @@ class ProposalService:
                 sids = [canonical_service_id(s) for s in target.service_ids]
         if not sids:
             return []
-        found = await self.appointments.catalog.find_by_ids(sids)
+        found = await self.appointments.catalog.lookup_by_ids(sids)
         return [found[s].name for s in sids if s in found]
 
     async def approve(self, user: User, proposal_id: str, *, thread_id: str, turn_at: datetime,

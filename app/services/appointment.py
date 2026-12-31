@@ -69,7 +69,7 @@ async def describe_appointments(
     all_ids = sorted({canonical_service_id(sid) for appt in appointments for sid in (appt.service_ids or [])})
     by_id: Dict[str, Service] = {}
     if all_ids and catalog is not None:
-        by_id = await catalog.repo.find_by_ids(all_ids)
+        by_id = await catalog.lookup_by_ids(all_ids)
 
     details = []
     for appt in appointments:
