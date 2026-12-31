@@ -333,6 +333,43 @@ async def _write_and_refresh(
             await cache_delete(key)
 
 
+async def _run_shielded_write(
+    store: BaseStore, user_id: str, namespace: tuple[str, str],
+    cleaned: CustomerMemory, now: datetime,
+) -> None:
+    """Chạy `_write_and_refresh` thành task trong `_INFLIGHT`, `await
+    asyncio.shield(task)`. `consolidate_memory` bị huỷ (lượt mới thay) giữa
+    lúc ghi: `CancelledError` bay ra ở ĐÂY, không chạm `_write_and_refresh`
+    (task vẫn chạy tiếp) — caller của `consolidate_memory` coi như đã bỏ
+    cuộc, không còn ai `await` lại `task` để lấy lỗi ghi (nếu có) về sau.
+
+    `asyncio` tự in "Task exception was never retrieved" ra stderr cho một
+    task bị bỏ rơi như vậy, và log có cấu trúc của mình thì không có gì —
+    `_on_done` bắt đúng ca đó (caller đã bỏ cuộc KHI task xong) và tự log
+    `memory_consolidate_failed`. Caller CÒN chờ (đường thường): `_on_done`
+    chạy khi task xong, `caller_gone` vẫn `False` nên không log — lỗi (nếu
+    có) được chính `except Exception` của `consolidate_memory` log, tránh
+    log đôi."""
+    task = asyncio.ensure_future(_write_and_refresh(store, user_id, namespace, cleaned, now))
+    _INFLIGHT.add(task)
+    caller_gone = False
+
+    def _on_done(done_task: asyncio.Future) -> None:
+        _INFLIGHT.discard(done_task)
+        if caller_gone and not done_task.cancelled() and done_task.exception() is not None:
+            exc = done_task.exception()
+            logger.warning("memory_consolidate_failed", extra={
+                "user_id": user_id, "error": str(exc), "error_type": type(exc).__name__,
+            })
+
+    task.add_done_callback(_on_done)
+    try:
+        await asyncio.shield(task)
+    except asyncio.CancelledError:
+        caller_gone = True
+        raise
+
+
 async def consolidate_memory(
     db: AsyncIOMotorDatabase, store: BaseStore, user: User, *,
     previous_thread_id: str, now: datetime, turn_id: Optional[str] = None,
@@ -391,10 +428,7 @@ async def consolidate_memory(
 
         cleaned = sanitize_memory(result, max_chars=settings.salon_memory_max_chars)
         namespace = (MEMORY_NAMESPACE, user_id)
-        task = asyncio.ensure_future(_write_and_refresh(store, user_id, namespace, cleaned, now))
-        _INFLIGHT.add(task)
-        task.add_done_callback(_INFLIGHT.discard)
-        await asyncio.shield(task)
+        await _run_shielded_write(store, user_id, namespace, cleaned, now)
     except Exception as exc:
         logger.warning("memory_consolidate_failed", extra={
             **log_extra, "error": str(exc), "error_type": type(exc).__name__,
