@@ -7,8 +7,11 @@ from httpx import ASGITransport, AsyncClient
 from motor.motor_asyncio import AsyncIOMotorClient
 
 from app.api.deps import get_db
+from app.core.config import settings
+from app.infrastructure import redis as redis_module
 from app.infrastructure.database import drop_legacy_service_id_index, ensure_indexes
 from main import app
+from tests.fake_redis import FakeAsyncRedis
 
 pytest_plugins = ("pytest_asyncio",)
 
@@ -93,6 +96,24 @@ def memory_checkpointer():
     yield saver
     reset_salon_graph()
     checkpoint.set_checkpointer(previous)
+
+
+@pytest.fixture(autouse=True)
+def _no_real_redis(monkeypatch):
+    """Không test nào được chạm Redis thật trên máy dev — test tự đặt lại
+    `settings.redis_url` (vd. `test_redis_infrastructure.py`) ghi đè giá trị
+    này qua cùng `monkeypatch`, nên vẫn chạy đúng như trước."""
+    monkeypatch.setattr(settings, "redis_url", None)
+    redis_module.reset_redis_for_tests()
+    yield
+    redis_module.reset_redis_for_tests()
+
+
+@pytest.fixture
+def fake_redis(monkeypatch):
+    client = FakeAsyncRedis()
+    monkeypatch.setattr(redis_module, "get_redis", lambda: client)
+    return client
 
 
 @pytest.fixture(autouse=True)

@@ -11,6 +11,12 @@ from app.repositories.service import ServiceRepository
 
 MatchType = Literal["full", "partial"]
 
+SERVICES_CACHE_TTL_SECONDS = 600
+
+
+def services_cache_key(db_name: str) -> str:
+    return f"services:all:{db_name}"
+
 
 def _tokens(text: str) -> list[str]:
     normalized = normalize_for_match(text)

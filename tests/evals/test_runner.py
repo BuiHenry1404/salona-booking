@@ -217,7 +217,7 @@ async def test_prepare_sets_shop_busy_and_reset_db_clears_busy_cache(test_db):
 async def test_prepare_and_reset_db_write_through_shop_status_cache(test_db, monkeypatch):
     from app.infrastructure import redis as redis_module
     from app.services.shop import STATUS_CACHE_KEY, ShopService
-    from tests.test_shop_cache import FakeAsyncRedis
+    from tests.fake_redis import FakeAsyncRedis
 
     fake_redis = FakeAsyncRedis()
     monkeypatch.setattr(redis_module, "get_redis", lambda: fake_redis)

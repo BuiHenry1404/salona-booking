@@ -122,6 +122,7 @@ def _die_after_decision() -> None:
 
 def boot() -> None:
     settings.langfuse_public_key = settings.langfuse_secret_key = None
+    settings.redis_url = None
     client = MongoClient(TEST_MONGO_URI)
     checkpoint.set_checkpointer(
         MongoDBSaver(client, db_name=TEST_DB_NAME, serde=checkpoint.make_serde()))

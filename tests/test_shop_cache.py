@@ -19,47 +19,6 @@ from app.services.shop import ShopService
 pytestmark = pytest.mark.asyncio
 
 
-class FakeAsyncRedis:
-    """Fake Redis tối giản cho test — chỉ get/set(ex=)/delete, không TTL thật
-    (TTL là tham số ghi nhận được, không tự hết hạn trong test)."""
-
-    def __init__(self):
-        self.store: dict[str, str] = {}
-        self.set_calls: list[tuple[str, str, int]] = []
-        self.fail = False
-
-    async def get(self, key):
-        if self.fail:
-            raise ConnectionError("fake redis down")
-        return self.store.get(key)
-
-    async def set(self, key, value, ex=None):
-        if self.fail:
-            raise ConnectionError("fake redis down")
-        self.store[key] = value
-        self.set_calls.append((key, value, ex))
-        return True
-
-    async def delete(self, key):
-        if self.fail:
-            raise ConnectionError("fake redis down")
-        self.store.pop(key, None)
-
-
-@pytest.fixture(autouse=True)
-def _reset_redis_module():
-    redis_module.reset_redis_for_tests()
-    yield
-    redis_module.reset_redis_for_tests()
-
-
-@pytest.fixture
-def fake_redis(monkeypatch):
-    client = FakeAsyncRedis()
-    monkeypatch.setattr(redis_module, "get_redis", lambda: client)
-    return client
-
-
 async def test_status_is_served_from_cache_within_ttl(test_db, fake_redis, monkeypatch):
     svc = ShopService(test_db)
     await svc.set_busy(30)

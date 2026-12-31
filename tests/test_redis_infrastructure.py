@@ -56,3 +56,26 @@ def test_unset_redis_url_returns_none_without_building_a_client(monkeypatch):
     monkeypatch.setattr(settings, "redis_url", None)
 
     assert redis_module.get_redis() is None
+
+
+async def test_cache_set_returns_true_when_written(fake_redis):
+    ok = await redis_module.cache_set("k", "v", 60, encode=lambda v: v)
+
+    assert ok is True
+    assert fake_redis.store["k"] == "v"
+
+
+async def test_cache_set_returns_false_when_redis_off(monkeypatch):
+    monkeypatch.setattr(redis_module, "get_redis", lambda: None)
+
+    ok = await redis_module.cache_set("k", "v", 60, encode=lambda v: v)
+
+    assert ok is False
+
+
+async def test_cache_set_returns_false_when_write_fails(fake_redis):
+    fake_redis.fail = True
+
+    ok = await redis_module.cache_set("k", "v", 60, encode=lambda v: v)
+
+    assert ok is False
