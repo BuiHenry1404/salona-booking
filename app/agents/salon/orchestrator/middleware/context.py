@@ -378,8 +378,11 @@ class ContextMiddleware(AgentMiddleware[SalonState, SalonContext]):
                 try:
                     memory_text = await active_holder.memory_once(_load_memory_text)
                 except Exception as exc:
+                    # KHÔNG log str(exc): một bản ghi hỏng (vd `last_visit.day`
+                    # không parse được) làm pydantic chép nguyên văn giá trị
+                    # đó — chữ khách — vào message lỗi (review round 3).
                     logger.warning("memory_read_failed", extra={
-                        "user_id": user_id, "error": str(exc), "error_type": type(exc).__name__,
+                        "user_id": user_id, "error_type": type(exc).__name__,
                     })
                     memory_text = None
         turn_id = context.turn_id if context is not None else (state.get("turn_id") or "")

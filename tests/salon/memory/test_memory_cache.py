@@ -452,8 +452,10 @@ async def test_logs_consolidate_failed_exactly_once_regardless_of_cancel_timing(
 async def test_write_failure_does_not_leak_customer_data_into_logs(
         test_db, memory_checkpointer, fake_redis, monkeypatch):
     """`pymongo.errors.BulkWriteError` chép cả tài liệu lỗi vào `str(exc)` —
-    xác nhận bằng `MongoDBStore` thật trong `test_bulk_write_error_message_contains_the_document`
-    (file này). Một `marker` giả làm "chữ khách" phải không bao giờ lọt vào
+    xác nhận bằng chính lớp lỗi thật của `pymongo` trong
+    `test_bulk_write_error_message_contains_the_document` (file này; review
+    round 2 xác nhận tiền đề này lần đầu bằng một `MongoDBStore` thật, không
+    chỉ suy đoán). Một `marker` giả làm "chữ khách" phải không bao giờ lọt vào
     log có cấu trúc, dù caller còn chờ (đường thường) hay đã huỷ (đường
     `_log_dropped_failure`)."""
     from bson.objectid import ObjectId
@@ -549,8 +551,8 @@ async def test_write_failure_does_not_leak_customer_data_into_logs(
 
 async def test_bulk_write_error_message_contains_the_document():
     """Xác nhận tiền đề của fix: `str(BulkWriteError(...))` CÓ mang nguyên
-    văn tài liệu lỗi — không phải suy đoán, review round 2 yêu cầu xác nhận
-    bằng `MongoDBStore`/`pymongo` thật."""
+    văn tài liệu lỗi — dựng thẳng lớp lỗi thật của `pymongo` (không mock),
+    không phải suy đoán."""
     from pymongo.errors import BulkWriteError
 
     marker = f"BÍ-MẬT-{uuid.uuid4().hex}"
@@ -706,3 +708,54 @@ async def test_context_middleware_does_not_cache_failed_memory_read_in_turn(test
     await mw.awrap_model_call(req2, _capture2)
     assert "Customer memory" in second_captured[0].content
     assert "thích sơn gel" in second_captured[0].content
+
+
+async def test_context_middleware_does_not_log_stored_memory_on_malformed_record(
+        test_db, monkeypatch):
+    """Một mục `last_visit` lưu hỏng (`day` không phải ngày hợp lệ) làm
+    pydantic ném `ValidationError` CHÉP NGUYÊN VĂN giá trị đó vào message —
+    chữ khách (review round 3). `ContextMiddleware` không được log chuỗi đó,
+    và lượt vẫn chạy tiếp (không có khối `Customer memory`, không ném ra
+    ngoài `awrap_model_call`)."""
+    monkeypatch.setattr(settings, "redis_url", None)
+    user = await a_user(test_db)
+    user_id = str(user.id)
+    # Ngắn CÓ CHỦ Ý: pydantic rút gọn `input_value` dài giữa chuỗi khi in lỗi
+    # (`'BÍ-MẬT...9861416265f5'`) — marker phải đủ ngắn để không bị rút gọn,
+    # nếu không bài test tưởng không rò nhưng thật ra có (chỉ là bị cắt bớt).
+    marker = f"BIMAT{uuid.uuid4().hex[:4]}"
+    inner = InMemoryStore()
+    namespace = (MEMORY_NAMESPACE, user_id)
+    await inner.aput(namespace, "last_visit", {
+        "data": {"day": marker, "lines": ["ghi chú"]},
+        "updated_at": "2026-01-01T00:00:00+00:00",
+    })
+
+    holder = await _make_holder(test_db, user, turn_id="turn-malformed")
+    ctx = _ctx(user, holder, turn_id="turn-malformed")
+    mw = context_module.ContextMiddleware(test_db, holder, store=inner)
+    messages = [HumanMessage("xin chào")]
+
+    captured: list[Any] = []
+
+    async def _capture(request: ModelRequest):
+        captured.extend(request.messages)
+        return SimpleNamespace(result=[AIMessage("ok")])
+
+    req = ModelRequest(
+        model=None, messages=messages, tools=[],
+        state={"messages": messages, "turn_id": "turn-malformed"},
+        runtime=SimpleNamespace(context=ctx),
+    )
+    with structlog.testing.capture_logs() as logs:
+        await mw.awrap_model_call(req, _capture)
+
+    assert marker not in captured[0].content
+    assert "Customer memory" not in captured[0].content
+    rendered = repr(logs)
+    assert marker not in rendered
+    failures = [e for e in logs if e["event"] == "memory_read_failed"]
+    assert len(failures) == 1
+    assert failures[0]["extra"]["user_id"] == user_id
+    assert failures[0]["extra"]["error_type"] == "ValidationError"
+    assert "error" not in failures[0]["extra"]
