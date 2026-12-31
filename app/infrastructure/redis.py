@@ -1,4 +1,5 @@
 """Optional Redis cache for shop hours and status. MongoDB supplies cache misses."""
+import asyncio
 import time
 from collections.abc import Awaitable, Iterable
 from typing import Any, Callable, Optional
@@ -116,15 +117,31 @@ def _next_version(key: str) -> int:
     return version
 
 
+def _begin_write(key: str) -> int:
+    """Tăng số của khoá VÀ đánh dấu dirty NGAY, cả hai trước bất kỳ `await`
+    nào — kể cả khi lệnh Redis theo sau bị CANCEL giữa chừng (lượt chat của
+    khách bị huỷ), dấu dirty đã kịp ghi vào bộ nhớ (không cần await) nên không
+    bao giờ mất. Gỡ dấu chỉ xảy ra sau này, trong `_finish_write`, và chỉ khi
+    ghi THÀNH CÔNG và được XÁC NHẬN (số chưa đổi) — một lệnh bị cancel/lỗi/
+    encode hỏng không bao giờ tới được điểm gỡ dấu đó."""
+    version = _next_version(key)
+    _dirty_keys.add(key)
+    return version
+
+
 def _finish_write(key: str, version_at_start: int, *, succeeded: bool) -> None:
     """Gọi sau khi lệnh Redis của một `cache_set`/`cache_delete` (hay lần ghi
-    qua bên trong `cache_get_or_load`) kết thúc, dù thành công hay lỗi.
+    qua bên trong `cache_get_or_load`) kết thúc — thành công, lỗi, HAY bị
+    cancel (gọi từ nhánh `except asyncio.CancelledError` trước khi `raise`
+    lại).
 
     Số chưa đổi từ lúc bắt đầu lệnh này (không ai ghi xen giữa) → gỡ khoá khỏi
-    `_dirty_keys` nếu ghi thành công, thêm vào nếu lỗi. Số đã đổi (một lệnh
-    khác đã ghi xen giữa, có thể TỚI Redis trước hoặc sau lệnh này) → luôn
-    thêm khoá vào `_dirty_keys` và tăng số thêm một, bất kể lệnh này thành
-    công hay không — dữ liệu Redis hiện tại không còn đáng tin."""
+    `_dirty_keys` nếu ghi thành công VÀ ĐƯỢC XÁC NHẬN, thêm vào (đã có sẵn từ
+    `_begin_write`) nếu không. Số đã đổi (một lệnh khác đã ghi xen giữa, có
+    thể TỚI Redis trước hoặc sau lệnh này) → luôn thêm khoá vào `_dirty_keys`
+    và tăng số thêm một, bất kể lệnh này thành công/lỗi/bị cancel — dữ liệu
+    Redis hiện tại không còn đáng tin, và một lệnh khác đang coi số MỚI này là
+    "lúc tôi bắt đầu" cũng phải thấy lệch để tự dirty theo."""
     if _key_version.get(key, 0) == version_at_start:
         if succeeded:
             _dirty_keys.discard(key)
@@ -223,9 +240,12 @@ async def cache_get_or_load(
         # KHÔNG ghi đè Redis, và không gỡ dấu dirty của khoá.
         return value
 
-    version = _next_version(key)
+    version = _begin_write(key)
     try:
         await client.set(key, encode(value), ex=ttl_s)
+    except asyncio.CancelledError:
+        _finish_write(key, version, succeeded=False)
+        raise
     except Exception as exc:
         logger.warning(
             "shop_cache_set_failed", key=key, error_type=type(exc).__name__
@@ -246,14 +266,20 @@ async def cache_set(key: str, value: Any, ttl_s: int, *, encode: Callable[[Any],
 
     Đang nghỉ (`_readable_client()` trả `None`) → chỉ thêm khoá vào
     `_dirty_keys`, không gọi Redis, trả `False`. Lỗi → thêm khoá và `False`.
-    Thành công → gỡ khoá (nếu có) và `True`. Mongo vẫn luôn là nguồn đúng."""
-    version = _next_version(key)
+    Thành công VÀ ĐƯỢC XÁC NHẬN → gỡ khoá (nếu có) và `True`. Bị cancel giữa
+    chừng (lượt chat bị huỷ) → vẫn để lại dirty (xem `_begin_write`), ném lại
+    `CancelledError`, KHÔNG tính là Redis hỏng (không gọi `_mark_failure`).
+    Mongo vẫn luôn là nguồn đúng."""
+    version = _begin_write(key)
     client = _readable_client()
     if client is None:
         _finish_write(key, version, succeeded=False)
         return False
     try:
         await client.set(key, encode(value), ex=ttl_s)
+    except asyncio.CancelledError:
+        _finish_write(key, version, succeeded=False)
+        raise
     except Exception as exc:
         logger.warning(
             "shop_cache_set_through_failed", key=key, error_type=type(exc).__name__
@@ -272,14 +298,18 @@ async def cache_delete(key: str) -> None:
 
     Đang nghỉ/lỗi → thêm khoá vào `_dirty_keys` thay vì no-op im lặng, để lần
     đọc kế bỏ qua Redis và lấy lại đúng dữ liệu từ Mongo. Mongo vẫn là nguồn
-    đúng ngay cả khi lệnh xoá này không chạm được Redis."""
-    version = _next_version(key)
+    đúng ngay cả khi lệnh xoá này không chạm được Redis. Bị cancel giữa chừng
+    cũng để lại dirty, không tính là Redis hỏng, và ném lại `CancelledError`."""
+    version = _begin_write(key)
     client = _readable_client()
     if client is None:
         _finish_write(key, version, succeeded=False)
         return
     try:
         await client.delete(key)
+    except asyncio.CancelledError:
+        _finish_write(key, version, succeeded=False)
+        raise
     except Exception as exc:
         logger.warning(
             "shop_cache_delete_failed", key=key, error_type=type(exc).__name__

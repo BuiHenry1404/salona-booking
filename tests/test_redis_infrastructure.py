@@ -53,6 +53,24 @@ class _GatedSetRedis(FakeAsyncRedis):
         self._gate.set()
 
 
+class _HangingRedis(FakeAsyncRedis):
+    """`get`/`set`/`delete` treo VÔ THỜI HẠN sau khi báo đã bắt đầu — chỉ
+    thoát được bằng cách cancel task đang gọi, để test cancel đúng chỗ đang
+    `await` lệnh Redis (không phải trước hay sau nó)."""
+
+    def __init__(self):
+        super().__init__()
+        self.started = asyncio.Event()
+
+    async def set(self, key, value, ex=None):
+        self.started.set()
+        await asyncio.Event().wait()
+
+    async def delete(self, key):
+        self.started.set()
+        await asyncio.Event().wait()
+
+
 @pytest.fixture(autouse=True)
 def _reset_redis_module():
     redis_module.reset_redis_for_tests()
@@ -506,3 +524,183 @@ async def test_restart_after_outage_does_not_revive_old_value(fake_redis):
 
     assert value == "new-hours"
     assert fake_redis.store["shop:hours:db"] == "new-hours"
+
+
+async def test_single_transient_write_failure_while_healthy_is_recovered(fake_redis):
+    """Redis khoẻ mạnh (chưa nghỉ), MỘT lần ghi lỗi thoáng qua — không đủ 3
+    lỗi liên tiếp nên không vào cooldown, nhưng khoá vẫn phải dirty để lần đọc
+    kế lấy đúng giá trị mới, không phải bản cũ còn nằm trong Redis."""
+    await redis_module.cache_set("k", "old-value", 60, encode=lambda v: v)
+
+    fake_redis.fail = True
+    ok = await redis_module.cache_set("k", "new-value", 60, encode=lambda v: v)
+    fake_redis.fail = False
+
+    assert ok is False
+    assert redis_module._readable_client() is not None  # vẫn khoẻ, chưa nghỉ
+
+    async def loader():
+        return "new-value"
+
+    value = await redis_module.cache_get_or_load(
+        "k", 60, loader, encode=lambda v: v, decode=lambda v: v
+    )
+
+    assert value == "new-value"
+    assert fake_redis.store["k"] == "new-value"
+
+
+async def test_two_overlapping_cache_set_calls_resolve_to_the_latest_value(monkeypatch):
+    """Hai `cache_set` chồng nhau (không qua lần đọc nào) — lệnh TỚI SAU
+    (`value-b`) xong trước, lệnh TỚI TRƯỚC (`value-a`) hoàn tất SAU nó phải bị
+    phát hiện và đánh dấu dirty, dù bản thân nó không lỗi."""
+    client = _GatedSetRedis()
+    monkeypatch.setattr(redis_module, "get_redis", lambda: client)
+
+    task_a = asyncio.create_task(
+        redis_module.cache_set("k", "value-a", 60, encode=lambda v: v)
+    )
+    await client.first_set_started.wait()
+
+    ok_b = await redis_module.cache_set("k", "value-b", 60, encode=lambda v: v)
+    assert ok_b is True
+
+    client.release_first_set()
+    ok_a = await task_a
+    assert ok_a is True  # không ném lỗi, nhưng tới sau nên không được tin
+
+    async def loader():
+        return "value-b"
+
+    value = await redis_module.cache_get_or_load(
+        "k", 60, loader, encode=lambda v: v, decode=lambda v: v
+    )
+
+    assert value == "value-b"
+    assert client.store["k"] == "value-b"
+
+
+async def test_cancelled_cache_set_leaves_key_dirty(monkeypatch):
+    """Khoá sạch, Redis đang giữ giá trị CŨ. `cache_set` ghi giá trị MỚI bị
+    cancel giữa chừng (đúng lúc đang `await client.set(...)`) — lệnh không bao
+    giờ hoàn tất, nhưng khoá phải dirty ngay LẬP TỨC (đánh dấu cùng lúc tăng
+    số, TRƯỚC await đầu tiên) để không ai tin bản cũ còn trong Redis tới hết
+    TTL của nó."""
+    client = _HangingRedis()
+    client.store["k"] = "old-value"
+    monkeypatch.setattr(redis_module, "get_redis", lambda: client)
+
+    task = asyncio.create_task(
+        redis_module.cache_set("k", "new-value", 60, encode=lambda v: v)
+    )
+    await client.started.wait()
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    assert client.store["k"] == "old-value"  # lệnh set không bao giờ hoàn tất
+
+    # Redis "sống lại" bình thường (client khác, không còn treo) — chỉ khoá
+    # dirty mới quyết định có tin bản cũ hay không.
+    healthy_client = FakeAsyncRedis()
+    healthy_client.store["k"] = "old-value"
+    monkeypatch.setattr(redis_module, "get_redis", lambda: healthy_client)
+
+    async def loader():
+        return "mongo-new-value"
+
+    value = await redis_module.cache_get_or_load(
+        "k", 60, loader, encode=lambda v: v, decode=lambda v: v
+    )
+
+    assert value == "mongo-new-value"
+    assert healthy_client.store["k"] == "mongo-new-value"
+
+
+async def test_cancelled_cache_delete_leaves_key_dirty(monkeypatch):
+    client = _HangingRedis()
+    client.store["k"] = "old-value"
+    monkeypatch.setattr(redis_module, "get_redis", lambda: client)
+
+    task = asyncio.create_task(redis_module.cache_delete("k"))
+    await client.started.wait()
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    assert client.store["k"] == "old-value"  # lệnh delete không bao giờ hoàn tất
+
+    healthy_client = FakeAsyncRedis()
+    healthy_client.store["k"] = "old-value"
+    monkeypatch.setattr(redis_module, "get_redis", lambda: healthy_client)
+
+    async def loader():
+        return "mongo-new-value"
+
+    value = await redis_module.cache_get_or_load(
+        "k", 60, loader, encode=lambda v: v, decode=lambda v: v
+    )
+
+    assert value == "mongo-new-value"
+    assert healthy_client.store["k"] == "mongo-new-value"
+
+
+async def test_reader_set_cancelled_while_a_write_lands_marks_dirty(monkeypatch):
+    """Lệnh `set` của MỘT LẦN ĐỌC (write-through trong `cache_get_or_load`) bị
+    cancel giữa chừng trong khi một `cache_set` khác chạy xong — lần đọc kế
+    phải ra giá trị MỚI của `cache_set`, không bị hồi sinh bởi lệnh đã bị
+    cancel."""
+    client = _HangingRedis()
+    monkeypatch.setattr(redis_module, "get_redis", lambda: client)
+
+    async def loader():
+        return "old-value"
+
+    read_task = asyncio.create_task(
+        redis_module.cache_get_or_load("k", 60, loader, encode=lambda v: v, decode=lambda v: v)
+    )
+    await client.started.wait()
+
+    # Một cache_set khác chạy xong trong lúc lệnh set của lần đọc còn treo —
+    # dùng client KHÁC (không treo) để nó thực sự hoàn tất.
+    writer_client = FakeAsyncRedis()
+    writer_client.store.update(client.store)
+    monkeypatch.setattr(redis_module, "get_redis", lambda: writer_client)
+    ok = await redis_module.cache_set("k", "new-value", 60, encode=lambda v: v)
+    assert ok is True
+
+    read_task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await read_task
+
+    async def loader2():
+        return "new-value"
+
+    value = await redis_module.cache_get_or_load(
+        "k", 60, loader2, encode=lambda v: v, decode=lambda v: v
+    )
+
+    assert value == "new-value"
+    assert writer_client.store["k"] == "new-value"
+
+
+async def test_cancellation_does_not_start_cooldown(monkeypatch):
+    clock = _FakeClock()
+    monkeypatch.setattr(redis_module, "_now", clock)
+    client = _HangingRedis()
+    monkeypatch.setattr(redis_module, "get_redis", lambda: client)
+
+    for _ in range(5):
+        task = asyncio.create_task(
+            redis_module.cache_set("k", "v", 60, encode=lambda v: v)
+        )
+        await client.started.wait()
+        client.started = asyncio.Event()
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        clock.advance(1)
+
+    # 5 lần cancel liên tiếp, đáng lẽ đủ "lỗi" để nghỉ nếu bị tính nhầm — vẫn
+    # phải dùng được Redis ngay (không nghỉ).
+    assert redis_module._readable_client() is not None
