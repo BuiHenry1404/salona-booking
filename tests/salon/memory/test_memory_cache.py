@@ -10,11 +10,14 @@ from __future__ import annotations
 import asyncio
 import uuid
 from types import SimpleNamespace
-from typing import Any
+from typing import Annotated, Any, TypedDict
 
 import pytest
+import structlog.testing
 from langchain.agents.middleware import ModelRequest
 from langchain_core.messages import AIMessage, HumanMessage
+from langgraph.graph import END, START, StateGraph
+from langgraph.graph.message import add_messages
 from langgraph.store.base import BaseStore
 from langgraph.store.memory import InMemoryStore
 
@@ -23,6 +26,7 @@ from app.agents.salon.memory.long_term import (
     MEMORY_CACHE_TTL_SECONDS,
     MEMORY_NAMESPACE,
     CustomerMemory,
+    consolidate_memory,
     memory_cache_key,
     read_memory,
     read_memory_cached,
@@ -32,9 +36,29 @@ from app.agents.salon.orchestrator.state import SalonContext
 from app.agents.salon.shared.context import SnapshotHolder
 from app.core.clock import now_utc
 from app.core.config import settings
+from app.models.user import User
+from tests.fakes import scripted
 from tests.salon.subagents import a_user, default_hours
 
 THREAD_ID = "thread-memory-cache"
+
+
+def _user(phone: str) -> User:
+    return User(phone=phone, hashed_password="x", full_name="Nguyễn Thị Lan")
+
+
+class _S(TypedDict):
+    messages: Annotated[list, add_messages]
+
+
+async def _seed_thread(memory_checkpointer, thread_id: str, messages: list) -> None:
+    """Dựng checkpoint đơn giản cho `thread_id` (như `tests/salon/memory/test_long_term.py`)."""
+    graph = StateGraph(_S)
+    graph.add_node("n", lambda s: {})
+    graph.add_edge(START, "n")
+    graph.add_edge("n", END)
+    compiled = graph.compile(checkpointer=memory_checkpointer)
+    await compiled.ainvoke({"messages": messages}, {"configurable": {"thread_id": thread_id}})
 
 
 class _CountingStore:
@@ -150,32 +174,43 @@ async def test_customers_never_share_memory(fake_redis):
         assert b.preferences == ["thích nhuộm tóc"]
 
 
-async def test_consolidation_replaces_the_cached_memory(fake_redis):
-    inner = InMemoryStore()
-    user_id = f"khach-{uuid.uuid4().hex}"
+async def test_consolidation_replaces_the_cached_memory(test_db, memory_checkpointer, fake_redis, monkeypatch):
+    """Lái qua `consolidate_memory` thật (checkpoint gieo sẵn + model giả),
+    không gọi thẳng `_write_and_refresh` — đúng con đường sản xuất dùng."""
+    user = _user("0901234580")
+    user_id = str(user.id)
     namespace = (MEMORY_NAMESPACE, user_id)
-    await inner.aput(namespace, "preferences", {"data": ["cũ"], "updated_at": "2026-01-01T00:00:00+00:00"})
-    await inner.aput(namespace, "last_visit", {
+    store = InMemoryStore()
+    await store.aput(namespace, "preferences", {"data": ["cũ"], "updated_at": "2026-01-01T00:00:00+00:00"})
+    await store.aput(namespace, "last_visit", {
         "data": {"day": "2026-01-01", "lines": ["lần trước cắt tóc"]},
         "updated_at": "2026-01-01T00:00:00+00:00",
     })
-    warmed = await read_memory_cached(inner, user_id)
+    warmed = await read_memory_cached(store, user_id)
     assert warmed.preferences == ["cũ"]
 
-    await long_term_module._write_and_refresh(
-        inner, user_id, namespace,
-        CustomerMemory(preferences=["mới"], last_visit=None), now_utc(),
-    )
+    thread_id = f"thread-{uuid.uuid4().hex}"
+    await _seed_thread(memory_checkpointer, thread_id, [
+        HumanMessage("chị đổi ý, giờ thích món khác"),
+        AIMessage("Dạ, anh chị muốn đặt lúc mấy giờ ạ?"),
+    ])
+    model = scripted([CustomerMemory(preferences=["mới"], last_visit=None)], tags=("memory",))
+    monkeypatch.setattr(long_term_module, "build_chat_model", lambda **kwargs: model)
 
-    again = await read_memory_cached(inner, user_id)
+    ok = await consolidate_memory(
+        test_db, store, user, previous_thread_id=thread_id, now=now_utc(),
+    )
+    assert ok is True
+
+    again = await read_memory_cached(store, user_id)
     assert again.preferences == ["mới"]
     assert again.last_visit is not None and again.last_visit.lines == ["lần trước cắt tóc"]
 
 
-async def test_partial_consolidation_drops_old_cache(fake_redis):
+async def test_partial_consolidation_drops_old_cache(test_db, memory_checkpointer, fake_redis, monkeypatch):
+    user = _user("0901234581")
+    user_id = str(user.id)
     inner = InMemoryStore()
-    user_id = f"khach-{uuid.uuid4().hex}"
-    namespace = (MEMORY_NAMESPACE, user_id)
     await read_memory_cached(inner, user_id)  # warm an empty entry
 
     class _FailOnSecondPut:
@@ -193,10 +228,18 @@ async def test_partial_consolidation_drops_old_cache(fake_redis):
             return await self._inner.aput(namespace, key, value, **kwargs)
 
     flaky = _FailOnSecondPut(inner)
-    with pytest.raises(RuntimeError):
-        await long_term_module._write_and_refresh(
-            flaky, user_id, namespace, CustomerMemory(preferences=["mới"], notes=["ghi chú"]), now_utc(),
-        )
+    thread_id = f"thread-{uuid.uuid4().hex}"
+    await _seed_thread(memory_checkpointer, thread_id, [
+        HumanMessage("chị muốn làm nail"),
+        AIMessage("Dạ, anh chị muốn ngày nào ạ?"),
+    ])
+    model = scripted([CustomerMemory(preferences=["mới"], notes=["ghi chú"])], tags=("memory",))
+    monkeypatch.setattr(long_term_module, "build_chat_model", lambda **kwargs: model)
+
+    ok = await consolidate_memory(
+        test_db, flaky, user, previous_thread_id=thread_id, now=now_utc(),
+    )
+    assert ok is False
 
     actual = await read_memory(inner, user_id)
     cached = await read_memory_cached(inner, user_id)
@@ -204,28 +247,94 @@ async def test_partial_consolidation_drops_old_cache(fake_redis):
     assert cached.notes == actual.notes
 
 
-async def test_timeout_during_write_still_caches_the_final_memory(fake_redis):
+async def test_timeout_during_write_still_caches_the_final_memory(
+        test_db, memory_checkpointer, fake_redis, monkeypatch):
+    """Huỷ `consolidate_memory` ĐÚNG lúc `aput` đứng chờ `gate`, thả `gate`,
+    chờ `_INFLIGHT` rỗng, rồi so bản nhớ Ở CACHE với bản MỚI mong đợi — so
+    cache với store thôi không đủ (thiếu `asyncio.shield` thì cả hai vẫn giữ
+    bản CŨ, test vẫn qua nếu chỉ so sánh hai thứ đó với nhau)."""
+    user = _user("0901234582")
+    user_id = str(user.id)
     inner = InMemoryStore()
-    user_id = f"khach-{uuid.uuid4().hex}"
-    namespace = (MEMORY_NAMESPACE, user_id)
     gate = asyncio.Event()
     stalling = _StallingPutStore(inner, gate)
 
-    task = asyncio.ensure_future(long_term_module._write_and_refresh(
-        stalling, user_id, namespace, CustomerMemory(preferences=["mới"]), now_utc(),
+    thread_id = f"thread-{uuid.uuid4().hex}"
+    await _seed_thread(memory_checkpointer, thread_id, [
+        HumanMessage("chị muốn làm nail"),
+        AIMessage("Dạ, anh chị muốn ngày nào ạ?"),
+    ])
+    model = scripted([CustomerMemory(preferences=["mới"])], tags=("memory",))
+    monkeypatch.setattr(long_term_module, "build_chat_model", lambda **kwargs: model)
+
+    task = asyncio.ensure_future(consolidate_memory(
+        test_db, stalling, user, previous_thread_id=thread_id, now=now_utc(),
     ))
-    outer = asyncio.ensure_future(asyncio.shield(task))
     await asyncio.sleep(0.05)
-    outer.cancel()
+    task.cancel()
     with pytest.raises(asyncio.CancelledError):
-        await outer
+        await task
 
     gate.set()
-    await task
+    await asyncio.wait(long_term_module._INFLIGHT, timeout=3)
 
-    final = await read_memory(inner, user_id)
     cached = await read_memory_cached(inner, user_id)
-    assert cached.preferences == final.preferences == ["mới"]
+    assert cached.preferences == ["mới"]
+
+
+async def test_logs_consolidate_failed_when_caller_is_cancelled_and_write_then_fails(
+        test_db, memory_checkpointer, fake_redis, monkeypatch):
+    """Huỷ `consolidate_memory` giữa lúc ghi, RỒI task nền lỗi (không phải
+    xong việc) — không còn ai `await` lại nó để bắt lỗi (caller đã bỏ cuộc).
+    `asyncio` tự in "Task exception was never retrieved"; mình phải tự log
+    `memory_consolidate_failed` ĐÚNG MỘT LẦN (không trùng với log của
+    `consolidate_memory`, vì caller không còn chạy tới `except` của nó nữa)."""
+    user = _user("0901234584")
+    user_id = str(user.id)
+    inner = InMemoryStore()
+    gate = asyncio.Event()
+
+    class _StallThenFailPutStore:
+        def __init__(self, inner: BaseStore, gate: asyncio.Event) -> None:
+            self._inner = inner
+            self._gate = gate
+            self._puts = 0
+
+        async def aget(self, namespace, key, **kwargs):
+            return await self._inner.aget(namespace, key, **kwargs)
+
+        async def aput(self, namespace, key, value, **kwargs):
+            self._puts += 1
+            if self._puts == 1:
+                await self._gate.wait()
+                raise RuntimeError("mongo lỗi sau khi caller đã bỏ cuộc")
+            return await self._inner.aput(namespace, key, value, **kwargs)
+
+    failing = _StallThenFailPutStore(inner, gate)
+    thread_id = f"thread-{uuid.uuid4().hex}"
+    await _seed_thread(memory_checkpointer, thread_id, [
+        HumanMessage("chị muốn làm nail"),
+        AIMessage("Dạ, anh chị muốn ngày nào ạ?"),
+    ])
+    model = scripted([CustomerMemory(preferences=["mới"])], tags=("memory",))
+    monkeypatch.setattr(long_term_module, "build_chat_model", lambda **kwargs: model)
+
+    with structlog.testing.capture_logs() as logs:
+        task = asyncio.ensure_future(consolidate_memory(
+            test_db, failing, user, previous_thread_id=thread_id, now=now_utc(),
+        ))
+        await asyncio.sleep(0.05)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+        gate.set()
+        await asyncio.wait(long_term_module._INFLIGHT, timeout=3)
+
+    failures = [e for e in logs if e["event"] == "memory_consolidate_failed"]
+    assert len(failures) == 1
+    assert failures[0]["extra"]["user_id"] == user_id
+    assert failures[0]["extra"]["error_type"] == "RuntimeError"
 
 
 async def test_reading_memory_does_not_write_mongo(test_db):
@@ -287,7 +396,7 @@ async def _run_model_call(mw, ctx, messages) -> Any:
     return await mw.awrap_model_call(req, _capture)
 
 
-async def test_context_middleware_reads_memory_once_per_turn_even_without_redis(test_db, monkeypatch, fake_redis):
+async def test_context_middleware_reads_memory_once_per_turn_even_without_redis(test_db, monkeypatch):
     monkeypatch.setattr(settings, "redis_url", None)
     user = await a_user(test_db)
     user_id = str(user.id)
@@ -328,7 +437,7 @@ async def test_context_middleware_reads_memory_once_per_turn_with_redis(test_db,
     assert fake_redis.get_calls.count(key) == 1
 
 
-async def test_context_middleware_does_not_cache_failed_memory_read_in_turn(test_db, monkeypatch, fake_redis):
+async def test_context_middleware_does_not_cache_failed_memory_read_in_turn(test_db, monkeypatch):
     monkeypatch.setattr(settings, "redis_url", None)
     user = await a_user(test_db)
     user_id = str(user.id)
