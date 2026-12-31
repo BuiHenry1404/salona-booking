@@ -13,10 +13,10 @@ from app.services.service_catalog import ServiceCatalogService, services_cache_k
 pytestmark = pytest.mark.asyncio
 
 
-def gel(price=150000):
+def gel(price=150000, active=True):
     return Service(
         category="nail", name="Sơn gel", price_min=price, price_max=price,
-        duration_minutes=60,
+        duration_minutes=60, active=active,
     )
 
 
@@ -267,8 +267,7 @@ async def test_get_service_hides_inactive(test_db, catalog, fake_redis, ids):
     tools = {t.name: t for t in await make_service_tools(ctx)}
     get_service = tools["get_service"]
 
-    await catalog.repo.update(ids["Sơn gel"], {"active": False})
-    await catalog.refresh_cache()
+    await catalog.upsert_many([gel(active=False)], overwrite=True)
 
     out = json.loads(await get_service.ainvoke({"service_id": ids["Sơn gel"]}))
     assert out == {"error": "service_not_found"}
