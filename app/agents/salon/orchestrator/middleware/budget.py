@@ -2,7 +2,8 @@
 
 `BudgetMiddleware.awrap_model_call` đếm MỖI lời gọi model thật (kể cả lần thử
 lại — nó nằm trong cùng, dưới `ModelRetryMiddleware`) vào khoá
-`llm:user:{id}`, cửa sổ 1 giờ, trần `orch_llm_calls_per_user_per_hour`. Đã
+`llm:user:{id}`, cửa sổ 1 giờ, trần `orch_llm_calls_per_user_per_hour`. Đếm
+bằng lệnh cộng số của Redis khi có; mất Redis thì đếm bằng MongoDB như cũ. Đã
 chạm trần → `LlmBudgetExceeded`, KHÔNG gọi model; `run_turn` bắt lỗi và trả
 câu mẫu code.
 

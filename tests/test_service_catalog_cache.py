@@ -237,3 +237,19 @@ async def test_lookup_survives_a_failing_catalogue_load(catalog, fake_redis, ids
 
     looked = await catalog.lookup_by_ids([ids["Sơn gel"]])
     assert looked[ids["Sơn gel"]].name == "Sơn gel"
+
+
+async def test_refresh_cache_returns_false_without_redis_url(test_db):
+    """`_no_real_redis` (autouse) đã đặt `settings.redis_url = None` — đúng
+    tình huống `seed_services.py` chạy từ máy host, không tới được Redis
+    trong mạng compose."""
+    assert await ServiceCatalogService(test_db).refresh_cache() is False
+
+
+async def test_refresh_cache_returns_false_when_redis_down(test_db, fake_redis):
+    fake_redis.fail = True
+    assert await ServiceCatalogService(test_db).refresh_cache() is False
+
+
+async def test_refresh_cache_returns_true_when_redis_up(test_db, fake_redis):
+    assert await ServiceCatalogService(test_db).refresh_cache() is True

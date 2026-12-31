@@ -30,6 +30,19 @@ file Excel thật chủ dự án gửi sau) cho agent **Dịch vụ & giá** và
 `id`), chạy lại an toàn; dữ liệu sai (vd. `duration_minutes` không phải bội số
 15) thoát mã khác 0 và KHÔNG ghi gì.
 
+Chạy trong Docker (nạp lại khi đổi giá, dùng `--overwrite` để ghi đè):
+
+```bash
+docker compose exec app env PYTHONPATH=. python scripts/seed_services.py --overwrite
+```
+
+Chạy lệnh trên từ máy host (`.venv/bin/python scripts/seed_services.py`, không
+qua `docker compose exec`) không tới được Redis trong mạng compose, nên giá cũ
+còn hiển thị tối đa 10 phút dù Mongo đã có giá mới — `seed_services.py` tự gọi
+`refresh_cache()` và in cảnh báo ra `stderr` khi việc đó thất bại (`False`).
+Sửa giá thẳng trong MongoDB (không qua script) cũng gặp y vậy: luôn ưu tiên
+nạp lại bằng script ở trên.
+
 ## 3. Cấu hình
 
 **Cấu hình chỉ đọc từ `.env`.** Biến môi trường của shell bị bỏ qua hoàn toàn
@@ -460,6 +473,13 @@ tạo câu trả lời. Với timeout hay lỗi model, xem `orchestrator_timeout
 | `Transaction numbers are only allowed on a replica set member` | Container Mongo còn là standalone cũ — `docker compose up -d --wait mongo` |
 
 ## 10. Ghi chú deploy
+
+- **Giới hạn chấp nhận của cache Redis:** sửa tên/giá thẳng trong MongoDB
+  (không qua `seed_services.py`) thì mọi đường hiển thị (chat, thẻ đề xuất,
+  danh sách lịch, thông báo) có thể vẫn thấy bản cũ tối đa 10 phút; ghi lịch
+  thật luôn kiểm Mongo nên không đặt nhầm dịch vụ đã ngừng. Khách yêu cầu xoá
+  dữ liệu thì phải xoá thêm khoá Redis `memory:<tên database>:<user_id>` —
+  xoá ở Mongo không đủ, trí nhớ cũ còn hiển thị tới 30 phút.
 
 - **Refresh token gắn `token_version` (vá 1e):** refresh token giờ chết ngay
   khi mật khẩu của user đổi, kể cả token đã phát trước bản vá. Lần deploy
