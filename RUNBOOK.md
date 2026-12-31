@@ -27,21 +27,38 @@ PYTHONPATH=. .venv/bin/python scripts/seed_services.py
 `scripts/seed_services.py` nạp danh mục dịch vụ (collection `services`, mock —
 file Excel thật chủ dự án gửi sau) cho agent **Dịch vụ & giá** và cho
 `ProposalService` tính thời lượng lịch theo dịch vụ. Idempotent (upsert theo
-`id`), chạy lại an toàn; dữ liệu sai (vd. `duration_minutes` không phải bội số
-15) thoát mã khác 0 và KHÔNG ghi gì.
+`(category, name)`), chạy lại an toàn; dữ liệu sai (vd. `duration_minutes`
+không phải bội số 15) thoát mã khác 0 và KHÔNG ghi gì.
 
-Chạy trong Docker (nạp lại khi đổi giá, dùng `--overwrite` để ghi đè):
+**Muốn đổi giá, thời lượng hay alias của một dịch vụ: sửa
+`data/mock/services.json` trước, rồi chạy lệnh dưới với `--overwrite`.**
+`--overwrite` ghi đè **giá, thời lượng, alias và cả trạng thái `active`** từ
+file JSON lên MongoDB — nếu bạn vừa sửa thẳng trong MongoDB mà không sửa file
+JSON, lần chạy `--overwrite` kế tiếp sẽ **xoá mất chỗ sửa đó**, kể cả bật lại
+một dịch vụ vừa ngừng. Đổi **tên** dịch vụ qua script **không có tác dụng**:
+upsert khớp theo `(category, name)`, nên tên mới tạo ra một dịch vụ thứ hai,
+dịch vụ tên cũ vẫn còn và vẫn `active` — muốn đổi tên phải sửa thẳng trong
+MongoDB.
 
 ```bash
 docker compose exec app env PYTHONPATH=. python scripts/seed_services.py --overwrite
 ```
 
-Chạy lệnh trên từ máy host (`.venv/bin/python scripts/seed_services.py`, không
-qua `docker compose exec`) không tới được Redis trong mạng compose, nên giá cũ
-còn hiển thị tối đa 10 phút dù Mongo đã có giá mới — `seed_services.py` tự gọi
-`refresh_cache()` và in cảnh báo ra `stderr` khi việc đó thất bại (`False`).
-Sửa giá thẳng trong MongoDB (không qua script) cũng gặp y vậy: luôn ưu tiên
-nạp lại bằng script ở trên.
+Nếu bạn đã sửa thẳng trong MongoDB (tên dịch vụ, hoặc bất cứ gì ngoài
+giá/thời lượng/alias) thì chạy lệnh **không có** `--overwrite` — lệnh này chỉ
+chèn dịch vụ còn thiếu trong file JSON và làm mới bản nhớ Redis, không đụng
+tới dữ liệu đã sửa:
+
+```bash
+docker compose exec app env PYTHONPATH=. python scripts/seed_services.py
+```
+
+Chạy lệnh trên từ máy host (`PYTHONPATH=. .venv/bin/python scripts/seed_services.py`,
+không qua `docker compose exec`) không tới được Redis trong mạng compose, nên
+giá cũ còn hiển thị tối đa 10 phút dù Mongo đã có giá mới — `seed_services.py`
+tự gọi `refresh_cache()` và in cảnh báo ra `stderr` khi việc đó thất bại
+(`False`). Nếu bản thân app cũng đang chạy trên host mà không cấu hình
+`REDIS_URL` thì vốn không có cache nào để làm mới — cảnh báo đó bỏ qua được.
 
 ## 3. Cấu hình
 
@@ -108,9 +125,9 @@ docker compose up -d mongo
 - Trang test chat: http://localhost:8000/static/socketio_test.html
 
 Chạy cả trong Docker: `docker compose up -d`. Container đọc `.env` cộng thêm
-`.env.docker` (mount vào `/run/config/env.docker`) để đổi host Mongo. Khối
-`environment:` trong compose **không** có tác dụng — Settings không đọc biến môi
-trường.
+`.env.docker` (mount vào `/run/config/env.docker`) để đổi host Mongo và bật
+sẵn `REDIS_URL` trỏ vào service `redis` trong compose. Khối `environment:`
+trong compose **không** có tác dụng — Settings không đọc biến môi trường.
 
 **Production: đúng 1 worker.** Không `--workers`, không `gunicorn -w N`, không
 scale nhiều replica — bot Telegram (Plan 3) dùng long polling và Telegram chỉ cho
@@ -477,9 +494,16 @@ tạo câu trả lời. Với timeout hay lỗi model, xem `orchestrator_timeout
 - **Giới hạn chấp nhận của cache Redis:** sửa tên/giá thẳng trong MongoDB
   (không qua `seed_services.py`) thì mọi đường hiển thị (chat, thẻ đề xuất,
   danh sách lịch, thông báo) có thể vẫn thấy bản cũ tối đa 10 phút; ghi lịch
-  thật luôn kiểm Mongo nên không đặt nhầm dịch vụ đã ngừng. Khách yêu cầu xoá
-  dữ liệu thì phải xoá thêm khoá Redis `memory:<tên database>:<user_id>` —
-  xoá ở Mongo không đủ, trí nhớ cũ còn hiển thị tới 30 phút.
+  thật luôn kiểm Mongo nên không đặt nhầm dịch vụ đã ngừng.
+
+  Khách yêu cầu xoá dữ liệu: xoá ở MongoDB **trước**, rồi mới xoá khoá Redis:
+
+  ```bash
+  docker compose exec redis redis-cli DEL 'memory:<tên database>:<user_id>'
+  ```
+
+  Xoá Mongo trước để nếu lệnh xoá Redis thất bại giữa chừng, phần còn sai chỉ
+  là cache tự hết hạn sau tối đa 30 phút — không phải dữ liệu gốc sống sót.
 
 - **Refresh token gắn `token_version` (vá 1e):** refresh token giờ chết ngay
   khi mật khẩu của user đổi, kể cả token đã phát trước bản vá. Lần deploy
