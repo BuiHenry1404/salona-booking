@@ -18,6 +18,7 @@ from motor.motor_asyncio import AsyncIOMotorDatabase
 
 from app.agents.salon.memory.long_term import consolidate_memory
 from app.agents.salon.memory.store import get_store
+from app.agents.salon.orchestrator import graph as graph_module
 from app.agents.salon.orchestrator.agent import recursion_limit
 from app.agents.salon.orchestrator.graph import (  # noqa: F401
     build_salon_graph,
@@ -188,7 +189,10 @@ async def _open_gate(db: AsyncIOMotorDatabase, user: User, thread_id: str, day: 
         context = SalonContext(
             user_id, f"open-{thread_id}", thread_id, now, "", None, user=user, holder=holder,
         )
-        await graph.ainvoke({"prepare_only": True}, config, context=context)
+        await graph.ainvoke(
+            {"prepare_only": True}, config, context=context,
+            durability=graph_module.CHECKPOINT_DURABILITY,
+        )
         snapshot = await graph.aget_state(config)
     current, projection = await live_projections(db, user, thread_id, snapshot)
     if projection and projection["id"] == str(candidate.id):

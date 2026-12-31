@@ -2492,7 +2492,7 @@ def _synthetic_turn(raw_events: list[dict]):
     from types import SimpleNamespace
 
     class _FakeAgent:
-        async def astream_events(self, graph_input, config=None, context=None, version="v2"):
+        async def astream_events(self, graph_input, config=None, context=None, version="v2", **kwargs):
             for item in raw_events:
                 yield item
 

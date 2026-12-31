@@ -10,7 +10,7 @@ from langchain_core.runnables import RunnableConfig
 from langgraph.graph import END, START, StateGraph, add_messages
 from langgraph.graph.state import CompiledStateGraph
 from langgraph.runtime import Runtime
-from langgraph.types import interrupt
+from langgraph.types import Durability, interrupt
 from motor.motor_asyncio import AsyncIOMotorDatabase
 from typing_extensions import NotRequired, TypedDict
 
@@ -36,6 +36,10 @@ from app.models.service import canonical_service_id
 from app.models.user import User
 from app.services.proposal import ProposalService
 from app.services.service_catalog import ServiceCatalogService
+
+# Khi nào LangGraph ghi checkpoint. Mọi chỗ chạy SalonGraph truyền giá trị này;
+# đọc qua module (`graph_module.CHECKPOINT_DURABILITY`) để test thay được.
+CHECKPOINT_DURABILITY: Durability = "async"
 
 
 class GraphInput(TypedDict):

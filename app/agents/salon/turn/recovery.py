@@ -10,6 +10,7 @@ from langgraph.types import Command
 from motor.motor_asyncio import AsyncIOMotorDatabase
 
 from app.agents.salon.booking.queue import promote_next_requests
+from app.agents.salon.orchestrator import graph as graph_module
 from app.agents.salon.orchestrator.middleware.turn_start import broken_message_ids
 from app.agents.salon.orchestrator.middleware.turns import BUTTON_MARK, has_calls
 from app.agents.salon.orchestrator.state import SalonContext, SalonGraphState
@@ -126,7 +127,10 @@ async def recover_fallback(
     state["turn_id"] = turn.turn_id
     state["messages"] = messages
     await turn.agent.aupdate_state(turn.config, state, as_node="finalize_reply")
-    await turn.agent.ainvoke({"prepare_only": True}, turn.config, context=context)
+    await turn.agent.ainvoke(
+        {"prepare_only": True}, turn.config, context=context,
+        durability=graph_module.CHECKPOINT_DURABILITY,
+    )
     return TurnAnswer(text, "code", "limit" if limit else "fallback", facts)
 
 
@@ -188,7 +192,10 @@ async def resolve_gate_input(turn: TurnHandle, record: dict, context: SalonConte
             if recover:
                 expected = lost_gate
             if not prepared:
-                await turn.agent.ainvoke({"prepare_only": True}, turn.config, context=context)
+                await turn.agent.ainvoke(
+                    {"prepare_only": True}, turn.config, context=context,
+                    durability=graph_module.CHECKPOINT_DURABILITY,
+                )
                 snapshot = await turn.agent.aget_state(turn.config)
                 current = current_interrupt(snapshot)
             if current and current["value"]["proposal_id"] != target:
@@ -285,7 +292,10 @@ async def recover_checkpoint_answer(
             {"turn_id": turn.turn_id, "decision_status": "decided", "messages": messages},
             as_node="orchestrator",
         )
-        await turn.agent.ainvoke({"prepare_only": True}, turn.config, context=context)
+        await turn.agent.ainvoke(
+            {"prepare_only": True}, turn.config, context=context,
+            durability=graph_module.CHECKPOINT_DURABILITY,
+        )
     return TurnAnswer(reply, "code", "button" if turn.kind == "button" else "fallback")
 
 

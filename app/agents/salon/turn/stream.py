@@ -8,6 +8,7 @@ from collections.abc import AsyncIterator
 from langchain.agents.middleware.model_call_limit import ModelCallLimitExceededError
 from langchain.agents.middleware.tool_call_limit import ToolCallLimitExceededError
 
+from app.agents.salon.orchestrator import graph as graph_module
 from app.agents.salon.orchestrator.middleware.budget import LlmBudgetExceeded
 from app.agents.salon.orchestrator.state import SalonContext
 from app.agents.salon.turn.events import (
@@ -34,7 +35,10 @@ async def stream_graph_events(
     """Drive `turn.agent.astream_events` with a typed-turn timeout and emit streaming/tool events."""
     loop = asyncio.get_running_loop()
     deadline = loop.time() + settings.orch_orchestrate_timeout_seconds if turn.kind == "typed" else None
-    stream = turn.agent.astream_events(graph_input, config=turn.config, context=context, version="v2")
+    stream = turn.agent.astream_events(
+        graph_input, config=turn.config, context=context, version="v2",
+        durability=graph_module.CHECKPOINT_DURABILITY,
+    )
     emitted_tokens = False
     had_tool = False
     try:
