@@ -299,7 +299,7 @@ async def load_snapshot(
             ground_ids.extend(canonical_service_id(s) for s in (q.get("service_ids") or []))
 
     all_ids = sorted(set(upcoming_ids) | set(ground_ids))
-    found_catalog = await catalog.find_by_ids(all_ids) if all_ids else {}
+    found_catalog = await catalog.lookup_by_ids(all_ids) if all_ids else {}
     names_by_id = {sid: svc.name for sid, svc in found_catalog.items()}
     upcoming = [_appointment_view(appt, names_by_id) for appt in upcoming_appts]
 

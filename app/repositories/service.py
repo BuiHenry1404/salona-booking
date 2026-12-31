@@ -3,11 +3,15 @@ from typing import Optional
 
 from bson import ObjectId
 from motor.motor_asyncio import AsyncIOMotorDatabase
+from pydantic import ValidationError
 from pymongo import ReturnDocument
 
 from app.core.clock import now_utc
+from app.core.logging import get_logger
 from app.models.service import Service, ServiceCategory
 from app.repositories.base import BaseRepository
+
+logger = get_logger(__name__)
 
 
 class ServiceRepository(BaseRepository[Service]):
@@ -53,14 +57,37 @@ class ServiceRepository(BaseRepository[Service]):
         return await self.get_by_id(service_id)
 
     async def find_by_ids(self, ids: Sequence[str]) -> dict[str, Service]:
+        """Nghiêm ngặt: ném nếu một doc khớp không dựng được `Service` — kiểm
+        tra trước khi ghi lịch (`get_many`) cần biết ngay khi dữ liệu hỏng,
+        không được âm thầm bỏ qua."""
+        docs = await self._find_docs_by_ids(ids)
+        return {str(doc["_id"]): Service(**doc) for doc in docs}
+
+    async def find_valid_by_ids(self, ids: Sequence[str]) -> dict[str, Service]:
+        """Như `find_by_ids` nhưng bỏ qua (và log) dòng không dựng được
+        `Service` thay vì ném — dùng cho tra cứu chỉ để hiển thị
+        (`ServiceCatalogService.lookup_by_ids`), nơi một id hỏng không được
+        làm mất tên các id lành khác."""
+        docs = await self._find_docs_by_ids(ids)
+        return {str(s.id): s for s in self._rows_to_services(docs)}
+
+    async def _find_docs_by_ids(self, ids: Sequence[str]) -> list[dict]:
         valid_oids = [
             ObjectId(i) for i in ids if isinstance(i, str) and ObjectId.is_valid(i)
         ]
         if not valid_oids:
-            return {}
+            return []
         cursor = self.collection.find({"_id": {"$in": valid_oids}})
-        docs = await cursor.to_list(length=None)
-        return {str(doc["_id"]): Service(**doc) for doc in docs}
+        return await cursor.to_list(length=None)
+
+    def _rows_to_services(self, docs: list[dict]) -> list[Service]:
+        services = []
+        for doc in docs:
+            try:
+                services.append(Service(**doc))
+            except ValidationError as exc:
+                logger.warning("service_row_invalid", doc_id=str(doc.get("_id")), error=str(exc))
+        return services
 
     async def find_by_name(self, name: str) -> Optional[Service]:
         return await self.find_one({"name": name})
@@ -74,6 +101,16 @@ class ServiceRepository(BaseRepository[Service]):
         cursor = self.collection.find(query).sort([("category", 1), ("name", 1)])
         docs = await cursor.to_list(length=None)
         return [Service(**doc) for doc in docs]
+
+    async def find_all(self) -> list[Service]:
+        """Gồm cả dịch vụ đã ngừng (`active=False`) — nạp bản nhớ Redis.
+
+        Một dòng không dựng được `Service` (dữ liệu hỏng) bị bỏ qua và chỉ
+        log, không ném — thông báo cho chủ tiệm cũng đi qua đây nên một dòng
+        hỏng không được làm mất tên mọi dịch vụ khác."""
+        cursor = self.collection.find({}).sort([("category", 1), ("name", 1)])
+        docs = await cursor.to_list(length=None)
+        return self._rows_to_services(docs)
 
     async def upsert_many(
         self, services: Sequence[Service], *, overwrite: bool = False

@@ -449,7 +449,7 @@ async def service_names(
                 ids = [canonical_service_id(s) for s in appt.service_ids]
     if not ids:
         return []
-    found = await appts.catalog.find_by_ids(ids)
+    found = await appts.catalog.lookup_by_ids(ids)
     return [found[sid].name for sid in ids if sid in found]
 
 

@@ -1,3 +1,4 @@
+import json
 from collections.abc import Sequence
 from typing import Literal, Optional
 
@@ -5,7 +6,9 @@ from motor.motor_asyncio import AsyncIOMotorDatabase
 
 from app.core.config import settings
 from app.core.errors import UnknownServiceError
+from app.core.logging import get_logger
 from app.core.text import normalize_for_match, strip_diacritics
+from app.infrastructure.redis import cache_get_or_load, cache_set
 from app.models.service import Service, ServiceCategory, canonical_service_id
 from app.repositories.service import ServiceRepository
 
@@ -13,9 +16,22 @@ MatchType = Literal["full", "partial"]
 
 SERVICES_CACHE_TTL_SECONDS = 600
 
+logger = get_logger(__name__)
+
 
 def services_cache_key(db_name: str) -> str:
     return f"services:all:{db_name}"
+
+
+def _encode_services(services: list[Service]) -> str:
+    return json.dumps([s.model_dump(mode="json", by_alias=True) for s in services])
+
+
+def _decode_services(raw: str) -> list[Service]:
+    data = json.loads(raw)
+    if not isinstance(data, list):
+        raise ValueError("services cache phải là list")
+    return [Service(**row) for row in data]
 
 
 def _tokens(text: str) -> list[str]:
@@ -62,6 +78,48 @@ class ServiceCatalogService:
 
     def __init__(self, db: AsyncIOMotorDatabase):
         self.repo = ServiceRepository(db)
+        self._db_name = db.name
+
+    async def _load_all(self) -> list[Service]:
+        """Toàn bộ danh mục (gồm `active=False`) qua bản nhớ Redis 600s; nội
+        dung hỏng/không phải list khiến `cache_get_or_load` tự quay về Mongo."""
+        return await cache_get_or_load(
+            services_cache_key(self._db_name),
+            SERVICES_CACHE_TTL_SECONDS,
+            self.repo.find_all,
+            encode=_encode_services,
+            decode=_decode_services,
+        )
+
+    async def refresh_cache(self) -> bool:
+        """Đọc lại Mongo rồi ghi đè bản nhớ ngay — dùng ghi đè thay vì xoá để
+        không để một lần đọc dở dang đưa giá cũ trở lại."""
+        services = await self.repo.find_all()
+        return await cache_set(
+            services_cache_key(self._db_name), services, SERVICES_CACHE_TTL_SECONDS,
+            encode=_encode_services,
+        )
+
+    async def lookup_by_ids(self, ids: Sequence[str]) -> dict[str, Service]:
+        """Chỉ dùng để hiển thị/tra cứu — đọc qua bản nhớ, id thiếu khỏi bản
+        nhớ (hoặc cả bản nhớ lỗi) thì rơi về Mongo cho riêng các id đó, bằng
+        `find_valid_by_ids` (bỏ qua dòng hỏng) chứ không phải `find_by_ids`
+        nghiêm ngặt — một id hỏng không được làm mất tên các id lành khác."""
+        if not ids:
+            return {}
+        canonical_ids = [canonical_service_id(i) for i in ids]
+        try:
+            cached = await self._load_all()
+            by_id = {str(s.id): s for s in cached}
+        except Exception as exc:
+            logger.warning("service_lookup_cache_failed", error=str(exc), error_type=type(exc).__name__)
+            return await self.repo.find_valid_by_ids(canonical_ids)
+
+        missing = [i for i in canonical_ids if i not in by_id]
+        result = {i: by_id[i] for i in canonical_ids if i in by_id}
+        if missing:
+            result.update(await self.repo.find_valid_by_ids(missing))
+        return result
 
     async def get(self, service_id: str) -> Optional[Service]:
         """Đọc một dịch vụ kể cả đã ngừng (`active=False`)."""
@@ -96,7 +154,7 @@ class ServiceCatalogService:
     async def search_with_match(self, text: str) -> list[tuple[Service, MatchType]]:
         """Chỉ dịch vụ đang hoạt động; so khớp cụm từ liên tiếp theo ranh giới
         từ (0 regex), phân loại `full` (chứa trọn tên/alias) hay `partial`."""
-        services = await self.repo.find_active()
+        services = [s for s in await self._load_all() if s.active]
         matched: list[tuple[Service, MatchType]] = []
         for service in services:
             level = _match_level(text, [service.name, *service.aliases])
@@ -109,7 +167,10 @@ class ServiceCatalogService:
         return [service for service, _ in await self.search_with_match(text)]
 
     async def list(self, category: Optional[ServiceCategory] = None) -> list[Service]:
-        return await self.repo.find_active(category=category)
+        services = [s for s in await self._load_all() if s.active]
+        if category is not None:
+            services = [s for s in services if s.category == category]
+        return services
 
     async def duration_for(
         self, ids: Sequence[str], *, active_only: bool = True
@@ -131,4 +192,15 @@ class ServiceCatalogService:
     async def upsert_many(
         self, services: Sequence[Service], *, overwrite: bool = False
     ) -> dict[str, str]:
-        return await self.repo.upsert_many(services, overwrite=overwrite)
+        try:
+            return await self.repo.upsert_many(services, overwrite=overwrite)
+        finally:
+            # Dù `repo.upsert_many` ném lỗi giữa chừng, một phần dữ liệu có
+            # thể đã được ghi — vẫn phải làm mới; lỗi ở đây chỉ log cảnh báo,
+            # không được che lỗi gốc (xem `finally` + try/except bên trong).
+            try:
+                await self.refresh_cache()
+            except Exception as exc:
+                logger.warning(
+                    "service_cache_refresh_failed", error=str(exc), error_type=type(exc).__name__
+                )

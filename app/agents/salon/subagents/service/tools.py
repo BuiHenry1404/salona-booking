@@ -8,7 +8,7 @@ from langchain_core.tools import BaseTool, StructuredTool
 from pydantic import BaseModel, Field, create_model
 
 from app.agents.salon.subagents.dispatch import RunContext
-from app.models.service import Service, ServiceCategory
+from app.models.service import Service, ServiceCategory, canonical_service_id
 from app.services.service_catalog import ServiceCatalogService
 
 
@@ -40,8 +40,14 @@ async def make_service_tools(ctx: RunContext) -> list[BaseTool]:
         })
 
     async def get_service(service_id: str) -> str:
-        service = await catalog.get(service_id)
-        # Ngừng giữa lúc dựng enum và lúc gọi — coi như không có.
+        found = await catalog.lookup_by_ids([service_id])
+        service = found.get(canonical_service_id(service_id))
+        # Ngừng giữa lúc dựng enum và lúc gọi — coi như không có. `lookup_by_ids`
+        # đọc qua bản nhớ Redis (TTL 600s): nếu danh mục bị sửa ngoài
+        # `upsert_many` (vd. thẳng trong Mongo), chỗ này có thể trả trạng thái
+        # cũ tới 10 phút. Vô hại vì đây chỉ để hiển thị — lúc tạo đề xuất,
+        # `check_service_grounding` kiểm lại thẳng MongoDB nên dịch vụ vừa
+        # ngừng vẫn bị từ chối đúng lúc.
         if service is None or not service.active:
             return _dumps({"error": "service_not_found"})
         return _dumps({"service": _view(service)})

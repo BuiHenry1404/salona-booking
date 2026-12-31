@@ -41,8 +41,16 @@ async def main(overwrite: bool = False) -> None:
         await verify_service_schema_migrated(db)
         await ensure_indexes(db)
 
-        seeded = await ServiceCatalogService(db).upsert_many(services, overwrite=overwrite)
+        catalog = ServiceCatalogService(db)
+        seeded = await catalog.upsert_many(services, overwrite=overwrite)
         print(f"Đã nạp {len(seeded)} dịch vụ")
+
+        if not await catalog.refresh_cache():
+            print(
+                "CẢNH BÁO: không ghi được bản nhớ Redis — giá mới có thể còn "
+                "hiển thị bản cũ tối đa 10 phút (TTL cache)",
+                file=sys.stderr,
+            )
     finally:
         await conn.disconnect()
 
