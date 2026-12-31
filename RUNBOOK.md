@@ -35,19 +35,23 @@ không phải bội số 15) thoát mã khác 0 và KHÔNG ghi gì.
 `--overwrite` ghi đè **giá, thời lượng, alias và cả trạng thái `active`** từ
 file JSON lên MongoDB — nếu bạn vừa sửa thẳng trong MongoDB mà không sửa file
 JSON, lần chạy `--overwrite` kế tiếp sẽ **xoá mất chỗ sửa đó**, kể cả bật lại
-một dịch vụ vừa ngừng. Đổi **tên** dịch vụ qua script **không có tác dụng**:
-upsert khớp theo `(category, name)`, nên tên mới tạo ra một dịch vụ thứ hai,
-dịch vụ tên cũ vẫn còn và vẫn `active` — muốn đổi tên phải sửa thẳng trong
-MongoDB.
+một dịch vụ vừa ngừng.
+
+Đổi **tên** thì chỉ sửa file JSON là không đủ: upsert khớp theo `(category,
+name)`, nên tên mới tạo ra một dịch vụ thứ hai, dịch vụ tên cũ vẫn còn và vẫn
+`active`. Muốn đổi tên: sửa tên ở **cả hai nơi**, trong MongoDB và trong
+`data/mock/services.json`, rồi mới chạy script. Chỉ sửa trong MongoDB thì lần
+chạy script kế tiếp (có hay không có `--overwrite`) sẽ chèn lại dịch vụ tên cũ.
 
 ```bash
 docker compose exec app env PYTHONPATH=. python scripts/seed_services.py --overwrite
 ```
 
-Nếu bạn đã sửa thẳng trong MongoDB (tên dịch vụ, hoặc bất cứ gì ngoài
-giá/thời lượng/alias) thì chạy lệnh **không có** `--overwrite` — lệnh này chỉ
-chèn dịch vụ còn thiếu trong file JSON và làm mới bản nhớ Redis, không đụng
-tới dữ liệu đã sửa:
+Nếu bạn đã sửa thẳng trong MongoDB (giá, thời lượng, alias, `active`, hoặc tên
+đã đổi ở cả hai nơi như trên) thì chạy lệnh **không có** `--overwrite`. Lệnh
+này không sửa dịch vụ đã có, chỉ chèn dịch vụ có trong file JSON mà MongoDB
+chưa có, rồi làm mới bản nhớ Redis. Nhớ sửa file JSON cho khớp, nếu không lần
+chạy `--overwrite` sau sẽ ghi đè mất chỗ sửa:
 
 ```bash
 docker compose exec app env PYTHONPATH=. python scripts/seed_services.py
@@ -502,8 +506,9 @@ tạo câu trả lời. Với timeout hay lỗi model, xem `orchestrator_timeout
   docker compose exec redis redis-cli DEL 'memory:<tên database>:<user_id>'
   ```
 
-  Xoá Mongo trước để nếu lệnh xoá Redis thất bại giữa chừng, phần còn sai chỉ
-  là cache tự hết hạn sau tối đa 30 phút — không phải dữ liệu gốc sống sót.
+  Phải xoá cả khoá Redis vì bot còn dùng trí nhớ cũ trong đó tới 30 phút. Xoá
+  Mongo trước, vì nếu xoá Redis trước thì một lượt chat xen giữa sẽ đọc lại trí
+  nhớ cũ từ Mongo và nhớ thêm 30 phút nữa.
 
 - **Refresh token gắn `token_version` (vá 1e):** refresh token giờ chết ngay
   khi mật khẩu của user đổi, kể cả token đã phát trước bản vá. Lần deploy
