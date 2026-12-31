@@ -447,6 +447,50 @@ async def test_read_set_landing_after_a_write_marks_key_dirty(monkeypatch):
     assert client2.store["k3"] == "fresh-value-3"
 
 
+class _RecordingLogger:
+    """Double thay `redis_module.logger` — ghi lại mọi lời gọi `warning` để
+    test có thể soi chính xác những gì bị log, không phụ thuộc cách structlog
+    tự chọn ghi ra stdout (vốn giữ tham chiếu `sys.stdout` cũ, khiến `capsys`
+    không bắt được)."""
+
+    def __init__(self):
+        self.calls: list[tuple[str, dict]] = []
+
+    def warning(self, event, **kwargs):
+        self.calls.append((event, kwargs))
+
+
+async def test_decode_error_log_never_leaks_cached_content(monkeypatch):
+    # Một lỗi decode thật (vd. pydantic validate) thường kèm luôn GIÁ TRỊ ĐẦU
+    # VÀO trong message — mà giá trị cache ở đây có thể là trí nhớ khách
+    # (Task 4). Log không bao giờ được mang chuỗi này, dù dưới dạng `error=`.
+    secret = "Nguyen Thi Lan 0909999999 di ung mui huong lavender"
+
+    client = FakeAsyncRedis()
+    client.store["k"] = secret
+    monkeypatch.setattr(redis_module, "get_redis", lambda: client)
+
+    recorder = _RecordingLogger()
+    monkeypatch.setattr(redis_module, "logger", recorder)
+
+    def decode(raw):
+        # Mô phỏng lỗi pydantic — chuỗi lỗi chứa luôn input value.
+        raise ValueError(f"invalid literal for Memory(): {raw!r}")
+
+    async def loader():
+        return "mongo-value"
+
+    value = await redis_module.cache_get_or_load(
+        "k", 60, loader, encode=lambda v: v, decode=decode
+    )
+
+    assert value == "mongo-value"
+    assert recorder.calls  # có log cảnh báo decode lỗi
+    for event, kwargs in recorder.calls:
+        assert secret not in event
+        assert secret not in repr(kwargs)
+
+
 async def test_restart_after_outage_does_not_revive_old_value(fake_redis):
     fake_redis.store["shop:hours:db"] = "old-hours"
 

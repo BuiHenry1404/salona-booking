@@ -10,6 +10,12 @@ from app.core.logging import get_logger
 
 logger = get_logger(__name__)
 
+# Mọi `logger.warning` ở file này CHỈ ghi `error_type`, KHÔNG BAO GIỜ `str(exc)`:
+# lỗi decode có thể lặp lại nguyên giá trị đã đọc được (vd. pydantic nhét input
+# value vào message lỗi) — mà giá trị cache ở đây có thể là trí nhớ khách
+# (Task 4) hay giá dịch vụ; lỗi kết nối cũng có thể lặp lại URL Redis (có thể
+# kèm mật khẩu). Không chắc message có an toàn hay không thì chỉ ghi loại lỗi.
+
 _client: Optional["redis_asyncio.Redis"] = None
 _attempted = False
 
@@ -154,7 +160,7 @@ async def ping_redis() -> bool:
     try:
         await client.ping()
     except Exception as exc:
-        logger.warning("redis_ping_failed", error=str(exc), error_type=type(exc).__name__)
+        logger.warning("redis_ping_failed", error_type=type(exc).__name__)
         _start_cooldown()
         return False
     _mark_success()
@@ -189,7 +195,7 @@ async def cache_get_or_load(
             cached = await client.get(key)
         except Exception as exc:
             logger.warning(
-                "shop_cache_get_failed", key=key, error=str(exc), error_type=type(exc).__name__
+                "shop_cache_get_failed", key=key, error_type=type(exc).__name__
             )
             _mark_failure()
             client = None
@@ -202,7 +208,6 @@ async def cache_get_or_load(
                     logger.warning(
                         "shop_cache_decode_failed",
                         key=key,
-                        error=str(exc),
                         error_type=type(exc).__name__,
                     )
 
@@ -223,7 +228,7 @@ async def cache_get_or_load(
         await client.set(key, encode(value), ex=ttl_s)
     except Exception as exc:
         logger.warning(
-            "shop_cache_set_failed", key=key, error=str(exc), error_type=type(exc).__name__
+            "shop_cache_set_failed", key=key, error_type=type(exc).__name__
         )
         _mark_failure()
         _finish_write(key, version, succeeded=False)
@@ -251,7 +256,7 @@ async def cache_set(key: str, value: Any, ttl_s: int, *, encode: Callable[[Any],
         await client.set(key, encode(value), ex=ttl_s)
     except Exception as exc:
         logger.warning(
-            "shop_cache_set_through_failed", key=key, error=str(exc), error_type=type(exc).__name__
+            "shop_cache_set_through_failed", key=key, error_type=type(exc).__name__
         )
         _mark_failure()
         _finish_write(key, version, succeeded=False)
@@ -277,7 +282,7 @@ async def cache_delete(key: str) -> None:
         await client.delete(key)
     except Exception as exc:
         logger.warning(
-            "shop_cache_delete_failed", key=key, error=str(exc), error_type=type(exc).__name__
+            "shop_cache_delete_failed", key=key, error_type=type(exc).__name__
         )
         _mark_failure()
         _finish_write(key, version, succeeded=False)
