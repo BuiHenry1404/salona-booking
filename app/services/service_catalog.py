@@ -1,3 +1,4 @@
+import asyncio
 import json
 from collections.abc import Sequence
 from typing import Literal, Optional
@@ -195,11 +196,29 @@ class ServiceCatalogService:
         key = services_cache_key(self._db_name)
         try:
             result = await self.repo.upsert_many(services, overwrite=overwrite)
-        except BaseException:
-            # Mongo ở trạng thái không chắc (lỗi/bị cancel giữa chừng, có thể
-            # đã ghi một phần) — bỏ xác nhận khoá thay vì cố làm mới ngay, để
-            # lần đọc kế tự đọc lại Mongo (Task 3 review fix).
+        except asyncio.CancelledError:
+            # Bị huỷ giữa chừng (không phải lỗi thường) — Mongo có thể chưa
+            # kịp ghi gì cả, không có gì đáng để làm mới; chỉ bỏ xác nhận.
             distrust(key)
+            raise
+        except BaseException:
+            # Lỗi THƯỜNG giữa chừng — Mongo ở trạng thái không chắc, nhưng
+            # DÒNG ĐÃ GHI xong trước khi lỗi vẫn là sự thật mới. `distrust`
+            # chỉ đổi bộ nhớ của TIẾN TRÌNH NÀY — nếu đây là một script chạy
+            # riêng (`seed_services.py`), app đang chạy vẫn giữ token CŨ của
+            # chính nó và không hề biết gì về việc này (Task 3 review round
+            # 2, finding 1). Gọi `refresh_cache()` ở đây GHI ĐÈ Redis bằng
+            # token của TIẾN TRÌNH NÀY — bất kỳ tiến trình nào khác đọc khoá
+            # này sau đó sẽ thấy token lạ, coi là cache miss, và tự đọc lại
+            # Mongo — nhờ vậy dòng vừa ghi hiện ra ngay cả ở tiến trình khác,
+            # không phải đợi hết TTL.
+            distrust(key)
+            try:
+                await self.refresh_cache()
+            except Exception as exc:
+                logger.warning(
+                    "service_cache_refresh_failed", error_type=type(exc).__name__
+                )
             raise
         try:
             await self.refresh_cache()
