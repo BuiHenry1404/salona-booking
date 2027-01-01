@@ -1,5 +1,6 @@
-"""Optional Redis cache for shop hours, status and the service catalog. MongoDB
-supplies cache misses and is always the source of truth.
+"""Optional Redis cache for the service catalog, shop hours and status,
+customer memory, and the AI-call counter. MongoDB supplies cache misses and
+is always the source of truth.
 
 Single-worker assumption: `_confirmed`/`_key_version` live in this process's
 RAM. Two processes sharing one Redis never see each other's tokens, so each
@@ -11,9 +12,10 @@ token — which DOES get confirmed (nothing else bumped this process's version
 while it waited) and DOES land in Redis, overwriting the newer value. That
 stale, self-confirmed value is then served for up to the key's TTL, not just
 until the next read; no general cross-process fix exists for this race,
-because the app runs one worker (AGENTS.md) and a second writer (a seed
-script, e.g. `scripts/seed_services.py`) is the deliberate, accepted
-exception.
+because the app runs one worker (see RUNBOOK.md, section 4) and a second
+writer (a seed script, e.g. `scripts/seed_services.py`) is the deliberate,
+accepted exception: it writes under its own process token, so the running
+app's next read of that key is an ordinary miss, reloaded from Mongo.
 
 A separate, already-settled case: `ServiceCatalogService.upsert_many` forces
 an extra `refresh_cache()` call after a partial failure from another process

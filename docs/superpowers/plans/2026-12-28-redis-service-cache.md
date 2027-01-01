@@ -208,6 +208,11 @@ Giữ nguyên, **không** chuyển: `booking/grounding.py::check_service_groundi
 
 ### Task 3: Redis hỏng giữa chừng không làm chậm, không để lại dữ liệu cũ
 
+> Đã sửa lúc triển khai: `_dirty_keys` và `mark_keys_dirty` mô tả dưới đây được
+> thay bằng token theo tiến trình + số phiên bản của khoá (`cache_refresh` và
+> `distrust`, xem `app/infrastructure/redis.py`); `cache_set` và `cache_delete`
+> đã bị bỏ. Code mẫu trong mục này giữ nguyên để thấy ý tưởng ban đầu.
+
 Mỗi lần gọi một Redis bị treo tốn tới 1 giây (`_SOCKET_TIMEOUT`). Sau plan này một lượt đặt lịch gọi Redis hơn 20 lần, trong khi cả lượt có trần 60 giây.
 
 **Files:**
@@ -365,9 +370,8 @@ PY
 
 ## Giới hạn chấp nhận
 
-- Giá và dịch vụ được sửa bằng script ở tiến trình khác, nên `_dirty_keys` và `_key_version` của app không thấy. Redis đứt mạng, hoặc app đang đọc dở đúng lúc nạp dịch vụ, thì giá cũ còn tối đa 10 phút; chạy lại lệnh nạp là hết. Lịch không bị ghi sai vì bước ghi đọc MongoDB.
+- Giá và dịch vụ được sửa bằng script ở tiến trình khác, nên `distrust`/`_key_version` của app không thấy việc đó. Redis đứt mạng, hoặc app đang đọc dở đúng lúc nạp dịch vụ, thì giá cũ còn tối đa 10 phút; chạy lại lệnh nạp là hết. Lịch không bị ghi sai vì bước ghi đọc MongoDB.
 - Redis chết giữa chừng: vài lần gọi đầu chờ tối đa khoảng 1 giây mỗi lần (tổng khoảng 2–3 giây), sau đó app bỏ qua Redis 30 giây rồi thử lại.
 - Bộ đếm AI dùng cửa sổ cố định 1 giờ thay cho cửa sổ trượt: sát lúc chuyển giờ, khách có thể gọi tới gấp đôi trần. Redis khởi động lại, hoặc app đang nghỉ 30 giây và đếm tạm bằng MongoDB, thì cũng đếm lại từ đầu. Mỗi lần lệnh đếm hết giờ chờ, lời gọi đó được đếm tạm bằng MongoDB, nên khách đã chạm trần vẫn có thể lọt vài lời gọi. Trần này để chặn chi phí, không phải bảo mật.
-- Redis lỗi đúng lúc bot cập nhật trí nhớ, rồi app khởi động lại: trí nhớ cũ còn tối đa 30 phút, vì không liệt kê được khoá của mọi khách. Chỉ ảnh hưởng sở thích và ghi chú, không ảnh hưởng lịch.
-- Sửa trí nhớ khách thẳng trong MongoDB: tối đa 30 phút sau bot mới thấy. Cần ngay, ví dụ khi khách yêu cầu xoá dữ liệu, thì xoá cả khoá `memory:<tên database>:<user_id>`.
+- Sửa trí nhớ khách thẳng trong MongoDB: tối đa 30 phút sau bot mới thấy (TTL của khoá). Cần ngay, ví dụ khi khách yêu cầu xoá dữ liệu, thì xoá cả khoá `memory:<tên database>:<user_id>`. App khởi động lại không gặp giới hạn này: tiến trình mới không tin bất kỳ giá trị nào Redis còn giữ (token theo tiến trình), nên luôn nạp lại MongoDB ở lần đọc đầu.
 - Sửa tên hoặc giá thẳng trong MongoDB (không qua lệnh nạp dịch vụ): tối đa 10 phút sau mọi đường hiển thị (AI, thẻ đề xuất, danh sách lịch, thông báo) mới thấy bản mới; bước ghi lịch thật vẫn kiểm MongoDB nên không đặt nhầm dịch vụ đã ngừng. Vì vậy luôn sửa qua lệnh nạp dịch vụ.
