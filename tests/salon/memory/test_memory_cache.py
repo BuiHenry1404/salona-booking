@@ -343,6 +343,8 @@ async def test_refresh_read_failure_leaves_the_key_untrusted(
         async def aput(self, namespace, key, value, **kwargs):
             return await self._inner.aput(namespace, key, value, **kwargs)
 
+    # Làm ấm trước: có khoá đang được tin thì mới thấy nó bị mất tin.
+    await read_memory_cached(inner, user_id)
     failing = _FailOnReloadStore(inner)
     thread_id = f"thread-{uuid.uuid4().hex}"
     await _seed_thread(memory_checkpointer, thread_id, [
