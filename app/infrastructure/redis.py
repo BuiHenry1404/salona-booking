@@ -16,6 +16,7 @@ from collections.abc import Awaitable
 from typing import Any, Callable, Optional
 
 import redis.asyncio as redis_asyncio
+from redis.exceptions import ResponseError
 
 from app.core.config import settings
 from app.core.logging import get_logger
@@ -471,6 +472,60 @@ async def cache_delete(key: str) -> None:
 
     _mark_success()
     _finish_delete(key, version)
+
+
+async def counter_hit(key: str, window_s: int) -> Optional[int]:
+    """Cộng 1 vào bộ đếm lời gọi AI trong giờ (Task 5), trả số mới. `SET key 0
+    EX window NX` rồi `INCR key` trong MỘT `pipeline(transaction=True)` — khoá
+    không bao giờ tồn tại mà thiếu hạn (NX không đụng TTL của khoá đã có, nên
+    lần gọi sau không gia hạn). Đang nghỉ, lỗi kết nối, hay bị cancel → `None`,
+    nơi gọi tự quay về đếm bằng MongoDB. Giá trị đọc được không phải số
+    nguyên (`ResponseError`/WRONGTYPE — dữ liệu hỏng) cũng trả `None` nhưng
+    KHÔNG tính là Redis hỏng, giống cách `cache_get_or_load` xử lý lỗi decode."""
+    client = _readable_client()
+    if client is None:
+        return None
+    try:
+        async with client.pipeline(transaction=True) as pipe:
+            pipe.set(key, 0, ex=window_s, nx=True)
+            pipe.incr(key)
+            results = await pipe.execute()
+    except asyncio.CancelledError:
+        raise
+    except ResponseError as exc:
+        logger.warning("counter_hit_bad_value", key=key, error_type=type(exc).__name__)
+        return None
+    except Exception as exc:
+        logger.warning("counter_hit_failed", key=key, error_type=type(exc).__name__)
+        _mark_failure()
+        return None
+    _mark_success()
+    new_value = results[1]
+    return new_value if isinstance(new_value, int) else None
+
+
+async def counter_get(key: str) -> Optional[int]:
+    """Đọc bộ đếm hiện tại mà không cộng — `has_llm_budget` (Task 5) chỉ cần
+    biết còn hạn mức hay không, không được tự tạo khoá. `0` khi chưa có khoá,
+    `None` khi Redis không dùng được hoặc giá trị không phải số nguyên."""
+    client = _readable_client()
+    if client is None:
+        return None
+    try:
+        value = await client.get(key)
+    except asyncio.CancelledError:
+        raise
+    except Exception as exc:
+        logger.warning("counter_get_failed", key=key, error_type=type(exc).__name__)
+        _mark_failure()
+        return None
+    _mark_success()
+    if value is None:
+        return 0
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return None
 
 
 def reset_redis_for_tests() -> None:
