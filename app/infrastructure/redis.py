@@ -2,12 +2,20 @@
 supplies cache misses and is always the source of truth.
 
 Single-worker assumption: `_confirmed`/`_key_version` live in this process's
-RAM. Two app processes sharing one Redis never see each other's tokens, so
-each always misses on the other's writes and reloads from Mongo — correct but
-slower; acceptable only because the app runs one worker (AGENTS.md). A seed
-script (e.g. `scripts/seed_services.py`) writing from its own process is the
-same case: its token is unknown here, so the app just misses and reloads —
-that is the intended way a script run elsewhere becomes visible, not a bug.
+RAM. Two processes sharing one Redis never see each other's tokens, so each
+normally just misses on the other's writes and reloads from Mongo — correct,
+if slower. That is NOT the whole truth, stated honestly: a reader whose
+`loader()` was already in flight when another process commits a newer value
+can still finish afterwards and write its OLDER value through under its OWN
+token — which DOES get confirmed (nothing else bumped this process's version
+while it waited) and DOES land in Redis, overwriting the newer value. That
+stale, self-confirmed value is then served for up to the key's TTL, not just
+until the next read. `ServiceCatalogService.upsert_many` forces an extra
+`refresh_cache()` call after a partial failure specifically to shorten this
+window for the one case most likely to matter (a half-failed admin import);
+no general cross-process fix exists, because the app runs one worker
+(AGENTS.md) and a second writer (a seed script, e.g.
+`scripts/seed_services.py`) is the deliberate, accepted exception.
 """
 import asyncio
 import time
@@ -173,11 +181,15 @@ def _begin_write(key: str) -> tuple[int, str]:
     return version, token
 
 
-def _finish_write(key: str, version_at_start: int, token: str, *, succeeded: bool) -> None:
+def _finish_write(key: str, version_at_start: int, token: str, *, succeeded: bool) -> bool:
     """Gọi sau khi lệnh Redis của một `cache_set`/`cache_refresh` (hay lần ghi
     qua bên trong `cache_get_or_load`) kết thúc — thành công, lỗi, HAY bị
     cancel (gọi từ nhánh `except asyncio.CancelledError` trước khi `raise`
-    lại).
+    lại). Trả `True` CHỈ KHI token này thật sự được xác nhận — nơi gọi
+    (`cache_set`/`cache_refresh`) phải dùng giá trị trả về này, không được tự
+    suy ra "không lỗi thì chắc đã xác nhận" (Task 3 review round 2, finding 6):
+    lệnh Redis có thể không lỗi gì nhưng vẫn bị ghi đè bởi một lệnh khác tới
+    trước/sau, nên "xác nhận" và "lệnh không lỗi" là HAI điều khác nhau.
 
     Số chưa đổi từ lúc bắt đầu lệnh này (không ai ghi xen giữa) → xác nhận
     token này nếu ghi thành công, giữ "chưa xác nhận" (đã vậy từ `_begin_write`)
@@ -188,9 +200,11 @@ def _finish_write(key: str, version_at_start: int, token: str, *, succeeded: boo
     if _key_version.get(key, 0) == version_at_start:
         if succeeded:
             _confirmed[key] = token
-    else:
-        _key_version[key] = _key_version.get(key, 0) + 1
-        _confirmed.pop(key, None)
+            return True
+        return False
+    _key_version[key] = _key_version.get(key, 0) + 1
+    _confirmed.pop(key, None)
+    return False
 
 
 def _finish_delete(key: str, version_at_start: int) -> None:
@@ -250,12 +264,17 @@ async def cache_get_or_load(
     Khoá chưa có token được xác nhận (`_confirmed`) → bỏ qua lệnh `get`, gọi
     thẳng `loader()`. Đọc được giá trị nhưng token không khớp (hoặc không có
     token — dữ liệu cũ/của script khác) → cache miss BÌNH THƯỜNG, không log,
-    không tính lỗi. Lỗi `get` → tính là Redis hỏng (`_mark_failure`). Lỗi
-    `decode` (chỉ khi token ĐÃ khớp) là dữ liệu hỏng, KHÔNG tính là Redis
-    hỏng — vẫn ghi đè bằng bản vừa đọc từ Mongo, không tạm ngưng.
+    không tính lỗi. Lỗi `get` → tính là Redis hỏng (`_mark_failure`), VÀ bỏ
+    qua luôn bước ghi-qua bên dưới (Task 3 review round 2, finding 3): nếu
+    không, một khoá ĐANG xác nhận đúng chỉ vì một lần `get` trục trặc thoáng
+    qua cũng mất xác nhận oan, và lệnh `set` theo sau tốn thêm ~1s chờ timeout
+    nữa trên CHÍNH Redis có thể đang treo (gấp đôi thay vì một). Lỗi `decode`
+    (chỉ khi token ĐÃ khớp) là dữ liệu hỏng, KHÔNG tính là Redis hỏng — vẫn
+    ghi đè bằng bản vừa đọc từ Mongo, không tạm ngưng.
     """
     confirmed_token = _confirmed.get(key)
     client = _readable_client() if confirmed_token is not None else None
+    get_failed = False
 
     if client is not None:
         try:
@@ -265,6 +284,7 @@ async def cache_get_or_load(
                 "shop_cache_get_failed", key=key, error_type=type(exc).__name__
             )
             _mark_failure()
+            get_failed = True
         else:
             _mark_success()
             if cached is not None:
@@ -282,6 +302,9 @@ async def cache_get_or_load(
 
     version_before = _key_version.get(key, 0)
     value = await loader()
+
+    if get_failed:
+        return value
 
     # Kiểm tra lại SAU loader(): một lượt nghỉ có thể vừa bắt đầu trong lúc
     # loader() đang chờ Mongo — không được gửi SET lúc đang nghỉ.
@@ -359,8 +382,7 @@ async def cache_set(key: str, value: Any, ttl_s: int, *, encode: Callable[[Any],
         return False
 
     _mark_success()
-    _finish_write(key, version, token, succeeded=True)
-    return True
+    return _finish_write(key, version, token, succeeded=True)
 
 
 async def cache_refresh(
@@ -439,8 +461,7 @@ async def cache_refresh(
         return False
 
     _mark_success()
-    _finish_write(key, version, token, succeeded=True)
-    return True
+    return _finish_write(key, version, token, succeeded=True)
 
 
 async def cache_delete(key: str) -> None:

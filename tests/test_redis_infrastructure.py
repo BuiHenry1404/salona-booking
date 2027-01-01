@@ -1,6 +1,7 @@
-"""Review fix (Task 10, finding 4): `ping_redis()` lỗi lúc lifespan phải tắt
-Redis hẳn cho tiến trình, và client phải có timeout socket ngắn (một lượt
-chat có trần 60s — Redis treo không được kéo cả lượt theo).
+"""Review fix (Task 10, finding 4): `ping_redis()` lỗi lúc lifespan phải tạm
+ngưng gọi Redis 30 giây (KHÔNG tắt hẳn cho cả tiến trình — xem Task 3 bên
+dưới), và client phải có timeout socket ngắn (một lượt chat có trần 60s —
+Redis treo không được kéo cả lượt theo).
 
 Task 3: một lượt đặt lịch gọi Redis hơn 20 lần, Redis treo tốn tới 1s mỗi
 lệnh — vài lỗi liên tiếp phải tạm ngưng gọi Redis (`_readable_client`) thay vì
@@ -188,75 +189,80 @@ async def test_cache_set_returns_false_when_write_fails(fake_redis):
 
 
 async def test_repeated_failures_pause_redis_for_30_seconds(fake_redis, monkeypatch):
-    """Cơ chế nghỉ (`_mark_failure`/`_readable_client`) được test TÁCH RIÊNG
-    khỏi `cache_get_or_load`: mỗi lần đọc/ghi qua token giờ có thể vừa GET vừa
-    SET, và SET thành công tự `_mark_success()` xoá luôn bộ đếm — lẫn hai thứ
-    vào một kịch bản sẽ không còn kiểm đúng được "N lỗi liên tiếp" nữa. Các
-    test `cache_get_or_load`/`cache_set` khác trong file này đã phủ phần
-    token/xác nhận; test này chỉ phủ đúng cơ chế nghỉ."""
+    """Khoá có token xác nhận thật (seed qua `cache_set`) để `cache_get_or_load`
+    thật sự thử `get()` mỗi lần: lỗi `get` KHÔNG còn kéo theo `set()` nữa
+    (Task 3 review round 2, finding 3), nên khoá vẫn xác nhận suốt và đường
+    đọc thật dùng được để đo đúng số lần gọi Redis như brief gốc — 5 lần gọi,
+    Redis bị gọi đúng 3 lần rồi nghỉ."""
     clock = _FakeClock()
     monkeypatch.setattr(redis_module, "_now", clock)
+    await redis_module.cache_set("k", "seed", 60, encode=lambda v: v)
+    fake_redis.fail = True
 
-    redis_module._mark_failure()
-    assert redis_module._readable_client() is not None
-    clock.advance(1)
-    redis_module._mark_failure()
-    assert redis_module._readable_client() is not None
-    clock.advance(1)
-    redis_module._mark_failure()  # lỗi thứ 3, cách lỗi đầu đúng 2s
+    loader_calls = {"n": 0}
 
-    assert redis_module._readable_client() is None
+    async def loader():
+        loader_calls["n"] += 1
+        return "mongo-value"
+
+    for _ in range(5):
+        value = await redis_module.cache_get_or_load(
+            "k", 60, loader, encode=lambda v: v, decode=lambda v: v
+        )
+        assert value == "mongo-value"
+        clock.advance(1)
+
+    assert loader_calls["n"] == 5
+    assert len(fake_redis.get_calls) == 3
 
 
 async def test_burst_of_timeouts_does_not_pause(fake_redis, monkeypatch):
     clock = _FakeClock()
     monkeypatch.setattr(redis_module, "_now", clock)
+    await redis_module.cache_set("k", "seed", 60, encode=lambda v: v)
+    fake_redis.fail = True
+
+    async def loader():
+        return "mongo-value"
 
     for _ in range(50):
-        redis_module._mark_failure()  # cùng một mốc _now — app bận CPU
+        await redis_module.cache_get_or_load(
+            "k", 60, loader, encode=lambda v: v, decode=lambda v: v
+        )
 
-    assert redis_module._readable_client() is not None
+    fake_redis.fail = False
+    before = len(fake_redis.get_calls)
+    await redis_module.cache_get_or_load("k", 60, loader, encode=lambda v: v, decode=lambda v: v)
+
+    assert len(fake_redis.get_calls) == before + 1
 
 
 async def test_scattered_failures_do_not_pause_redis(fake_redis, monkeypatch):
     clock = _FakeClock()
     monkeypatch.setattr(redis_module, "_now", clock)
+    await redis_module.cache_set("k", "seed", 60, encode=lambda v: v)
 
-    for _ in range(2):
-        redis_module._mark_failure()
-        clock.advance(1)
-    redis_module._mark_success()  # lỗi, lỗi, THÀNH CÔNG — ngắt mạch liên tiếp
-    for _ in range(2):
-        redis_module._mark_failure()
+    async def loader():
+        return "mongo-value"
+
+    for fail in (True, True, False, True, True):
+        fake_redis.fail = fail
+        await redis_module.cache_get_or_load(
+            "k", 60, loader, encode=lambda v: v, decode=lambda v: v
+        )
         clock.advance(1)
 
-    assert redis_module._readable_client() is not None
+    fake_redis.fail = False
+    before = len(fake_redis.get_calls)
+    await redis_module.cache_get_or_load("k", 60, loader, encode=lambda v: v, decode=lambda v: v)
+
+    assert len(fake_redis.get_calls) == before + 1
 
 
 async def test_redis_is_used_again_after_cooldown(fake_redis, monkeypatch):
     clock = _FakeClock()
     monkeypatch.setattr(redis_module, "_now", clock)
-
-    for _ in range(3):
-        redis_module._mark_failure()
-        clock.advance(1)
-    assert redis_module._readable_client() is None  # đã nghỉ
-
-    clock.advance(31)
-
-    assert redis_module._readable_client() is not None
-
-
-async def test_write_during_cooldown_marks_key_dirty(fake_redis, monkeypatch):
-    clock = _FakeClock()
-    monkeypatch.setattr(redis_module, "_now", clock)
-
-    # Khoá có token xác nhận THẬT (qua một `cache_set` thành công) — nếu luật
-    # "bỏ xác nhận khi ghi lỗi/đang nghỉ" bị gỡ, lần đọc cuối sẽ trả thẳng giá
-    # trị CŨ này từ Redis thay vì gọi lại loader (mutation test).
-    ok_seed = await redis_module.cache_set("k", "old-value", 60, encode=lambda v: v)
-    assert ok_seed is True
-
+    await redis_module.cache_set("k", "seed", 60, encode=lambda v: v)
     fake_redis.fail = True
 
     async def loader():
@@ -268,9 +274,32 @@ async def test_write_during_cooldown_marks_key_dirty(fake_redis, monkeypatch):
         )
         clock.advance(1)
 
-    fake_redis.fail = False
-    set_calls_before = len(fake_redis.set_calls)
+    assert len(fake_redis.get_calls) == 3  # đã bắt đầu nghỉ
 
+    clock.advance(31)
+    fake_redis.fail = False
+    await redis_module.cache_get_or_load("k", 60, loader, encode=lambda v: v, decode=lambda v: v)
+
+    assert len(fake_redis.get_calls) == 4
+
+
+async def test_write_during_cooldown_marks_key_dirty(fake_redis, monkeypatch):
+    """Khoá có token xác nhận THẬT (qua một `cache_set` thành công), mở nghỉ
+    NGAY bằng `_start_cooldown()` trực tiếp (Task 3 review round 2, finding 4
+    — không cần lặp lỗi nữa) để CHỈ luật "bỏ xác nhận khi ghi lúc đang nghỉ"
+    mới khiến test này qua: gỡ luật đó thì token cũ của "old-value" vẫn còn
+    xác nhận, và lần đọc cuối sẽ trả thẳng nó thay vì gọi loader."""
+    clock = _FakeClock()
+    monkeypatch.setattr(redis_module, "_now", clock)
+
+    ok_seed = await redis_module.cache_set("k", "old-value", 60, encode=lambda v: v)
+    assert ok_seed is True
+    redis_module._start_cooldown()
+
+    async def loader():
+        return "mongo-value"
+
+    set_calls_before = len(fake_redis.set_calls)
     write_ok = await redis_module.cache_set("k", "written-during-cooldown", 60, encode=lambda v: v)
 
     assert write_ok is False
@@ -611,7 +640,7 @@ async def test_two_overlapping_cache_set_calls_resolve_to_the_latest_value(monke
 
     client.release_first_set()
     ok_a = await task_a
-    assert ok_a is True  # không ném lỗi, nhưng tới sau nên không được tin
+    assert ok_a is False  # không ném lỗi, nhưng tới sau nên không được XÁC NHẬN
 
     async def loader():
         return "value-b"
@@ -882,7 +911,9 @@ async def test_cache_refresh_reordered_writers_never_serve_the_earlier_value(mon
 
     client.release_first_set()
     ok_w1 = await w1_task
-    assert ok_w1 is True  # lệnh Redis của W1 tự nó không lỗi...
+    assert ok_w1 is False  # lệnh Redis của W1 tự nó không lỗi, nhưng tới sau
+    # nên không được XÁC NHẬN (Task 3 review round 2, finding 6) dù đã đè lên
+    # store bên dưới.
     assert stored_payload(client.store["k"]) == "value-from-w1"  # ...nhưng đè lên store
 
     # ... nên lần đọc kế PHẢI gọi lại loader (Mongo), không được tin
@@ -972,3 +1003,88 @@ async def test_cache_refresh_does_not_call_loader_while_paused(fake_redis, monke
 
     assert ok is False
     assert loader_calls["n"] == 0
+
+
+# --- Round 2 review -----------------------------------------------------
+
+
+async def test_cache_refresh_version_must_be_taken_before_the_loader(monkeypatch):
+    """Finding 2: số của khoá phải được "chụp" TRƯỚC khi gọi `loader()`, không
+    phải sau. W1 gọi `loader()`, ĐỌC XONG giá trị CŨ rồi treo (đã có kết quả,
+    chỉ chưa trả về); trong lúc đó W2 refresh xong xuôi, xác nhận giá trị MỚI.
+    W1 tỉnh dậy, hoàn tất — vì số của nó đã được chụp TRƯỚC khi W2 kịp chạy,
+    `cache_refresh` phải thấy số đã đổi và KHÔNG xác nhận giá trị cũ của W1.
+
+    Nếu bị dời xuống chụp số SAU `loader()` (ngay trước khi so sánh), so sánh
+    đó luôn tự khớp (không ai xen vào được giữa "chụp số" và "so số" vì không
+    có `await` ở giữa) — khoá mất khả năng phát hiện W2 đã refresh xong trong
+    lúc W1 đang chờ Mongo, và giá trị CŨ của W1 sẽ thắng."""
+    client = FakeAsyncRedis()
+    monkeypatch.setattr(redis_module, "get_redis", lambda: client)
+
+    loader_read = asyncio.Event()
+    release_w1 = asyncio.Event()
+
+    async def loader_w1():
+        loader_read.set()
+        await release_w1.wait()
+        return "old-value"
+
+    w1_task = asyncio.create_task(
+        redis_module.cache_refresh("k", 60, loader_w1, encode=lambda v: v)
+    )
+    await loader_read.wait()
+
+    async def loader_w2():
+        return "new-value"
+
+    ok_w2 = await redis_module.cache_refresh("k", 60, loader_w2, encode=lambda v: v)
+    assert ok_w2 is True
+
+    release_w1.set()
+    ok_w1 = await w1_task
+    assert ok_w1 is False  # bị phát hiện ghi đè, không được xác nhận
+
+    async def loader_after():
+        return "new-value"
+
+    value = await redis_module.cache_get_or_load(
+        "k", 60, loader_after, encode=lambda v: v, decode=lambda v: v
+    )
+
+    assert value == "new-value"
+
+
+async def test_cache_get_or_load_skips_set_when_pause_starts_during_loader(
+    fake_redis, monkeypatch
+):
+    """Finding 5 (re-check `_readable_client()` sau `loader()`): một lượt
+    nghỉ mở ra TRONG LÚC `loader()` đang chờ Mongo phải chặn được lệnh `set`
+    theo sau, không chỉ lượt nghỉ đã có sẵn từ trước khi gọi."""
+    await redis_module.cache_set("k", "seed", 60, encode=lambda v: v)
+    fake_redis.store.pop("k", None)  # vẫn xác nhận, nhưng store trống — ép miss
+
+    async def loader():
+        redis_module._start_cooldown()
+        return "mongo-value"
+
+    set_calls_before = len(fake_redis.set_calls)
+    value = await redis_module.cache_get_or_load(
+        "k", 60, loader, encode=lambda v: v, decode=lambda v: v
+    )
+
+    assert value == "mongo-value"
+    assert len(fake_redis.set_calls) == set_calls_before
+
+
+async def test_cache_refresh_skips_set_when_pause_starts_during_loader(fake_redis):
+    """Như trên nhưng cho `cache_refresh`."""
+
+    async def loader():
+        redis_module._start_cooldown()
+        return "from-mongo"
+
+    ok = await redis_module.cache_refresh("k", 60, loader, encode=lambda v: v)
+
+    assert ok is False
+    assert "k" not in fake_redis.store
