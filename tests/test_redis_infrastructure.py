@@ -1016,3 +1016,36 @@ async def test_cache_refresh_skips_set_when_pause_starts_during_loader(fake_redi
 
     assert ok is False
     assert "k" not in fake_redis.store
+
+
+async def test_malformed_url_with_embedded_secret_disables_redis(monkeypatch):
+    secret = "abcSECRET"
+    monkeypatch.setattr(settings, "redis_url", f"redis://:{secret}/xyz@host/0")
+    recorder = _RecordingLogger()
+    monkeypatch.setattr(redis_module, "logger", recorder)
+
+    assert redis_module.get_redis() is None
+    assert await redis_module.ping_redis() is False
+
+    loader_calls = {"n": 0}
+
+    async def loader():
+        loader_calls["n"] += 1
+        return "mongo-value"
+
+    value = await redis_module.cache_get_or_load(
+        "k", 60, loader, encode=lambda v: v, decode=lambda v: v
+    )
+    assert value == "mongo-value"
+    assert loader_calls["n"] == 1
+
+    for event, kwargs in recorder.calls:
+        assert secret not in event
+        assert secret not in repr(kwargs)
+
+
+async def test_url_missing_scheme_disables_redis_without_crashing(monkeypatch):
+    monkeypatch.setattr(settings, "redis_url", "localhost:6379")
+
+    assert redis_module.get_redis() is None
+    assert await redis_module.ping_redis() is False

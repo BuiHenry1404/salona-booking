@@ -87,12 +87,21 @@ def get_redis() -> Optional["redis_asyncio.Redis"]:
     if not url:
         _client = None
         return None
-    _client = redis_asyncio.from_url(
-        url,
-        decode_responses=True,
-        socket_connect_timeout=_SOCKET_CONNECT_TIMEOUT,
-        socket_timeout=_SOCKET_TIMEOUT,
-    )
+    try:
+        _client = redis_asyncio.from_url(
+            url,
+            decode_responses=True,
+            socket_connect_timeout=_SOCKET_CONNECT_TIMEOUT,
+            socket_timeout=_SOCKET_TIMEOUT,
+        )
+    except Exception as exc:
+        # `from_url` ném ngay (không phải lỗi mạng) khi REDIS_URL sai khuôn
+        # dạng — message lỗi có thể lặp lại một phần URL, kể cả mật khẩu
+        # chưa percent-encode. Chỉ ghi error_type, và Redis tắt tới lúc
+        # restart (giống không cấu hình REDIS_URL) thay vì làm app không
+        # khởi động được.
+        logger.warning("redis_url_invalid", error_type=type(exc).__name__)
+        _client = None
     return _client
 
 

@@ -105,6 +105,14 @@ Bốn khoá Azure hay điền sai:
 | `AZURE_OPENAI_API_KEY` | Key của resource | mọi lượt chat trả sự kiện `error` |
 | `AZURE_OPENAI_API_VERSION` | ví dụ `2025-04-01-preview` | 404 hoặc lỗi schema |
 
+### Redis (tuỳ chọn)
+
+`REDIS_URL` có mật khẩu thì phải percent-encode các ký tự đặc biệt (vd. `@` →
+`%40`) — driver phân tách URL theo khuôn `redis://[:password@]host:port/db`,
+`@`/`:` không mã hoá trong mật khẩu sẽ bị hiểu nhầm thành ranh giới host/port.
+URL sai khuôn dạng **không làm app tắt**: Redis coi như không bật (giống bỏ
+trống `REDIS_URL`), kèm một cảnh báo lúc khởi động; app vẫn chạy bằng Mongo.
+
 ### Provider khác: OpenAI-compatible
 
 Không muốn dùng Azure thì đặt `LLM_PROVIDER=openai_compatible` và điền ba biến
