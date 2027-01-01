@@ -5,6 +5,7 @@ tính (`minutes_left` tính từ `busy_until` sẽ cũ dần nếu cache luôn c
 test `test_minutes_left_keeps_counting_down_while_served_from_cache` chốt
 đúng quy tắc này.
 """
+import asyncio
 import json
 from datetime import timedelta
 
@@ -15,6 +16,7 @@ from app.infrastructure import redis as redis_module
 from app.infrastructure.redis import cache_set
 from app.services import shop as shop_module
 from app.services.shop import ShopService, shop_hours_key, shop_status_key
+from tests.fake_redis import stored_payload
 
 pytestmark = pytest.mark.asyncio
 
@@ -60,10 +62,10 @@ async def test_hours_is_served_from_cache_within_ttl(test_db, fake_redis, monkey
 
 
 async def test_set_busy_writes_through_new_status_without_mongo_reload(test_db, fake_redis, monkeypatch):
-    """Review fix: `set_busy`/`set_free` GHI THẲNG bản vừa lưu vào cache thay
-    vì xoá rồi để lần đọc sau tự nạp lại Mongo — tránh khe hở một
-    `get_status()` khác đọc xong Mongo (bản CŨ) trước lần ghi này nhưng hoàn
-    tất SAU khi cache đã bị xoá, hồi sinh cache bằng dữ liệu cũ tới hết TTL."""
+    """Review fix (round 1): `set_busy`/`set_free` dùng `cache_refresh` (đọc
+    LẠI Mongo ngay lúc ghi Redis) thay vì ghi thẳng giá trị tự tính — nhưng
+    `get_status()` NGAY SAU đó vẫn đọc được từ cache, không cần đọc lại Mongo
+    một lần thứ hai."""
     svc = ShopService(test_db)
 
     calls = {"n": 0}
@@ -77,21 +79,26 @@ async def test_set_busy_writes_through_new_status_without_mongo_reload(test_db, 
 
     status = await svc.set_busy(30)
     assert status.is_busy is True
-    cached = json.loads(fake_redis.store[shop_status_key(test_db.name)])
+    calls_after_set_busy = calls["n"]
+    cached = json.loads(stored_payload(fake_redis.store[shop_status_key(test_db.name)]))
     assert cached["is_busy"] is True
     assert cached["busy_until"] is not None
 
-    # get_status() ngay sau đó đọc được từ cache vừa ghi thẳng — không cần
-    # Mongo (find_one chưa bị gọi lần nào).
+    # get_status() ngay sau đó đọc được từ cache vừa ghi — không gọi thêm
+    # find_one nào nữa.
     again = await svc.get_status()
     assert again.is_busy is True
-    assert calls["n"] == 0
+    assert calls["n"] == calls_after_set_busy
 
     freed = await svc.set_free()
     assert freed.is_busy is False
-    cached = json.loads(fake_redis.store[shop_status_key(test_db.name)])
+    calls_after_set_free = calls["n"]
+    cached = json.loads(stored_payload(fake_redis.store[shop_status_key(test_db.name)]))
     assert cached == {"is_busy": False, "busy_until": None}
-    assert calls["n"] == 0
+
+    again_free = await svc.get_status()
+    assert again_free.is_busy is False
+    assert calls["n"] == calls_after_set_free
 
 
 async def test_set_hours_writes_through_new_hours_without_mongo_reload(test_db, fake_redis, monkeypatch):
@@ -107,39 +114,37 @@ async def test_set_hours_writes_through_new_hours_without_mongo_reload(test_db, 
     monkeypatch.setattr(svc.hours, "find_one", counting_find_one)
 
     await svc.set_hours("09:00", "18:00", [0])
-    cached = json.loads(fake_redis.store[shop_hours_key(test_db.name)])
+    calls_after_first_set = calls["n"]
+    cached = json.loads(stored_payload(fake_redis.store[shop_hours_key(test_db.name)]))
     assert cached == {"open_time": "09:00", "close_time": "18:00", "closed_days": [0]}
 
     hours = await svc.get_hours()
     assert hours.open_time == "09:00"
-    assert calls["n"] == 0
+    assert calls["n"] == calls_after_first_set
 
     await svc.set_hours("10:00", "17:00", [1])
+    calls_after_second_set = calls["n"]
     hours = await svc.get_hours()
     assert hours.open_time == "10:00"
-    assert calls["n"] == 0
+    assert calls["n"] == calls_after_second_set
 
 
 async def test_admin_write_landing_last_wins_over_a_stale_concurrent_load(test_db, fake_redis):
-    """Giả lập interleaving: một `get_status()` KHÁC đọc Mongo lúc tiệm còn
-    rảnh rồi tự ghi cache (loader của `cache_get_or_load`), nhưng lần ghi đó
-    TỚI cache TRƯỚC lần ghi thẳng của `set_busy()` — chiều hay gặp nhất, vì
-    `set_busy()` vừa ghi Mongo xong nên tới sau. Lần ghi thẳng tới SAU CÙNG
-    nên thắng: cache phản ánh đúng trạng thái bận.
-
-    Chiều NGƯỢC LẠI (lần ghi của bản đọc cũ tới SAU lần ghi thẳng của
-    `set_busy()`) vẫn có thể hồi sinh dữ liệu cũ tới hết TTL (30s) — khe hở dư
-    đã chấp nhận, xem docstring `ShopService._write_through_status`; không
-    assert nó biến mất ở đây."""
+    """`set_busy` dùng `cache_refresh` (Task 3 review round 1): đọc LẠI Mongo
+    ngay lúc ghi Redis, không dùng giá trị tự tính sẵn. Một bản đọc CŨ
+    (`cache_set` trực tiếp, mô phỏng một `get_status()` khác đọc Mongo lúc
+    tiệm còn rảnh rồi tự ghi cache) hoàn tất TRƯỚC `set_busy()` không còn là
+    "thắng nhờ tới sau cùng" nữa — `set_busy()` LUÔN đọc đúng Mongo mới nhất
+    tại thời điểm nó ghi, nên cache luôn đúng bất kể thứ tự."""
     svc = ShopService(test_db)
     stale_raw = {"is_busy": False, "busy_until": None}
     # Bản đọc cũ (từ trước khi set_busy chạy) "hoàn tất" và tự ghi cache trước.
     await cache_set(shop_status_key(test_db.name), stale_raw, 30, encode=json.dumps)
 
-    status = await svc.set_busy(30)  # ghi Mongo rồi ghi thẳng cache — tới sau cùng
+    status = await svc.set_busy(30)  # ghi Mongo rồi cache_refresh đọc lại Mongo
 
     assert status.is_busy is True
-    cached = json.loads(fake_redis.store[shop_status_key(test_db.name)])
+    cached = json.loads(stored_payload(fake_redis.store[shop_status_key(test_db.name)]))
     assert cached["is_busy"] is True
     assert cached["busy_until"] is not None
 
@@ -218,3 +223,27 @@ async def test_shop_cache_is_scoped_by_database(test_db, fake_redis):
     finally:
         await test_db.client.drop_database(db_a.name)
         await test_db.client.drop_database(db_b.name)
+
+
+async def test_mongo_write_cancelled_inside_update_one_distrusts_the_key(
+    test_db, fake_redis, monkeypatch
+):
+    """Ruling B (Task 3 review round 1): `update_one` bị cancel giữa chừng —
+    `except BaseException: distrust(key); raise` phải chạy, để lần đọc kế
+    không tin thẳng bản Redis còn sót lại (nếu có), dù Mongo chưa chắc đã ghi
+    được gì."""
+    svc = ShopService(test_db)
+    await svc.set_free()  # có một bản cache "rảnh" đã xác nhận trong Redis
+
+    async def cancelled_update_one(*args, **kwargs):
+        raise asyncio.CancelledError()
+
+    monkeypatch.setattr(svc.status, "update_one", cancelled_update_one)
+
+    with pytest.raises(asyncio.CancelledError):
+        await svc.set_busy(30)
+
+    # Mongo thực ra KHÔNG đổi (lệnh bị cancel) — khoá phải hết được xác nhận
+    # để lần đọc kế gọi lại Mongo thay vì tin thẳng bản Redis cũ.
+    status = await svc.get_status()
+    assert status.is_busy is False  # đúng với Mongo thật (chưa ai cập nhật được)

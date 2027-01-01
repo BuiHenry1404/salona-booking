@@ -8,7 +8,7 @@ from app.core.config import settings
 from app.core.errors import UnknownServiceError
 from app.core.logging import get_logger
 from app.core.text import normalize_for_match, strip_diacritics
-from app.infrastructure.redis import cache_get_or_load, cache_set
+from app.infrastructure.redis import cache_get_or_load, cache_refresh, distrust
 from app.models.service import Service, ServiceCategory, canonical_service_id
 from app.repositories.service import ServiceRepository
 
@@ -92,12 +92,12 @@ class ServiceCatalogService:
         )
 
     async def refresh_cache(self) -> bool:
-        """Đọc lại Mongo rồi ghi đè bản nhớ ngay — dùng ghi đè thay vì xoá để
-        không để một lần đọc dở dang đưa giá cũ trở lại."""
-        services = await self.repo.find_all()
-        return await cache_set(
-            services_cache_key(self._db_name), services, SERVICES_CACHE_TTL_SECONDS,
-            encode=_encode_services,
+        """Đọc lại Mongo rồi ghi đè bản nhớ ngay (`cache_refresh` tự đọc lại,
+        không dùng giá trị tính sẵn) — để hai lần sửa dịch vụ không theo đúng
+        thứ tự vẫn luôn đọc được bản Mongo mới nhất tại lúc ghi Redis."""
+        return await cache_refresh(
+            services_cache_key(self._db_name), SERVICES_CACHE_TTL_SECONDS,
+            self.repo.find_all, encode=_encode_services,
         )
 
     async def lookup_by_ids(self, ids: Sequence[str]) -> dict[str, Service]:
@@ -192,15 +192,19 @@ class ServiceCatalogService:
     async def upsert_many(
         self, services: Sequence[Service], *, overwrite: bool = False
     ) -> dict[str, str]:
+        key = services_cache_key(self._db_name)
         try:
-            return await self.repo.upsert_many(services, overwrite=overwrite)
-        finally:
-            # Dù `repo.upsert_many` ném lỗi giữa chừng, một phần dữ liệu có
-            # thể đã được ghi — vẫn phải làm mới; lỗi ở đây chỉ log cảnh báo,
-            # không được che lỗi gốc (xem `finally` + try/except bên trong).
-            try:
-                await self.refresh_cache()
-            except Exception as exc:
-                logger.warning(
-                    "service_cache_refresh_failed", error=str(exc), error_type=type(exc).__name__
-                )
+            result = await self.repo.upsert_many(services, overwrite=overwrite)
+        except BaseException:
+            # Mongo ở trạng thái không chắc (lỗi/bị cancel giữa chừng, có thể
+            # đã ghi một phần) — bỏ xác nhận khoá thay vì cố làm mới ngay, để
+            # lần đọc kế tự đọc lại Mongo (Task 3 review fix).
+            distrust(key)
+            raise
+        try:
+            await self.refresh_cache()
+        except Exception as exc:
+            logger.warning(
+                "service_cache_refresh_failed", error_type=type(exc).__name__
+            )
+        return result
