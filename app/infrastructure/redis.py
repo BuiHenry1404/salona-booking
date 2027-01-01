@@ -1,7 +1,18 @@
-"""Optional Redis cache for shop hours and status. MongoDB supplies cache misses."""
+"""Optional Redis cache for shop hours, status and the service catalog. MongoDB
+supplies cache misses and is always the source of truth.
+
+Single-worker assumption: `_confirmed`/`_key_version` live in this process's
+RAM. Two app processes sharing one Redis never see each other's tokens, so
+each always misses on the other's writes and reloads from Mongo — correct but
+slower; acceptable only because the app runs one worker (AGENTS.md). A seed
+script (e.g. `scripts/seed_services.py`) writing from its own process is the
+same case: its token is unknown here, so the app just misses and reloads —
+that is the intended way a script run elsewhere becomes visible, not a bug.
+"""
 import asyncio
 import time
-from collections.abc import Awaitable, Iterable
+import uuid
+from collections.abc import Awaitable
 from typing import Any, Callable, Optional
 
 import redis.asyncio as redis_asyncio
@@ -41,13 +52,15 @@ _consecutive_failures = 0
 _first_failure_time: Optional[float] = None
 _cooldown_until: Optional[float] = None
 
-# Khoá ghi đè/xoá thất bại gần nhất — đọc các khoá này bỏ qua Redis (không tin
-# dữ liệu có thể cũ), lấy thẳng Mongo rồi thử ghi đè lại.
-_dirty_keys: set[str] = set()
-# Mỗi cache_set/cache_delete (kể cả ghi-qua trong cache_get_or_load) tăng số
-# của khoá mình TRƯỚC khi gọi Redis — đủ dùng để phát hiện một lệnh set/delete
-# khác đã chạy xen giữa, vì app chạy một tiến trình duy nhất.
+# Id ngẫu nhiên của TIẾN TRÌNH này — phần đầu token gắn vào mỗi giá trị ghi
+# Redis. Một GET chỉ được tin khi token đọc được khớp đúng `_confirmed[key]`:
+# giải quyết ca lệnh SET bị cancel/timeout mà vẫn tới Redis TRỄ, sau khi một
+# lệnh SET khác (mới hơn) đã ghi xong và được tiến trình này xác nhận — lệnh
+# trễ đó có token CŨ, không khớp, nên bị coi là một lần cache miss bình
+# thường, không phải dữ liệu hỏng.
+_PROCESS_ID = uuid.uuid4().hex
 _key_version: dict[str, int] = {}
+_confirmed: dict[str, str] = {}
 
 
 def get_redis() -> Optional["redis_asyncio.Redis"]:
@@ -76,12 +89,20 @@ def _start_cooldown() -> None:
     _first_failure_time = None
 
 
+def _is_paused() -> bool:
+    return _cooldown_until is not None and _now() < _cooldown_until
+
+
 def _mark_failure() -> None:
-    """Một lệnh Redis vừa lỗi. Chỉ tạm ngưng khi có ít nhất
-    `_FAILURES_BEFORE_COOLDOWN` lỗi LIÊN TIẾP và lỗi đầu cách lỗi cuối ít nhất
-    `_MIN_FAILURE_SPAN_SECONDS` — một đợt timeout dồn cùng lúc do app bận CPU
-    không được coi là Redis hỏng."""
+    """Một lệnh Redis vừa lỗi. Bỏ qua hoàn toàn khi ĐANG nghỉ — một lệnh gửi
+    trước lúc nghỉ nhưng hoàn tất (lỗi) sau đó không được cộng dồn, nếu không
+    vài lệnh "ké" như vậy có thể khiến vừa hết nghỉ đã nghỉ lại ngay. Ngoài ra
+    chỉ tạm ngưng khi có ít nhất `_FAILURES_BEFORE_COOLDOWN` lỗi LIÊN TIẾP và
+    lỗi đầu cách lỗi cuối ít nhất `_MIN_FAILURE_SPAN_SECONDS` — một đợt timeout
+    dồn cùng lúc do app bận CPU không được coi là Redis hỏng."""
     global _consecutive_failures, _first_failure_time
+    if _is_paused():
+        return
     now = _now()
     if _first_failure_time is None:
         _first_failure_time = now
@@ -102,12 +123,15 @@ def _mark_success() -> None:
 
 def _readable_client() -> Optional["redis_asyncio.Redis"]:
     """`None` khi đang nghỉ (cooldown chưa hết), ngược lại `get_redis()`. Hết
-    giờ nghỉ thì đếm lỗi lại từ đầu ở lần gọi sau."""
-    global _cooldown_until
+    giờ nghỉ thì đếm lỗi lại từ đầu ngay tại đây — một lần thắng công lúc này
+    kết thúc nghỉ sớm là bình thường, không cần tự tạo thêm điều kiện khác."""
+    global _cooldown_until, _consecutive_failures, _first_failure_time
     if _cooldown_until is not None:
         if _now() < _cooldown_until:
             return None
         _cooldown_until = None
+        _consecutive_failures = 0
+        _first_failure_time = None
     return get_redis()
 
 
@@ -117,50 +141,75 @@ def _next_version(key: str) -> int:
     return version
 
 
-def _begin_write(key: str) -> int:
-    """Tăng số của khoá VÀ đánh dấu dirty NGAY, cả hai trước bất kỳ `await`
-    nào — kể cả khi lệnh Redis theo sau bị CANCEL giữa chừng (lượt chat của
-    khách bị huỷ), dấu dirty đã kịp ghi vào bộ nhớ (không cần await) nên không
-    bao giờ mất. Gỡ dấu chỉ xảy ra sau này, trong `_finish_write`, và chỉ khi
-    ghi THÀNH CÔNG và được XÁC NHẬN (số chưa đổi) — một lệnh bị cancel/lỗi/
-    encode hỏng không bao giờ tới được điểm gỡ dấu đó."""
+def _make_token(version: int) -> str:
+    return f"{_PROCESS_ID}:{version}"
+
+
+def _tag(token: str, payload: str) -> str:
+    return f"{token}\n{payload}"
+
+
+def _untag(raw: str) -> tuple[Optional[str], str]:
+    """Trả `(token, payload)`. `token=None` khi `raw` không có dòng token hợp
+    lệ — dữ liệu cũ (từ trước bản này) hoặc ghi bởi tiến trình/script khác mà
+    token không trùng khuôn dạng; cả hai coi như cache miss bình thường."""
+    token, sep, payload = raw.partition("\n")
+    if not sep:
+        return None, raw
+    return token, payload
+
+
+def _begin_write(key: str) -> tuple[int, str]:
+    """Tăng số của khoá, tạo token mới VÀ bỏ xác nhận cũ NGAY, cả ba trước bất
+    kỳ `await` nào — kể cả khi lệnh Redis theo sau bị CANCEL giữa chừng (lượt
+    chat của khách bị huỷ), việc bỏ xác nhận đã kịp ghi vào bộ nhớ (không cần
+    await) nên không bao giờ mất. Xác nhận lại chỉ xảy ra sau này, trong
+    `_finish_write`, và chỉ khi ghi THÀNH CÔNG, số chưa đổi, VÀ phải tới
+    `_finish_write` được — một lệnh bị cancel/lỗi/encode hỏng không bao giờ
+    tới đó."""
     version = _next_version(key)
-    _dirty_keys.add(key)
-    return version
+    token = _make_token(version)
+    _confirmed.pop(key, None)
+    return version, token
 
 
-def _finish_write(key: str, version_at_start: int, *, succeeded: bool) -> None:
-    """Gọi sau khi lệnh Redis của một `cache_set`/`cache_delete` (hay lần ghi
+def _finish_write(key: str, version_at_start: int, token: str, *, succeeded: bool) -> None:
+    """Gọi sau khi lệnh Redis của một `cache_set`/`cache_refresh` (hay lần ghi
     qua bên trong `cache_get_or_load`) kết thúc — thành công, lỗi, HAY bị
     cancel (gọi từ nhánh `except asyncio.CancelledError` trước khi `raise`
     lại).
 
-    Số chưa đổi từ lúc bắt đầu lệnh này (không ai ghi xen giữa) → gỡ khoá khỏi
-    `_dirty_keys` nếu ghi thành công VÀ ĐƯỢC XÁC NHẬN, thêm vào (đã có sẵn từ
-    `_begin_write`) nếu không. Số đã đổi (một lệnh khác đã ghi xen giữa, có
-    thể TỚI Redis trước hoặc sau lệnh này) → luôn thêm khoá vào `_dirty_keys`
-    và tăng số thêm một, bất kể lệnh này thành công/lỗi/bị cancel — dữ liệu
-    Redis hiện tại không còn đáng tin, và một lệnh khác đang coi số MỚI này là
-    "lúc tôi bắt đầu" cũng phải thấy lệch để tự dirty theo."""
+    Số chưa đổi từ lúc bắt đầu lệnh này (không ai ghi xen giữa) → xác nhận
+    token này nếu ghi thành công, giữ "chưa xác nhận" (đã vậy từ `_begin_write`)
+    nếu không. Số đã đổi (một lệnh khác đã ghi xen giữa, có thể TỚI Redis
+    trước hoặc sau lệnh này) → luôn giữ "chưa xác nhận" và tăng số thêm một,
+    bất kể lệnh này thành công/lỗi/bị cancel — lệnh khác đang coi số MỚI này
+    là "lúc tôi bắt đầu" cũng phải thấy lệch để tự không xác nhận theo."""
     if _key_version.get(key, 0) == version_at_start:
         if succeeded:
-            _dirty_keys.discard(key)
-        else:
-            _dirty_keys.add(key)
+            _confirmed[key] = token
     else:
         _key_version[key] = _key_version.get(key, 0) + 1
-        _dirty_keys.add(key)
+        _confirmed.pop(key, None)
 
 
-def mark_keys_dirty(keys: Iterable[str]) -> None:
-    """Gọi lúc khởi động (sau `ping_redis()`, dù ping được hay không) cho các
-    khoá cache lâu dài (giờ mở cửa, trạng thái tiệm, danh mục dịch vụ).
+def _finish_delete(key: str, version_at_start: int) -> None:
+    """Như `_finish_write`, nhưng XOÁ thì không bao giờ có token để xác nhận —
+    dù lệnh `delete` thành công hay lỗi, khoá luôn hết được xác nhận; chỉ phần
+    tăng số khi bị ghi xen giữa là giống `_finish_write`."""
+    if _key_version.get(key, 0) != version_at_start:
+        _key_version[key] = _key_version.get(key, 0) + 1
+    _confirmed.pop(key, None)
 
-    `_dirty_keys` chỉ ở RAM nên mất khi khởi động lại tiến trình — không gọi
-    hàm này thì một bản Redis cũ từ trước khi tắt (giá/giờ cũ) có thể sống lại
-    tới hết TTL của nó (tới 10 phút) dù Mongo đã đổi."""
-    for key in keys:
-        _dirty_keys.add(key)
+
+def distrust(key: str) -> None:
+    """Đánh dấu khoá KHÔNG còn đáng tin — gọi khi thao tác ghi gốc (Mongo) ở
+    nơi gọi thất bại hoặc bị cancel, để không ai tưởng bản Redis hiện tại (nếu
+    có) vẫn đúng. Tăng số của khoá để một `cache_refresh`/`cache_set` khác
+    đang chạy dở cũng tự thấy lệch và không xác nhận kết quả của nó — Mongo ở
+    trạng thái không chắc nên mọi thứ đang tính dựa trên nó đều đáng ngờ."""
+    _next_version(key)
+    _confirmed.pop(key, None)
 
 
 async def ping_redis() -> bool:
@@ -198,16 +247,17 @@ async def cache_get_or_load(
     hàm này ở lại JSON-thuần trong Redis mà vẫn giữ kiểu Pydantic/datetime an
     toàn phía gọi — không đoán cấu trúc dữ liệu ở đây.
 
-    Redis `None` (nghỉ/tắt/chưa cấu hình) hay `key` đang nằm trong
-    `_dirty_keys` (lần ghi/xoá gần nhất thất bại) → bỏ qua lệnh `get`, gọi
-    thẳng `loader()`. Lỗi `get` → tính là Redis hỏng (`_mark_failure`). Lỗi
-    `decode` là dữ liệu hỏng, KHÔNG tính là Redis hỏng — vẫn ghi đè bằng bản
-    vừa đọc từ Mongo, không tạm ngưng.
+    Khoá chưa có token được xác nhận (`_confirmed`) → bỏ qua lệnh `get`, gọi
+    thẳng `loader()`. Đọc được giá trị nhưng token không khớp (hoặc không có
+    token — dữ liệu cũ/của script khác) → cache miss BÌNH THƯỜNG, không log,
+    không tính lỗi. Lỗi `get` → tính là Redis hỏng (`_mark_failure`). Lỗi
+    `decode` (chỉ khi token ĐÃ khớp) là dữ liệu hỏng, KHÔNG tính là Redis
+    hỏng — vẫn ghi đè bằng bản vừa đọc từ Mongo, không tạm ngưng.
     """
-    client = _readable_client()
-    skip_get = client is None or key in _dirty_keys
+    confirmed_token = _confirmed.get(key)
+    client = _readable_client() if confirmed_token is not None else None
 
-    if not skip_get:
+    if client is not None:
         try:
             cached = await client.get(key)
         except Exception as exc:
@@ -215,122 +265,222 @@ async def cache_get_or_load(
                 "shop_cache_get_failed", key=key, error_type=type(exc).__name__
             )
             _mark_failure()
-            client = None
         else:
             _mark_success()
             if cached is not None:
-                try:
-                    return decode(cached)
-                except Exception as exc:
-                    logger.warning(
-                        "shop_cache_decode_failed",
-                        key=key,
-                        error_type=type(exc).__name__,
-                    )
+                token, payload = _untag(cached)
+                if token == confirmed_token:
+                    try:
+                        return decode(payload)
+                    except Exception as exc:
+                        logger.warning(
+                            "shop_cache_decode_failed",
+                            key=key,
+                            error_type=type(exc).__name__,
+                        )
+                # token lệch/thiếu: coi như cache miss, im lặng rơi xuống loader.
 
     version_before = _key_version.get(key, 0)
     value = await loader()
 
+    # Kiểm tra lại SAU loader(): một lượt nghỉ có thể vừa bắt đầu trong lúc
+    # loader() đang chờ Mongo — không được gửi SET lúc đang nghỉ.
+    client = _readable_client()
     if client is None:
         return value
 
     if _key_version.get(key, 0) != version_before:
-        # Một cache_set/cache_delete khác đã chạy trong lúc loader() đang
+        # Một cache_set/cache_refresh khác đã chạy trong lúc loader() đang
         # chờ — giá trị này có thể đã cũ hơn, trả về cho người gọi nhưng
-        # KHÔNG ghi đè Redis, và không gỡ dấu dirty của khoá.
+        # KHÔNG ghi đè Redis, và không tự xác nhận khoá.
         return value
 
-    version = _begin_write(key)
+    version, token = _begin_write(key)
     try:
-        await client.set(key, encode(value), ex=ttl_s)
+        encoded = encode(value)
+    except Exception as exc:
+        logger.warning("shop_cache_encode_failed", key=key, error_type=type(exc).__name__)
+        _finish_write(key, version, token, succeeded=False)
+        return value
+
+    try:
+        await client.set(key, _tag(token, encoded), ex=ttl_s)
     except asyncio.CancelledError:
-        _finish_write(key, version, succeeded=False)
+        _finish_write(key, version, token, succeeded=False)
         raise
     except Exception as exc:
         logger.warning(
             "shop_cache_set_failed", key=key, error_type=type(exc).__name__
         )
         _mark_failure()
-        _finish_write(key, version, succeeded=False)
+        _finish_write(key, version, token, succeeded=False)
         return value
 
     _mark_success()
-    _finish_write(key, version, succeeded=True)
+    _finish_write(key, version, token, succeeded=True)
     return value
 
 
 async def cache_set(key: str, value: Any, ttl_s: int, *, encode: Callable[[Any], str]) -> bool:
-    """Ghi thẳng (write-through) `value` vào cache sau khi nơi gọi vừa ghi
-    Mongo — dùng thay cho `cache_delete` ở chỗ cần tránh race "xoá rồi một bản
-    đọc cũ hồi sinh cache" (Task 11 review fix, xem `ShopService.set_busy`).
+    """Ghi thẳng (write-through) `value` do NGƯỜI GỌI tự tính — chỉ dùng khi
+    người gọi đã CHẮC CHẮN `value` là bản mới nhất (xem `cache_refresh` cho
+    đường ghi dựa trên Mongo, nơi hai lần ghi tới Mongo không theo thứ tự có
+    thể làm giá trị tự tính này SAI dù lệnh Redis tự nó không lỗi).
 
-    Đang nghỉ (`_readable_client()` trả `None`) → chỉ thêm khoá vào
-    `_dirty_keys`, không gọi Redis, trả `False`. Lỗi → thêm khoá và `False`.
-    Thành công VÀ ĐƯỢC XÁC NHẬN → gỡ khoá (nếu có) và `True`. Bị cancel giữa
-    chừng (lượt chat bị huỷ) → vẫn để lại dirty (xem `_begin_write`), ném lại
+    Đang nghỉ (`_readable_client()` trả `None`) → chỉ bỏ xác nhận khoá, không
+    gọi Redis, trả `False`. Lỗi → bỏ xác nhận và `False`. Thành công VÀ ĐƯỢC
+    XÁC NHẬN (số chưa đổi) → xác nhận token mới, trả `True`. Bị cancel giữa
+    chừng (lượt chat bị huỷ) → vẫn bỏ xác nhận (xem `_begin_write`), ném lại
     `CancelledError`, KHÔNG tính là Redis hỏng (không gọi `_mark_failure`).
     Mongo vẫn luôn là nguồn đúng."""
-    version = _begin_write(key)
+    version, token = _begin_write(key)
+    try:
+        encoded = encode(value)
+    except Exception as exc:
+        logger.warning("shop_cache_encode_failed", key=key, error_type=type(exc).__name__)
+        _finish_write(key, version, token, succeeded=False)
+        return False
+
     client = _readable_client()
     if client is None:
-        _finish_write(key, version, succeeded=False)
+        _finish_write(key, version, token, succeeded=False)
         return False
     try:
-        await client.set(key, encode(value), ex=ttl_s)
+        await client.set(key, _tag(token, encoded), ex=ttl_s)
     except asyncio.CancelledError:
-        _finish_write(key, version, succeeded=False)
+        _finish_write(key, version, token, succeeded=False)
         raise
     except Exception as exc:
         logger.warning(
             "shop_cache_set_through_failed", key=key, error_type=type(exc).__name__
         )
         _mark_failure()
-        _finish_write(key, version, succeeded=False)
+        _finish_write(key, version, token, succeeded=False)
         return False
 
     _mark_success()
-    _finish_write(key, version, succeeded=True)
+    _finish_write(key, version, token, succeeded=True)
+    return True
+
+
+async def cache_refresh(
+    key: str,
+    ttl_s: int,
+    loader: Callable[[], Awaitable[Any]],
+    *,
+    encode: Callable[[Any], str],
+) -> bool:
+    """Đọc LẠI Mongo (không dùng giá trị người gọi đã tính sẵn) rồi ghi đè bản
+    nhớ — dùng ở các đường ghi (`ShopService.set_hours`/`set_busy`/`set_free`,
+    `ServiceCatalogService.refresh_cache`) NGAY SAU KHI Mongo đã ghi xong.
+
+    Tự tính giá trị ở nơi gọi rồi `cache_set` nó có một lỗ hổng thứ tự: W1 ghi
+    Mongo trước W2 nhưng W2 ghi Redis trước W1 (hai lệnh Mongo không theo
+    đúng thứ tự bắt đầu/kết thúc) sẽ để giá trị CŨ của W1 thắng dù Redis tự nó
+    không lỗi gì. Đọc lại Mongo ở ĐÚNG lúc ghi Redis thì ai ghi Redis SAU CÙNG
+    luôn đọc được Mongo mới hơn (hoặc bằng) của chính thời điểm đó, nên luôn
+    đúng hoặc tự được một `cache_refresh` sau nữa sửa lại — không cần quan tâm
+    ai gọi hàm này trước.
+
+    Không gọi `loader()` lúc đang nghỉ. Lỗi `loader()`/`encode()` chỉ log
+    (`key`, `error_type`) rồi trả `False` — Mongo ĐÃ ghi xong, không rollback
+    được, chỉ còn cách để khoá chưa xác nhận. Trả `True` CHỈ KHI ghi Redis
+    được xác nhận.
+
+    Phần còn chấp nhận: một lệnh ghi Mongo bị cancel/lỗi nhưng VẪN tới nơi và
+    commit SAU KHI một lần đọc khác đã tự nạp lại cache — lần đọc đó không
+    thấy được, cache giữ bản cũ tới hết TTL.
+    """
+    version, token = _begin_write(key)
+    client = _readable_client()
+    if client is None:
+        _finish_write(key, version, token, succeeded=False)
+        return False
+
+    try:
+        value = await loader()
+    except asyncio.CancelledError:
+        _finish_write(key, version, token, succeeded=False)
+        raise
+    except Exception as exc:
+        logger.warning("shop_cache_refresh_load_failed", key=key, error_type=type(exc).__name__)
+        _finish_write(key, version, token, succeeded=False)
+        return False
+
+    # Kiểm tra lại SAU loader(): một lượt nghỉ có thể vừa bắt đầu trong lúc
+    # loader() đang chờ Mongo.
+    client = _readable_client()
+    if client is None:
+        _finish_write(key, version, token, succeeded=False)
+        return False
+
+    if _key_version.get(key, 0) != version:
+        # Một cache_set/cache_refresh khác đã ghi xen giữa — không ghi đè,
+        # nhánh mismatch của _finish_write bên dưới tự lo phần dirty.
+        _finish_write(key, version, token, succeeded=False)
+        return False
+
+    try:
+        encoded = encode(value)
+    except Exception as exc:
+        logger.warning("shop_cache_encode_failed", key=key, error_type=type(exc).__name__)
+        _finish_write(key, version, token, succeeded=False)
+        return False
+
+    try:
+        await client.set(key, _tag(token, encoded), ex=ttl_s)
+    except asyncio.CancelledError:
+        _finish_write(key, version, token, succeeded=False)
+        raise
+    except Exception as exc:
+        logger.warning("shop_cache_refresh_set_failed", key=key, error_type=type(exc).__name__)
+        _mark_failure()
+        _finish_write(key, version, token, succeeded=False)
+        return False
+
+    _mark_success()
+    _finish_write(key, version, token, succeeded=True)
     return True
 
 
 async def cache_delete(key: str) -> None:
     """Xoá `key` khỏi cache khi dữ liệu gốc vừa đổi (admin sửa trạng thái/giờ).
 
-    Đang nghỉ/lỗi → thêm khoá vào `_dirty_keys` thay vì no-op im lặng, để lần
-    đọc kế bỏ qua Redis và lấy lại đúng dữ liệu từ Mongo. Mongo vẫn là nguồn
-    đúng ngay cả khi lệnh xoá này không chạm được Redis. Bị cancel giữa chừng
-    cũng để lại dirty, không tính là Redis hỏng, và ném lại `CancelledError`."""
-    version = _begin_write(key)
+    Đang nghỉ/lỗi → bỏ xác nhận khoá thay vì no-op im lặng, để lần đọc kế bỏ
+    qua Redis và lấy lại đúng dữ liệu từ Mongo. Mongo vẫn là nguồn đúng ngay cả
+    khi lệnh xoá này không chạm được Redis. Bị cancel giữa chừng cũng bỏ xác
+    nhận, không tính là Redis hỏng, và ném lại `CancelledError`."""
+    version = _next_version(key)
+    _confirmed.pop(key, None)
     client = _readable_client()
     if client is None:
-        _finish_write(key, version, succeeded=False)
+        _finish_delete(key, version)
         return
     try:
         await client.delete(key)
     except asyncio.CancelledError:
-        _finish_write(key, version, succeeded=False)
+        _finish_delete(key, version)
         raise
     except Exception as exc:
         logger.warning(
             "shop_cache_delete_failed", key=key, error_type=type(exc).__name__
         )
         _mark_failure()
-        _finish_write(key, version, succeeded=False)
+        _finish_delete(key, version)
         return
 
     _mark_success()
-    _finish_write(key, version, succeeded=True)
+    _finish_delete(key, version)
 
 
 def reset_redis_for_tests() -> None:
-    """Xoá cache lười, trạng thái nghỉ, `_dirty_keys` và `_key_version` để
-    test đổi `settings.redis_url` rồi gọi lại `get_redis()`/`ping_redis()` từ
-    đầu."""
+    """Xoá cache lười, trạng thái nghỉ, `_confirmed` và `_key_version` để test
+    đổi `settings.redis_url` rồi gọi lại `get_redis()`/`ping_redis()` từ đầu."""
     global _client, _attempted, _consecutive_failures, _first_failure_time, _cooldown_until
     _client = None
     _attempted = False
     _consecutive_failures = 0
     _first_failure_time = None
     _cooldown_until = None
-    _dirty_keys.clear()
+    _confirmed.clear()
     _key_version.clear()

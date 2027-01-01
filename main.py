@@ -90,23 +90,16 @@ async def lifespan(app: FastAPI):
     # khách và bộ đếm lời gọi AI) — KHÔNG fail-hard như Mongo. Không cấu hình
     # REDIS_URL thì bỏ qua hẳn; cấu hình mà ping lỗi thì chỉ warning, app chạy
     # tiếp bằng Mongo fallback.
-    from app.infrastructure.redis import mark_keys_dirty, ping_redis
-    from app.services.service_catalog import services_cache_key
-    from app.services.shop import shop_hours_key, shop_status_key
+    from app.infrastructure.redis import ping_redis
     if settings.redis_url:
         if await ping_redis():
             logger.info("Redis connected")
         else:
             logger.warning("Redis unavailable at startup, falling back to Mongo")
-
-        # `_dirty_keys` chỉ ở RAM nên mất khi khởi động lại — không đánh dấu
-        # lại thì một bản Redis ghi TRƯỚC lần restart này (giá/giờ/trạng thái
-        # cũ) có thể sống lại tới hết TTL của nó dù Mongo đã đổi (Task 3).
-        mark_keys_dirty([
-            shop_status_key(settings.mongo_db_name),
-            shop_hours_key(settings.mongo_db_name),
-            services_cache_key(settings.mongo_db_name),
-        ])
+        # Không cần đánh dấu gì ở đây: tiến trình mới có `_confirmed` rỗng nên
+        # tự không tin bất kỳ giá trị nào tiến trình trước để lại (xem
+        # `app/infrastructure/redis.py`) — giá đổi/tiệm đổi giờ lúc app tắt
+        # không thể sống lại; đổi lại là cache nguội sau mỗi lần khởi động.
 
     # Initialize Socket.IO service (cũng không fail-hard, cùng lý do)
     app.state.socketio_service = None

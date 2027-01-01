@@ -2,6 +2,14 @@
 không TTL thật (TTL là tham số ghi nhận được, không tự hết hạn trong test)."""
 
 
+def stored_payload(raw: str) -> str:
+    """`app.infrastructure.redis` ghi mỗi giá trị dạng `"<token>\\n<payload>"`
+    (Task 3 review fix, xác nhận bằng token theo tiến trình). Test đọc thẳng
+    `fake_redis.store[key]` để so sánh NỘI DUNG (không quan tâm token) dùng
+    hàm này thay vì so khớp cả chuỗi."""
+    return raw.partition("\n")[2]
+
+
 class FakeAsyncRedis:
     def __init__(self):
         self.store: dict[str, str] = {}
