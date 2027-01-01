@@ -1,6 +1,6 @@
-"""Bản nhớ Redis cho danh mục dịch vụ (Task 1) — mọi đường chỉ hiển thị
-tên/tra cứu đi qua `_load_all`, đường kiểm tra trước khi tạo đề xuất và ghi
-lịch vẫn đọc thẳng Mongo (`get_many`, `duration_for`, ...)."""
+"""Bản nhớ Redis cho danh mục dịch vụ — mọi đường chỉ hiển thị tên/tra cứu đi
+qua `_load_all`, đường kiểm tra trước khi tạo đề xuất và ghi lịch vẫn đọc
+thẳng Mongo (`get_many`, `duration_for`, ...)."""
 import json
 
 import pytest
@@ -40,8 +40,8 @@ def count_find(monkeypatch):
     đúng 3 khoá mà brief đã chốt. `find_valid_by_ids` (phiên bản khoan dung
     của `find_by_ids`, dùng trong `lookup_by_ids`) được tính GỘP vào khoá
     `find_by_ids` — khác hàm Python nhưng cùng một lượt đọc Mongo qua id, nên
-    Task 2 cần số đó phản ánh đúng mọi lượt đọc kiểu này, không chỉ đường
-    nghiêm ngặt."""
+    số đó phải phản ánh đúng mọi lượt đọc kiểu này, không chỉ đường nghiêm
+    ngặt."""
     calls = {"find_all": 0, "find_by_ids": 0, "find_by_service_id": 0}
     counted_as = {
         "find_all": "find_all",
@@ -235,8 +235,8 @@ async def test_partial_upsert_failure_still_refreshes_the_written_row(catalog, f
 async def test_partial_upsert_failure_is_visible_to_another_process(
     catalog, fake_redis, monkeypatch
 ):
-    """Task 3 review round 2, finding 1: `distrust()` chỉ đổi bộ nhớ của
-    TIẾN TRÌNH NÀY. Nếu `seed_services.py --overwrite` (một tiến trình khác)
+    """`distrust()` chỉ đổi bộ nhớ của TIẾN TRÌNH NÀY. Nếu
+    `seed_services.py --overwrite` (một tiến trình khác)
     thất bại giữa chừng, tiến trình APP đang chạy vẫn giữ token xác nhận CŨ
     của chính nó, không hề hay biết — nếu script chỉ gọi `distrust()` mà
     không ghi gì vào Redis, app có thể phục vụ giá CŨ tới hết TTL dù dòng mới

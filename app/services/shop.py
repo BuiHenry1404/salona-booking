@@ -105,8 +105,8 @@ class ShopService:
         except BaseException:
             distrust(key)
             raise
-        # Đọc LẠI Mongo thay vì ghi thẳng giá trị vừa tính (Task 3 review fix):
-        # hai lần sửa giờ không theo đúng thứ tự Mongo/Redis có thể để bản
+        # Đọc LẠI Mongo thay vì ghi thẳng giá trị vừa tính: hai lần sửa giờ
+        # không theo đúng thứ tự Mongo/Redis có thể để bản
         # TÍNH SẴN cũ thắng dù Redis không lỗi gì; `cache_refresh` đọc Mongo
         # ngay lúc ghi Redis nên ai ghi SAU CÙNG luôn thấy Mongo mới nhất.
         await cache_refresh(key, HOURS_CACHE_TTL_SECONDS, self._load_hours_raw, encode=_encode_json)
