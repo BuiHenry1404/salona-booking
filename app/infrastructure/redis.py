@@ -24,6 +24,7 @@ from collections.abc import Awaitable
 from typing import Any, Callable, Optional
 
 import redis.asyncio as redis_asyncio
+from redis.exceptions import ResponseError
 
 from app.core.config import settings
 from app.core.logging import get_logger
@@ -492,6 +493,67 @@ async def cache_delete(key: str) -> None:
 
     _mark_success()
     _finish_delete(key, version)
+
+
+async def counter_hit(key: str, window_s: int) -> Optional[int]:
+    """Cộng 1 vào bộ đếm lời gọi AI trong giờ (Task 5), trả số mới. MỘT
+    `pipeline(transaction=True)`: `SET key 0 EX window NX`, `INCR key`, rồi
+    `EXPIRE key window NX` — lệnh `EXPIRE NX` thứ ba chỉ để VÁ một khoá lỡ
+    không có hạn (khoá đã có hạn thì NX không đụng vào), không đổi số trả về
+    (`results[1]`, kết quả của INCR). Đang nghỉ hay lỗi kết nối → `None`, nơi
+    gọi tự quay về đếm bằng MongoDB; `CancelledError` ném lại, không trả
+    `None`. Redis từ chối lệnh (`ResponseError`: giá trị hỏng, hết bộ nhớ, chỉ
+    đọc) hay `UnicodeDecodeError` cũng trả `None` nhưng KHÔNG tính là Redis
+    hỏng. `EXPIRE NX` cần Redis 7 trở lên; bản cũ hơn từ chối cả giao dịch nên
+    mọi lời gọi sẽ đếm bằng MongoDB."""
+    client = _readable_client()
+    if client is None:
+        return None
+    try:
+        async with client.pipeline(transaction=True) as pipe:
+            pipe.set(key, 0, ex=window_s, nx=True)
+            pipe.incr(key)
+            pipe.expire(key, window_s, nx=True)
+            results = await pipe.execute()
+    except asyncio.CancelledError:
+        raise
+    except (ResponseError, UnicodeDecodeError) as exc:
+        logger.warning("counter_hit_rejected", key=key, error_type=type(exc).__name__)
+        return None
+    except Exception as exc:
+        logger.warning("counter_hit_failed", key=key, error_type=type(exc).__name__)
+        _mark_failure()
+        return None
+    _mark_success()
+    new_value = results[1]
+    return new_value if isinstance(new_value, int) else None
+
+
+async def counter_get(key: str) -> Optional[int]:
+    """Đọc bộ đếm hiện tại mà không cộng — `has_llm_budget` (Task 5) chỉ cần
+    biết còn hạn mức hay không, không được tự tạo khoá. `0` khi chưa có khoá,
+    `None` khi Redis không dùng được hoặc giá trị không phải số nguyên."""
+    client = _readable_client()
+    if client is None:
+        return None
+    try:
+        value = await client.get(key)
+    except asyncio.CancelledError:
+        raise
+    except (ResponseError, UnicodeDecodeError) as exc:
+        logger.warning("counter_get_rejected", key=key, error_type=type(exc).__name__)
+        return None
+    except Exception as exc:
+        logger.warning("counter_get_failed", key=key, error_type=type(exc).__name__)
+        _mark_failure()
+        return None
+    _mark_success()
+    if value is None:
+        return 0
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return None
 
 
 def reset_redis_for_tests() -> None:

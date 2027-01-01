@@ -23,11 +23,13 @@ from motor.motor_asyncio import AsyncIOMotorDatabase
 from app.core.config import settings
 from app.core.errors import RateLimitedError
 from app.core.logging import get_logger
+from app.infrastructure.redis import counter_get, counter_hit
 from app.services.rate_limit import RateLimitService
 
 logger = get_logger(__name__)
 
 LLM_KEY = "llm:user:{user_id}"
+QUOTA_KEY = "quota:llm:{db_name}:{user_id}"
 WINDOW_SECONDS = 3600
 
 
@@ -37,6 +39,9 @@ class LlmBudgetExceeded(Exception):
 
 async def has_llm_budget(db: AsyncIOMotorDatabase, user_id: str) -> bool:
     """Return True if the user has remaining hourly LLM call budget."""
+    current = await counter_get(QUOTA_KEY.format(db_name=db.name, user_id=user_id))
+    if current is not None:
+        return current < settings.orch_llm_calls_per_user_per_hour
     try:
         await RateLimitService(db).check(
             LLM_KEY.format(user_id=user_id),
@@ -49,7 +54,17 @@ async def has_llm_budget(db: AsyncIOMotorDatabase, user_id: str) -> bool:
 
 
 async def consume_llm_budget(db: AsyncIOMotorDatabase, user_id: str) -> None:
-    """Enforce and record one LLM call against the user's hourly quota."""
+    """Enforce and record one LLM call against the user's hourly quota.
+
+    Redis cộng số trước rồi mới so với trần, nên lời gọi bị từ chối cũng làm
+    bộ đếm tăng — cố ý: cửa sổ cố định (EX) tự hết hạn, không cần bù trừ lại.
+    """
+    new_value = await counter_hit(QUOTA_KEY.format(db_name=db.name, user_id=user_id), WINDOW_SECONDS)
+    if new_value is not None:
+        if new_value > settings.orch_llm_calls_per_user_per_hour:
+            raise LlmBudgetExceeded(user_id)
+        return
+
     rl = RateLimitService(db)
     key = LLM_KEY.format(user_id=user_id)
     try:
