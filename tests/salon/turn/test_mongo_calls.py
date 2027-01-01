@@ -7,6 +7,12 @@ lượt vẫn trả lời nhưng phải đọc lại Mongo (Global Constraints, 
 hạn chạy trong thread executor, nên bộ đếm phải khoá threading, không phải
 asyncio). Chỉ đếm lệnh trên đúng `TEST_DB_NAME`, để runner khác (vd.
 `evals/runner.py`, test khác chạy song song) không làm lệch số.
+
+Cả hai test CÙNG đi qua `_scripted_turn_table` — một kịch bản y hệt (script
+model y hệt `test_price_question_is_answered_from_the_catalogue`, cùng thứ
+tự: seed, lượt ấm, đợi việc nền, xoá bộ đếm, lượt đo, đợi việc nền lần nữa) —
+để hai bảng so được thẳng với nhau: CÙNG là lượt thứ hai, khác nhau đúng một
+biến (Redis bật hay tắt), không lệch vì khác lượt như trước.
 """
 import asyncio
 import threading
@@ -22,7 +28,9 @@ from app.agents import checkpoint
 from app.agents.salon.memory import long_term as long_term_module
 from app.agents.salon.memory import store as memory_store_module
 from app.agents.salon.turn import run as run_module
+from app.infrastructure import redis as redis_module
 from tests.conftest import TEST_DB_NAME, TEST_MONGO_URI
+from tests.fake_redis import FakeAsyncRedis
 from tests.fakes import tool_call
 from tests.salon.subagents import a_user, default_hours, result, seed_mock_catalogue
 from tests.salon.turn.test_run import (  # noqa: F401
@@ -33,6 +41,15 @@ from tests.salon.turn.test_run import (  # noqa: F401
     subagents,
     turn,
 )
+
+GOOD_ANSWER = "Dạ cắt tóc nữ từ 100 nghìn tới 150 nghìn ạ."
+
+# Bốn collection Redis phải hấp thụ hoàn toàn khi bật (điểm 1, 6, 8 của plan
+# đã duyệt) — lượt đo không được chạm Mongo cho bất kỳ collection nào trong số
+# này. `rate_limits` tách riêng: Redis bật vẫn ghi hạn mức TIN NHẮN vào Mongo
+# (không đổi), chỉ hạn mức LỜI GỌI AI (Task 5, khoá `quota:llm:...`) chuyển
+# hẳn sang Redis — nên `rate_limits` khác nhau giữa hai ca nhưng không về 0.
+REDIS_SAVED_COLLECTIONS = {"services", "shop_hours", "shop_status", "salon_memories"}
 
 
 class CommandCounter(monitoring.CommandListener):
@@ -76,6 +93,11 @@ class CommandCounter(monitoring.CommandListener):
         with self._lock:
             self.counts.clear()
 
+    def snapshot(self) -> dict[str, int]:
+        """Bản chụp độc lập — không bị việc đếm tiếp sau đó làm thay đổi."""
+        with self._lock:
+            return dict(self.counts)
+
     def table(self) -> str:
         with self._lock:
             return ", ".join(f"{name}={count}" for name, count in sorted(self.counts.items())) or "(empty)"
@@ -106,6 +128,17 @@ def counted_mongo():
     sync_client.close()
 
 
+async def _drain_background_work() -> None:
+    """Đợi việc chạy nền của MỘT lượt (vd. gom trí nhớ dài hạn — `_shielded`
+    trong `run.py`, `long_term.py`) xong HẲN trước khi đổi pha (ấm/đo/xoá bộ
+    đếm) — không đợi thì việc nền của lượt trước có thể ghi Mongo SAU khi ta
+    đã xoá bộ đếm, làm lượt sau bị tính nhầm việc của lượt trước."""
+    if run_module._INFLIGHT:
+        await asyncio.wait(set(run_module._INFLIGHT), timeout=3)
+    if long_term_module._INFLIGHT:
+        await asyncio.wait(set(long_term_module._INFLIGHT), timeout=3)
+
+
 async def _run_price_turn(db, user, monkeypatch):
     """Kịch bản của `test_price_question_is_answered_from_the_catalogue`."""
     orchestrator(monkeypatch, [
@@ -116,62 +149,83 @@ async def _run_price_turn(db, user, monkeypatch):
     return completed(await turn(db, user, "cắt tóc nữ giá bao nhiêu em"))
 
 
+async def _scripted_turn_table(db, counter: CommandCounter, monkeypatch, phone: str) -> dict[str, int]:
+    """Seed, một lượt ấm, đợi việc nền, xoá bộ đếm, MỘT lượt đo, đợi việc nền
+    lần nữa — dùng CHUNG cho ca Redis bật lẫn tắt để hai bảng so được thẳng
+    với nhau (cùng là "lượt thứ hai"). Trả về bản chụp collection->số lệnh
+    của riêng lượt đo.
+
+    Các assert ở giữa không phụ thuộc Redis bật hay tắt — chúng xác nhận
+    listener THẬT SỰ đếm được trên từng collection mà lượt đo sau đó kỳ vọng
+    bằng 0 (Redis bật) hay lớn hơn 0 (Redis tắt); một listener ghi rỗng sẽ bị
+    bắt ngay ở đây thay vì âm thầm cho qua."""
+    await default_hours(db)
+    await seed_mock_catalogue(db)
+    # `upsert_many`/`set_hours` tự ghi ngay vào Mongo (rồi ghi đè bản nhớ Redis
+    # nếu Redis đang bật — điểm 2 của plan); các lệnh insert/update ở đây luôn
+    # xảy ra dù Redis bật hay tắt.
+    assert counter.calls_to("services") > 0, counter.table()
+    assert counter.calls_to("shop_hours") > 0, counter.table()
+    user = await a_user(db, phone=phone)
+
+    warm_up = await _run_price_turn(db, user, monkeypatch)
+    assert warm_up["answer"] == GOOD_ANSWER
+    await _drain_background_work()
+    # Lượt ấm luôn đọc thật từ Mongo cho hai collection này (TTL 30s của trạng
+    # thái tiệm chưa ai ghi; trí nhớ của khách MỚI này thì đọc lần đầu) — dù
+    # Redis bật hay tắt.
+    assert counter.calls_to("shop_status") > 0, counter.table()
+    assert counter.calls_to("salon_memories") > 0, counter.table()
+
+    counter.clear()
+    done = await _run_price_turn(db, user, monkeypatch)
+    await _drain_background_work()
+    assert done["answer"] == GOOD_ANSWER
+
+    return counter.snapshot()
+
+
 async def test_price_turn_reads_nothing_from_mongo_once_redis_is_warm(
         test_db, monkeypatch, counted_mongo, fake_redis):
     counted_db, counter = counted_mongo
-    # Seed/giờ mở cửa qua CHÍNH `counted_db` (không phải `test_db`): `upsert_many`
-    # và `set_hours` tự ghi đè bản nhớ Redis ngay khi ghi (điểm 2 của plan), nên
-    # danh mục/giờ mở cửa đã ấm SẴN sau bước này — các lệnh insert/update ở
-    # đây chứng minh listener thật sự đếm được trên "services"/"shop_hours"
-    # trước khi ta xoá danh sách và đo lượt hỏi giá.
-    await default_hours(counted_db)
-    await seed_mock_catalogue(counted_db)
-    user = await a_user(counted_db)
-    assert counter.calls_to("services") > 0, counter.table()
-    assert counter.calls_to("shop_hours") > 0, counter.table()
 
-    warm_up = await _run_price_turn(counted_db, user, monkeypatch)
-    assert warm_up["answer"] == "Dạ cắt tóc nữ từ 100 nghìn tới 150 nghìn ạ."
-    # Lượt ấm đọc trạng thái tiệm (TTL ngắn, 30s — chưa có `cache_set` nào
-    # trước đó) và trí nhớ khách (lần đầu của khách này) thật từ Mongo — hai
-    # collection còn lại mà lượt đo sau đây kỳ vọng KHÔNG chạm nữa.
-    assert counter.calls_to("shop_status") > 0, counter.table()
-    assert counter.calls_to("salon_memories") > 0, counter.table()
-    counter.clear()
+    table = await _scripted_turn_table(counted_db, counter, monkeypatch, phone="0911111111")
 
-    done = await _run_price_turn(counted_db, user, monkeypatch)
-
-    # Chờ việc chạy nền của lượt (vd. gom trí nhớ dài hạn) xong trước khi đếm,
-    # như các test lân cận — lượt này không mở thread mới nên không có việc
-    # nào chạy nền, nhưng chờ vẫn vô hại và giữ test ổn định nếu code đổi.
-    if run_module._INFLIGHT:
-        await asyncio.wait(set(run_module._INFLIGHT), timeout=3)
-    if long_term_module._INFLIGHT:
-        await asyncio.wait(set(long_term_module._INFLIGHT), timeout=3)
-
-    table = counter.table()
-    assert counter.calls_to("services") == 0, table
-    assert counter.calls_to("shop_hours") == 0, table
-    assert counter.calls_to("shop_status") == 0, table
-    assert counter.calls_to("salon_memories") == 0, table
+    assert table.get("services", 0) == 0, table
+    assert table.get("shop_hours", 0) == 0, table
+    assert table.get("shop_status", 0) == 0, table
+    assert table.get("salon_memories", 0) == 0, table
     # Chỉ còn hạn mức tin nhắn (RateLimitService.check_and_hit với turn_id):
-    # update (đăng ký $inc), aggregate (đếm cửa sổ), insert (ghi dấu).
-    assert counter.calls_to("rate_limits") == 3, table
-    assert done["answer"] == "Dạ cắt tóc nữ từ 100 nghìn tới 150 nghìn ạ."
+    # update (đăng ký $inc), aggregate (đếm cửa sổ), insert (ghi dấu) — hạn
+    # mức lời gọi AI (Task 5) đã chuyển hẳn sang Redis, không còn ở đây.
+    assert table.get("rate_limits", 0) == 3, table
 
 
 async def test_price_turn_without_redis_still_reads_mongo(test_db, monkeypatch, counted_mongo):
-    """Không `fake_redis`: `_no_real_redis` (autouse) đã đặt `redis_url=None`,
-    nên lượt chạy với Redis tắt hẳn — phải vẫn trả lời được, và phải đọc lại
-    MongoDB cho danh mục dịch vụ mỗi lần, vì không còn Redis nào để tin."""
+    """Không Redis: lượt vẫn phải trả lời được VÀ đọc lại Mongo cho đúng các
+    collection mà ca Redis-bật ở trên không còn chạm — so trực tiếp với một
+    lượt Redis-bật chạy CÙNG kịch bản trong chính test này (không phải con số
+    đóng cứng), để phần tiết kiệm được chứng minh đến TỪ Redis và chỉ từ
+    Redis: mọi collection khác phải giữ nguyên số lệnh giữa hai ca."""
     counted_db, counter = counted_mongo
-    await default_hours(counted_db)
-    await seed_mock_catalogue(counted_db)
-    user = await a_user(counted_db)
+
+    fake_client = FakeAsyncRedis()
+    monkeypatch.setattr(redis_module, "get_redis", lambda: fake_client)
+    table_on = await _scripted_turn_table(counted_db, counter, monkeypatch, phone="0911111111")
+
+    monkeypatch.setattr(redis_module, "get_redis", lambda: None)
+    redis_module.reset_redis_for_tests()
     counter.clear()
+    table_off = await _scripted_turn_table(counted_db, counter, monkeypatch, phone="0922222222")
 
-    done = await _run_price_turn(counted_db, user, monkeypatch)
+    for name in sorted(REDIS_SAVED_COLLECTIONS):
+        assert table_off.get(name, 0) > 0, (name, table_on, table_off)
+    assert table_off.get("rate_limits", 0) > table_on.get("rate_limits", 0), (table_on, table_off)
 
-    table = counter.table()
-    assert done["answer"] == "Dạ cắt tóc nữ từ 100 nghìn tới 150 nghìn ạ."
-    assert counter.calls_to("services") > 0, table
+    other = (set(table_on) | set(table_off)) - REDIS_SAVED_COLLECTIONS - {"rate_limits"}
+    mismatches = {
+        name: (table_on.get(name, 0), table_off.get(name, 0))
+        for name in other
+        if table_on.get(name, 0) != table_off.get(name, 0)
+    }
+    assert not mismatches, (table_on, table_off)
