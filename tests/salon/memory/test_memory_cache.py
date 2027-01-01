@@ -266,6 +266,163 @@ async def test_partial_consolidation_drops_old_cache(test_db, memory_checkpointe
     assert cached.notes == actual.notes
 
 
+async def test_overlapping_consolidations_never_leave_the_older_memory(fake_redis):
+    """Lượt 1 đọc lại cả ba mục (giữ "cũ" trong tay) rồi dừng NGAY SAU lần
+    đọc thứ ba. Lượt 2 chạy trọn vẹn qua store gốc: Mongo "mới", cache xác
+    nhận "mới". Mở lượt 1 ra. `read_memory_cached` phải vẫn ra "mới" —
+    `cache_refresh` lấy số hiệu của khoá TRƯỚC khi đọc, nên lượt 2 vượt qua
+    số đó trong lúc lượt 1 còn bị chặn, và bản "cũ" lượt 1 đang cầm không
+    được xác nhận khi nó tỉnh dậy."""
+    inner = InMemoryStore()
+    user_id = f"khach-{uuid.uuid4().hex}"
+    namespace = (MEMORY_NAMESPACE, user_id)
+    gate = asyncio.Event()
+
+    class _PauseAfterThirdReload:
+        """Đọc cả ba mục bình thường (giữ giá trị trong tay), rồi dừng ngay
+        SAU lần đọc thứ ba — không đọc sớm hơn cả nghĩa, không đọc muộn hơn."""
+
+        def __init__(self, inner: BaseStore) -> None:
+            self._inner = inner
+            self.reads = 0
+            self.reached_third = asyncio.Event()
+
+        async def aget(self, namespace, key, **kwargs):
+            self.reads += 1
+            value = await self._inner.aget(namespace, key, **kwargs)
+            if self.reads == 3:
+                self.reached_third.set()
+                await gate.wait()
+            return value
+
+        async def aput(self, namespace, key, value, **kwargs):
+            return await self._inner.aput(namespace, key, value, **kwargs)
+
+    paused = _PauseAfterThirdReload(inner)
+
+    first = asyncio.ensure_future(long_term_module._write_and_refresh(
+        paused, user_id, namespace, CustomerMemory(preferences=["cũ"]), now_utc(),
+    ))
+    await paused.reached_third.wait()
+
+    await long_term_module._write_and_refresh(
+        inner, user_id, namespace, CustomerMemory(preferences=["mới"]), now_utc(),
+    )
+
+    gate.set()
+    await first
+
+    cached = await read_memory_cached(inner, user_id)
+    assert cached.preferences == ["mới"]
+
+
+async def test_refresh_read_failure_leaves_the_key_untrusted(
+        test_db, memory_checkpointer, fake_redis, monkeypatch):
+    """Ba `aput` ghi Mongo THÀNH CÔNG, nhưng bước đọc lại (trong `finally`,
+    để làm mới cache) lỗi — `cache_refresh` tự log (`key`, `error_type`) và
+    để khoá hết được tin, không ném ra ngoài. `consolidate_memory` vẫn trả
+    `True` (phần ghi Mongo, việc chính, đã xong xuôi); lần đọc kế tiếp bỏ
+    Redis, lấy đúng bản MỚI từ Mongo."""
+    user = _user("0901234621")
+    user_id = str(user.id)
+    inner = InMemoryStore()
+
+    class _FailOnReloadStore:
+        def __init__(self, inner):
+            self._inner = inner
+            self._aget_calls = 0
+
+        async def aget(self, namespace, key, **kwargs):
+            self._aget_calls += 1
+            # 3 lần đầu: `read_memory` ở đầu `consolidate_memory` đọc bản cũ.
+            # Từ lần thứ 4: bước đọc lại để làm mới cache (trong `finally`).
+            if self._aget_calls > 3:
+                raise RuntimeError("mongo lỗi lúc đọc lại để làm mới cache")
+            return await self._inner.aget(namespace, key, **kwargs)
+
+        async def aput(self, namespace, key, value, **kwargs):
+            return await self._inner.aput(namespace, key, value, **kwargs)
+
+    # Làm ấm trước: có khoá đang được tin thì mới thấy nó bị mất tin.
+    await read_memory_cached(inner, user_id)
+    failing = _FailOnReloadStore(inner)
+    thread_id = f"thread-{uuid.uuid4().hex}"
+    await _seed_thread(memory_checkpointer, thread_id, [
+        HumanMessage("chị muốn làm nail"),
+        AIMessage("Dạ, anh chị muốn ngày nào ạ?"),
+    ])
+    model = scripted([CustomerMemory(preferences=["mới"])], tags=("memory",))
+    monkeypatch.setattr(long_term_module, "build_chat_model", lambda **kwargs: model)
+
+    ok = await consolidate_memory(
+        test_db, failing, user, previous_thread_id=thread_id, now=now_utc(),
+    )
+    assert ok is True
+
+    again = await read_memory_cached(inner, user_id)
+    assert again.preferences == ["mới"]
+
+
+async def test_cancelled_mid_write_distrusts_a_previously_confirmed_key(fake_redis):
+    """Lượt gom TRƯỚC đã ghi + xác nhận cache thành công. Lượt gom SAU bị
+    HUỶ ngay giữa lần `aput` thứ hai (vd tắt tiến trình) — Mongo kết thúc ở
+    trạng thái MỘT PHẦN: mục đầu đã đổi, mục sau vẫn giữ bản của lượt trước
+    (lần `aput` đó không bao giờ chạy). Không `distrust(key)`, bản cache CŨ
+    (của lượt trước, đã xác nhận THẬT) vẫn còn nguyên trong Redis và VẪN
+    ĐƯỢC TIN — sai, vì Mongo đã đổi mục đầu. `distrust(key)` (đồng bộ, gọi
+    trong nhánh `except asyncio.CancelledError` của `_write_and_refresh`)
+    khiến lần đọc kế tiếp bỏ qua Redis, lấy đúng trạng thái MỘT PHẦN thật từ
+    Mongo."""
+    inner = InMemoryStore()
+    user_id = f"khach-{uuid.uuid4().hex}"
+    namespace = (MEMORY_NAMESPACE, user_id)
+
+    # Lượt 1: ghi + xác nhận cache thành công.
+    await long_term_module._write_and_refresh(
+        inner, user_id, namespace,
+        CustomerMemory(preferences=["cũ"], notes=["ghi chú cũ"]), now_utc(),
+    )
+    warmed = await read_memory_cached(inner, user_id)
+    assert warmed.preferences == ["cũ"] and warmed.notes == ["ghi chú cũ"]
+
+    # Lượt 2: huỷ NGAY GIỮA lần `aput` thứ hai ("notes") — lần `aput` đó
+    # không bao giờ tới được `inner`.
+    gate = asyncio.Event()
+
+    class _StallOnSecondPut:
+        def __init__(self, inner):
+            self._inner = inner
+            self._puts = 0
+
+        async def aget(self, namespace, key, **kwargs):
+            return await self._inner.aget(namespace, key, **kwargs)
+
+        async def aput(self, namespace, key, value, **kwargs):
+            self._puts += 1
+            if self._puts == 2:
+                await gate.wait()
+            return await self._inner.aput(namespace, key, value, **kwargs)
+
+    stalling = _StallOnSecondPut(inner)
+    task = asyncio.ensure_future(long_term_module._write_and_refresh(
+        stalling, user_id, namespace,
+        CustomerMemory(preferences=["mới"], notes=["ghi chú mới"]), now_utc(),
+    ))
+    await asyncio.sleep(0.02)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    # Mongo giờ MỘT PHẦN: preferences đã đổi, notes vẫn của lượt 1.
+    actual = await read_memory(inner, user_id)
+    assert actual.preferences == ["mới"]
+    assert actual.notes == ["ghi chú cũ"]
+
+    cached = await read_memory_cached(inner, user_id)
+    assert cached.preferences == actual.preferences
+    assert cached.notes == actual.notes
+
+
 async def test_timeout_during_write_still_caches_the_final_memory(
         test_db, memory_checkpointer, fake_redis, monkeypatch):
     """Huỷ `consolidate_memory` ĐÚNG lúc `aput` đứng chờ `gate`, thả `gate`,

@@ -37,7 +37,7 @@ from app.core.clock import to_local
 from app.core.config import settings
 from app.core.logging import get_logger
 from app.core.text import single_line
-from app.infrastructure.redis import cache_delete, cache_get_or_load, cache_set
+from app.infrastructure.redis import cache_get_or_load, cache_refresh, distrust
 from app.models.user import User
 
 logger = get_logger(__name__)
@@ -311,17 +311,18 @@ async def _write_and_refresh(
     store: BaseStore, user_id: str, namespace: tuple[str, str],
     cleaned: CustomerMemory, now: datetime,
 ) -> None:
-    """Ba `aput` rồi làm mới cache Redis (L1) với bản VỪA ghi — chạy thành
-    task riêng (`_INFLIGHT`), huỷ `consolidate_memory` giữa chừng không dừng
-    được luồng này (`asyncio.shield`). `finally` PHẢI nằm trong coroutine này:
-    đặt ở `consolidate_memory` thì khi bị huỷ, `finally` ở đó cũng bị huỷ theo
-    — cache sẽ giữ bản trí nhớ CŨ suốt 30 phút dù Mongo đã có bản mới.
+    """Ba `aput` rồi làm mới cache Redis (L1) bằng `cache_refresh` (tự đọc
+    lại Mongo và tự log/untrust lỗi — không cần `try/except` riêng ở đây).
+    Chạy thành task trong `_INFLIGHT`, `consolidate_memory` huỷ giữa chừng
+    không dừng được (`asyncio.shield`); `finally` phải nằm TRONG hàm này, vì
+    huỷ ở `consolidate_memory` sẽ huỷ luôn `finally` đặt ở đó.
 
-    Lỗi `aput` (giữa ba lần ghi) vẫn ném ra ngoài sau `finally` — nơi gọi
-    (`consolidate_memory`) bắt và trả `False`. Lỗi ở bước làm mới cache (đọc
-    lại hoặc `cache_set`) chỉ log, không ảnh hưởng kết quả `aput` — thà bỏ bản
-    nhớ cache (`cache_delete`, đọc lại Mongo lượt sau) còn hơn để cache dính
-    một bản chỉ đọc được MỘT PHẦN của ba khoá vừa ghi."""
+    Lỗi `aput` thường vẫn ném ra ngoài sau `finally` (`cache_refresh` vẫn
+    chạy, khớp cache với Mongo dù chỉ ghi được một phần). Bị HUỶ ngay giữa
+    một `aput` thì chỉ `distrust(key)` rồi ném lại, không gọi `cache_refresh`
+    — task có thể không bao giờ được lịch chạy tiếp để `await` nó."""
+    key = memory_cache_key(user_id)
+    cancelled = False
     try:
         await store.aput(namespace, "preferences",
                          {"data": cleaned.preferences, "updated_at": now.isoformat()})
@@ -332,14 +333,17 @@ async def _write_and_refresh(
                 "data": {"day": cleaned.last_visit.day.isoformat(), "lines": cleaned.last_visit.lines},
                 "updated_at": now.isoformat(),
             })
+    except asyncio.CancelledError:
+        cancelled = True
+        distrust(key)
+        raise
     finally:
-        key = memory_cache_key(user_id)
-        try:
-            fresh = await _load_memory(store, user_id)
-            await cache_set(key, fresh, MEMORY_CACHE_TTL_SECONDS, encode=lambda memory: memory.model_dump_json())
-        except Exception as exc:
-            logger.warning("memory_cache_refresh_failed", extra={"user_id": user_id, **_safe_error_extra(exc)})
-            await cache_delete(key)
+        if not cancelled:
+            await cache_refresh(
+                key, MEMORY_CACHE_TTL_SECONDS,
+                lambda: _load_memory(store, user_id),
+                encode=lambda memory: memory.model_dump_json(),
+            )
 
 
 async def _run_shielded_write(
