@@ -29,10 +29,17 @@ from app.agents.salon.memory import long_term as long_term_module
 from app.agents.salon.memory import store as memory_store_module
 from app.agents.salon.turn import run as run_module
 from app.infrastructure import redis as redis_module
+from app.services.appointment import AppointmentService
 from tests.conftest import TEST_DB_NAME, TEST_MONGO_URI
 from tests.fake_redis import FakeAsyncRedis
 from tests.fakes import tool_call
-from tests.salon.subagents import a_user, default_hours, result, seed_mock_catalogue
+from tests.salon.subagents import (
+    a_user,
+    default_hours,
+    result,
+    seed_mock_catalogue,
+    tomorrow_at,
+)
 from tests.salon.turn.test_run import (  # noqa: F401
     completed,
     haircut_price,
@@ -132,11 +139,15 @@ async def _drain_background_work() -> None:
     """Đợi việc chạy nền của MỘT lượt (vd. gom trí nhớ dài hạn — `_shielded`
     trong `run.py`, `long_term.py`) xong HẲN trước khi đổi pha (ấm/đo/xoá bộ
     đếm) — không đợi thì việc nền của lượt trước có thể ghi Mongo SAU khi ta
-    đã xoá bộ đếm, làm lượt sau bị tính nhầm việc của lượt trước."""
+    đã xoá bộ đếm, làm lượt sau bị tính nhầm việc của lượt trước. Assert sau
+    khi chờ: hết hạn (3s) mà vẫn còn việc treo đó thì test phải hỏng rõ ràng,
+    không được âm thầm đếm tiếp như thể đã xong."""
     if run_module._INFLIGHT:
         await asyncio.wait(set(run_module._INFLIGHT), timeout=3)
+        assert not run_module._INFLIGHT, "turn background work still pending after 3s"
     if long_term_module._INFLIGHT:
         await asyncio.wait(set(long_term_module._INFLIGHT), timeout=3)
+        assert not long_term_module._INFLIGHT, "memory consolidation still pending after 3s"
 
 
 async def _run_price_turn(db, user, monkeypatch):
@@ -149,7 +160,8 @@ async def _run_price_turn(db, user, monkeypatch):
     return completed(await turn(db, user, "cắt tóc nữ giá bao nhiêu em"))
 
 
-async def _scripted_turn_table(db, counter: CommandCounter, monkeypatch, phone: str) -> dict[str, int]:
+async def _scripted_turn_table(
+        db, counter: CommandCounter, monkeypatch, phone: str, *, before_warm_up=None) -> dict[str, int]:
     """Seed, một lượt ấm, đợi việc nền, xoá bộ đếm, MỘT lượt đo, đợi việc nền
     lần nữa — dùng CHUNG cho ca Redis bật lẫn tắt để hai bảng so được thẳng
     với nhau (cùng là "lượt thứ hai"). Trả về bản chụp collection->số lệnh
@@ -158,15 +170,21 @@ async def _scripted_turn_table(db, counter: CommandCounter, monkeypatch, phone: 
     Các assert ở giữa không phụ thuộc Redis bật hay tắt — chúng xác nhận
     listener THẬT SỰ đếm được trên từng collection mà lượt đo sau đó kỳ vọng
     bằng 0 (Redis bật) hay lớn hơn 0 (Redis tắt); một listener ghi rỗng sẽ bị
-    bắt ngay ở đây thay vì âm thầm cho qua."""
+    bắt ngay ở đây thay vì âm thầm cho qua.
+
+    `before_warm_up(db, user, ids)`: móc tuỳ chọn chạy SAU khi tạo khách,
+    TRƯỚC lượt ấm (vd. đặt sẵn một lịch hẹn có dịch vụ) — không ảnh hưởng hai
+    test gốc vì mặc định là `None`."""
     await default_hours(db)
-    await seed_mock_catalogue(db)
+    ids = await seed_mock_catalogue(db)
     # `upsert_many`/`set_hours` tự ghi ngay vào Mongo (rồi ghi đè bản nhớ Redis
     # nếu Redis đang bật — điểm 2 của plan); các lệnh insert/update ở đây luôn
     # xảy ra dù Redis bật hay tắt.
     assert counter.calls_to("services") > 0, counter.table()
     assert counter.calls_to("shop_hours") > 0, counter.table()
     user = await a_user(db, phone=phone)
+    if before_warm_up is not None:
+        await before_warm_up(db, user, ids)
 
     warm_up = await _run_price_turn(db, user, monkeypatch)
     assert warm_up["answer"] == GOOD_ANSWER
@@ -220,6 +238,10 @@ async def test_price_turn_without_redis_still_reads_mongo(test_db, monkeypatch, 
 
     for name in sorted(REDIS_SAVED_COLLECTIONS):
         assert table_off.get(name, 0) > 0, (name, table_on, table_off)
+    # Trí nhớ khách đọc ĐÚNG MỘT lần mỗi lượt (`SnapshotHolder` L0 giữ trong
+    # RAM suốt lượt — điểm 6 của plan); mất cái giữ đó (đọc lại mỗi vòng gọi
+    # model) sẽ làm con số này tăng mà vòng lặp `>0` ở trên không bắt được.
+    assert table_off.get("salon_memories", 0) == 3, table_off
     assert table_off.get("rate_limits", 0) > table_on.get("rate_limits", 0), (table_on, table_off)
 
     other = (set(table_on) | set(table_off)) - REDIS_SAVED_COLLECTIONS - {"rate_limits"}
@@ -229,3 +251,24 @@ async def test_price_turn_without_redis_still_reads_mongo(test_db, monkeypatch, 
         if table_on.get(name, 0) != table_off.get(name, 0)
     }
     assert not mismatches, (table_on, table_off)
+
+
+async def test_customer_with_an_appointment_reads_names_from_redis(
+        test_db, monkeypatch, counted_mongo, fake_redis):
+    """Khách đã có MỘT lịch hẹn kèm dịch vụ TRƯỚC lượt ấm — mỗi lượt,
+    `load_snapshot` (`app/agents/salon/shared/context.py`) tra tên dịch vụ
+    của lịch sắp tới qua `ServiceCatalogService.lookup_by_ids` để dựng dòng
+    "CONFIRMED BOOKINGS" trong bối cảnh, DÙ câu hỏi của khách không liên quan
+    gì tới lịch đó. Đường tra này khác với `search_services`/`list()` (dùng
+    cho câu hỏi giá) nhưng đi CHUNG một khoá Redis (`services:all:<db>`),
+    nên lượt đo vẫn phải thấy `services == 0`."""
+    counted_db, counter = counted_mongo
+
+    async def book_haircut_tomorrow(db, user, ids):
+        await AppointmentService(db).create(
+            user, tomorrow_at(10), None, service_ids=[ids["Cắt tóc nữ"]])
+
+    table = await _scripted_turn_table(
+        counted_db, counter, monkeypatch, phone="0933333333", before_warm_up=book_haircut_tomorrow)
+
+    assert table.get("services", 0) == 0, table
