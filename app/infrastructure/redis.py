@@ -17,12 +17,9 @@ writer (a seed script, e.g. `scripts/seed_services.py`) is the deliberate,
 accepted exception: it writes under its own process token, so the running
 app's next read of that key is an ordinary miss, reloaded from Mongo.
 
-A separate, already-settled case: `ServiceCatalogService.upsert_many` forces
-an extra `refresh_cache()` call after a partial failure from another process
-(the seed script). That refresh does not shorten the in-flight-read race
-above — it replaces a value THIS app already trusts (confirmed under its own
-token) with a fresh read, for the case where the other process's write left
-Mongo ahead of what this app's cache still shows.
+After a partly failed import, `ServiceCatalogService.upsert_many` still calls
+`refresh_cache()`: the script overwrites Redis with its own token, so the
+running app misses and reloads instead of serving the prices it trusted.
 """
 import asyncio
 import time

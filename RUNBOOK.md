@@ -107,9 +107,9 @@ Bốn khoá Azure hay điền sai:
 
 ### Redis (tuỳ chọn)
 
-`REDIS_URL` có mật khẩu thì phải percent-encode các ký tự đặc biệt (vd. `@` →
-`%40`) — driver phân tách URL theo khuôn `redis://[:password@]host:port/db`,
-`@`/`:` không mã hoá trong mật khẩu sẽ bị hiểu nhầm thành ranh giới host/port.
+`REDIS_URL` có mật khẩu thì phải percent-encode mọi ký tự đặc biệt, nhất là
+`/` → `%2F`, `#` → `%23`, `?` → `%3F`, `[` → `%5B`, `%` → `%25`. Mật khẩu sinh
+ngẫu nhiên kiểu base64 hay có `/`.
 URL sai khuôn dạng **không làm app tắt**: Redis coi như không bật (giống bỏ
 trống `REDIS_URL`), kèm một cảnh báo lúc khởi động; app vẫn chạy bằng Mongo.
 
