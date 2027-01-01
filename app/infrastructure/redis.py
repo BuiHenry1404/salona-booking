@@ -481,9 +481,10 @@ async def counter_hit(key: str, window_s: int) -> Optional[int]:
     không có hạn (khoá đã có hạn thì NX không đụng vào), không đổi số trả về
     (`results[1]`, kết quả của INCR). Đang nghỉ hay lỗi kết nối → `None`, nơi
     gọi tự quay về đếm bằng MongoDB; `CancelledError` ném lại, không trả
-    `None`. Giá trị đọc được không phải số nguyên (`ResponseError`/WRONGTYPE,
-    `UnicodeDecodeError` — dữ liệu hỏng) cũng trả `None` nhưng KHÔNG tính là
-    Redis hỏng, giống cách `cache_get_or_load` xử lý lỗi decode."""
+    `None`. Redis từ chối lệnh (`ResponseError`: giá trị hỏng, hết bộ nhớ, chỉ
+    đọc) hay `UnicodeDecodeError` cũng trả `None` nhưng KHÔNG tính là Redis
+    hỏng. `EXPIRE NX` cần Redis 7 trở lên; bản cũ hơn từ chối cả giao dịch nên
+    mọi lời gọi sẽ đếm bằng MongoDB."""
     client = _readable_client()
     if client is None:
         return None
