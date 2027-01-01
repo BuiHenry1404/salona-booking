@@ -651,6 +651,13 @@ async def test_context_middleware_reads_memory_once_per_turn_with_redis(test_db,
     inner = InMemoryStore()
     await _seed(inner, user_id, preferences=["thích sơn gel"])
 
+    # Token rule (Task 3 review round 1): một khoá CHƯA TỪNG được xác nhận bỏ
+    # qua GET ở lần đọc đầu (coi là cache miss bình thường, không gọi Redis
+    # vô ích) — làm ấm cache trước để phép đo dưới đây đúng là "mỗi lượt gọi
+    # Redis đúng một lần", không lẫn với lần đầu tiên luôn bị bỏ qua.
+    await read_memory_cached(inner, user_id)
+    fake_redis.get_calls.clear()
+
     holder = await _make_holder(test_db, user, turn_id="turn-redis")
     ctx = _ctx(user, holder, turn_id="turn-redis")
     mw = context_module.ContextMiddleware(test_db, holder, store=inner)
