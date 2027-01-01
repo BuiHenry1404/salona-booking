@@ -311,21 +311,16 @@ async def _write_and_refresh(
     store: BaseStore, user_id: str, namespace: tuple[str, str],
     cleaned: CustomerMemory, now: datetime,
 ) -> None:
-    """Ba `aput` rồi làm mới cache Redis (L1) bằng `cache_refresh` (đọc LẠI
-    Mongo tại đúng lúc ghi Redis, tránh lỗ hổng thứ tự khi hai lượt gom chồng
-    nhau — xem docstring `cache_refresh`; nó tự log lỗi loader/ghi và để khoá
-    hết được tin khi hỏng, nên không cần bọc thêm `try/except` ở đây). Chạy
-    thành task riêng (`_INFLIGHT`), huỷ `consolidate_memory` giữa chừng không
-    dừng được luồng này (`asyncio.shield`). `finally` PHẢI nằm trong coroutine
-    này: đặt ở `consolidate_memory` thì khi bị huỷ, `finally` ở đó cũng bị
-    huỷ theo.
+    """Ba `aput` rồi làm mới cache Redis (L1) bằng `cache_refresh` (tự đọc
+    lại Mongo và tự log/untrust lỗi — không cần `try/except` riêng ở đây).
+    Chạy thành task trong `_INFLIGHT`, `consolidate_memory` huỷ giữa chừng
+    không dừng được (`asyncio.shield`); `finally` phải nằm TRONG hàm này, vì
+    huỷ ở `consolidate_memory` sẽ huỷ luôn `finally` đặt ở đó.
 
-    Lỗi `aput` thường (giữa ba lần ghi) vẫn ném ra ngoài sau `finally` — nơi
-    gọi (`consolidate_memory`) bắt và trả `False`; `finally` vẫn thử
-    `cache_refresh` để cache khớp với Mongo (dù chỉ ghi được một phần). Bị
-    HUỶ ngay giữa một `aput` (vd tắt tiến trình) thì khác: không gì đảm bảo
-    còn được lịch để `await` tiếp, nên chỉ `distrust(key)` (đồng bộ, không
-    `await`) rồi ném lại — bỏ qua `cache_refresh` thay vì có thể treo."""
+    Lỗi `aput` thường vẫn ném ra ngoài sau `finally` (`cache_refresh` vẫn
+    chạy, khớp cache với Mongo dù chỉ ghi được một phần). Bị HUỶ ngay giữa
+    một `aput` thì chỉ `distrust(key)` rồi ném lại, không gọi `cache_refresh`
+    — task có thể không bao giờ được lịch chạy tiếp để `await` nó."""
     key = memory_cache_key(user_id)
     cancelled = False
     try:

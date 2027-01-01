@@ -266,61 +266,49 @@ async def test_partial_consolidation_drops_old_cache(test_db, memory_checkpointe
     assert cached.notes == actual.notes
 
 
-async def test_overlapping_consolidations_never_leave_the_older_memory(fake_redis, monkeypatch):
-    """Hai lượt gom chồng nhau cho MỘT khách (Task 4b, `cache_refresh` của
-    Task 3). Lượt 1 ghi Mongo "cũ" xong, NHƯNG bị chặn ngay trước khi gọi
-    `cache_refresh` (mô phỏng "lệnh SET của nó tới sau cùng": bước làm mới
-    cache của nó — đọc lại Mongo RỒI ghi Redis — chỉ thật sự chạy SAU KHI lượt
-    2 đã xong hẳn). Lượt 2 ghi Mongo "mới" và tự làm mới cache TRỌN VẸN trong
-    lúc lượt 1 còn bị chặn. Mở chặn: lượt 1 giờ mới gọi `cache_refresh`.
-
-    `cache_refresh` lấy số hiệu của khoá (`_begin_write`) NGAY LÚC ĐƯỢC GỌI,
-    rồi mới đọc lại Mongo — nên dù bị hoãn cỡ nào, khi lượt 1 cuối cùng cũng
-    chạy, nó tự đọc lại Mongo NGAY LÚC ĐÓ và thấy "mới" (lượt 2 đã ghi xong từ
-    trước), không phải bản "cũ" nó từng thấy khi TỰ TÍNH giá trị sớm. Version
-    của nó (sau lượt 2) cũng là version MỚI NHẤT nên được xác nhận — nhưng
-    xác nhận đúng giá trị "mới", không phải "cũ".
-
-    Lỗ hổng mà `cache_refresh` vá: nếu nơi gọi tự đọc Mongo SỚM (trước khi bị
-    hoãn) rồi mới gọi `cache_set` với giá trị đã tính sẵn đó (cách cũ,
-    `_write_and_refresh` trước Task 4b) thì giá trị bị hoãn tới sau cùng vẫn
-    là "cũ" — và vì `_begin_write` của nó cũng đến sau cùng (không ai bắt đầu
-    ghi sau nó), nó vẫn được xác nhận, đè "cũ" lên "mới". Xác nhận bằng
-    mutation test trong báo cáo (đổi `_write_and_refresh` về đọc sớm + gọi
-    `cache_set`, chặn đúng chỗ tương đương): bài đó FAIL, bài này PASS."""
+async def test_overlapping_consolidations_never_leave_the_older_memory(fake_redis):
+    """Lượt 1 đọc lại cả ba mục (giữ "cũ" trong tay) rồi dừng NGAY SAU lần
+    đọc thứ ba. Lượt 2 chạy trọn vẹn qua store gốc: Mongo "mới", cache xác
+    nhận "mới". Mở lượt 1 ra. `read_memory_cached` phải vẫn ra "mới" —
+    `cache_refresh` lấy số hiệu của khoá TRƯỚC khi đọc, nên lượt 2 vượt qua
+    số đó trong lúc lượt 1 còn bị chặn, và bản "cũ" lượt 1 đang cầm không
+    được xác nhận khi nó tỉnh dậy."""
     inner = InMemoryStore()
     user_id = f"khach-{uuid.uuid4().hex}"
     namespace = (MEMORY_NAMESPACE, user_id)
-
     gate = asyncio.Event()
-    reached_refresh = asyncio.Event()
-    original_cache_refresh = long_term_module.cache_refresh
-    seen = False
 
-    async def _gated_cache_refresh(key, ttl_s, loader, *, encode):
-        nonlocal seen
-        if not seen:
-            seen = True
-            reached_refresh.set()
-            await gate.wait()
-        return await original_cache_refresh(key, ttl_s, loader, encode=encode)
+    class _PauseAfterThirdReload:
+        """Đọc cả ba mục bình thường (giữ giá trị trong tay), rồi dừng ngay
+        SAU lần đọc thứ ba — không đọc sớm hơn cả nghĩa, không đọc muộn hơn."""
 
-    monkeypatch.setattr(long_term_module, "cache_refresh", _gated_cache_refresh)
+        def __init__(self, inner: BaseStore) -> None:
+            self._inner = inner
+            self.reads = 0
+            self.reached_third = asyncio.Event()
+
+        async def aget(self, namespace, key, **kwargs):
+            self.reads += 1
+            value = await self._inner.aget(namespace, key, **kwargs)
+            if self.reads == 3:
+                self.reached_third.set()
+                await gate.wait()
+            return value
+
+        async def aput(self, namespace, key, value, **kwargs):
+            return await self._inner.aput(namespace, key, value, **kwargs)
+
+    paused = _PauseAfterThirdReload(inner)
 
     first = asyncio.ensure_future(long_term_module._write_and_refresh(
-        inner, user_id, namespace, CustomerMemory(preferences=["cũ"]), now_utc(),
+        paused, user_id, namespace, CustomerMemory(preferences=["cũ"]), now_utc(),
     ))
-    # Lượt 1 đã ghi xong Mongo "cũ", sắp gọi `cache_refresh` thì bị chặn.
-    await reached_refresh.wait()
+    await paused.reached_third.wait()
 
-    # Lượt 2 chạy XONG HẲN (ghi Mongo "mới" + tự làm mới cache) trong khi
-    # lượt 1 còn bị chặn.
     await long_term_module._write_and_refresh(
         inner, user_id, namespace, CustomerMemory(preferences=["mới"]), now_utc(),
     )
 
-    # Mở chặn: lượt 1 giờ mới thật sự gọi `cache_refresh` — nó tự đọc lại
-    # Mongo NGAY LÚC NÀY, sau khi lượt 2 đã ghi xong.
     gate.set()
     await first
 
