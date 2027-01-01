@@ -294,6 +294,37 @@ async def test_lookup_survives_a_failing_catalogue_load(catalog, fake_redis, ids
     assert looked[ids["Sơn gel"]].name == "Sơn gel"
 
 
+async def test_lookup_cache_failure_logs_error_type_only(catalog, fake_redis, ids, monkeypatch):
+    secret = "chi tiết nhạy cảm không được lộ ra log"
+    fake_redis.store.clear()  # ép cache miss để `loader()` (bị boom) thật sự chạy
+
+    async def _boom(self, *args, **kwargs):
+        raise RuntimeError(secret)
+
+    monkeypatch.setattr(ServiceRepository, "find_all", _boom)
+
+    class _RecordingLogger:
+        def __init__(self):
+            self.calls = []
+
+        def warning(self, event, **kwargs):
+            self.calls.append((event, kwargs))
+
+    recorder = _RecordingLogger()
+    from app.services import service_catalog as service_catalog_module
+
+    monkeypatch.setattr(service_catalog_module, "logger", recorder)
+
+    await catalog.lookup_by_ids([ids["Sơn gel"]])
+
+    assert recorder.calls
+    for event, kwargs in recorder.calls:
+        assert secret not in event
+        assert secret not in repr(kwargs)
+        assert "error_type" in kwargs
+        assert "error" not in kwargs
+
+
 async def test_service_tools_read_catalog_once(test_db, catalog, fake_redis, monkeypatch, ids):
     from app.agents.salon.subagents.dispatch import RunContext
     from app.agents.salon.subagents.service.tools import make_service_tools

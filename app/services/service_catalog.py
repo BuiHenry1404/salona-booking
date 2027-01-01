@@ -112,7 +112,7 @@ class ServiceCatalogService:
             cached = await self._load_all()
             by_id = {str(s.id): s for s in cached}
         except Exception as exc:
-            logger.warning("service_lookup_cache_failed", error=str(exc), error_type=type(exc).__name__)
+            logger.warning("service_lookup_cache_failed", error_type=type(exc).__name__)
             return await self.repo.find_valid_by_ids(canonical_ids)
 
         missing = [i for i in canonical_ids if i not in by_id]
