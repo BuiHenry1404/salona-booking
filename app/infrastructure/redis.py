@@ -164,8 +164,8 @@ def _next_version(key: str) -> int:
     return version
 
 
-def _make_token(version: int) -> str:
-    return f"{_PROCESS_ID}:{version}"
+def _make_token(key: str, version: int) -> str:
+    return f"{_PROCESS_ID}:{key}:{version}"
 
 
 def _tag(token: str, payload: str) -> str:
@@ -191,7 +191,7 @@ def _begin_write(key: str) -> tuple[int, str]:
     `_finish_write` được — một lệnh bị cancel/lỗi/encode hỏng không bao giờ
     tới đó."""
     version = _next_version(key)
-    token = _make_token(version)
+    token = _make_token(key, version)
     _confirmed.pop(key, None)
     return version, token
 

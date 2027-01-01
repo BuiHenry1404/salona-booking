@@ -1049,3 +1049,34 @@ async def test_url_missing_scheme_disables_redis_without_crashing(monkeypatch):
 
     assert redis_module.get_redis() is None
     assert await redis_module.ping_redis() is False
+
+
+async def test_token_includes_key_so_cross_key_collision_is_a_miss(fake_redis):
+    """Hai khách A, B cùng được xác nhận ở version 1 — token của A không được
+    khớp token đã xác nhận của B dù cả hai cùng số version và cùng tiến
+    trình. Ghi THẬT cho B trước (để `_confirmed["memory:db:B"]` là token
+    THẬT của B), rồi một giá trị của A (token đúng khuôn, nhưng của key
+    khác) bị đặt nhầm vào Redis dưới khoá của B: phải là cache miss bình
+    thường, không được trả về bí mật của A. Với token cũ (không gồm `key`)
+    hai token này trùng hệt nhau vì cùng version — đây là regression test
+    cho chính lỗi đó."""
+    await put("memory:db:A", "bí mật của A", 60, encode=lambda v: v)
+    raw_from_a = fake_redis.store["memory:db:A"]
+    await put("memory:db:B", "giá trị thật của B", 60, encode=lambda v: v)
+    fake_redis.store["memory:db:B"] = raw_from_a
+
+    async def loader():
+        return "mongo-value-for-b"
+
+    value = await redis_module.cache_get_or_load(
+        "memory:db:B", 60, loader, encode=lambda v: v, decode=lambda v: v
+    )
+
+    assert value == "mongo-value-for-b"
+
+
+async def test_make_token_includes_the_key():
+    token_a = redis_module._make_token("memory:db:A", 1)
+    token_b = redis_module._make_token("memory:db:B", 1)
+    assert token_a != token_b
+    assert ":memory:db:A:" in f":{token_a}:"
