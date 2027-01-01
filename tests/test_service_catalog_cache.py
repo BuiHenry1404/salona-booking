@@ -6,6 +6,7 @@ import json
 import pytest
 
 from app.core.errors import UnknownServiceError
+from app.infrastructure import redis as redis_module
 from app.models.service import Service
 from app.repositories.service import ServiceRepository
 from app.services.service_catalog import ServiceCatalogService, services_cache_key
@@ -229,6 +230,58 @@ async def test_partial_upsert_failure_still_refreshes_the_written_row(catalog, f
 
     [cached_gel] = await catalog.search("sơn gel")
     assert cached_gel.price_min == 200000
+
+
+async def test_partial_upsert_failure_is_visible_to_another_process(
+    catalog, fake_redis, monkeypatch
+):
+    """Task 3 review round 2, finding 1: `distrust()` chỉ đổi bộ nhớ của
+    TIẾN TRÌNH NÀY. Nếu `seed_services.py --overwrite` (một tiến trình khác)
+    thất bại giữa chừng, tiến trình APP đang chạy vẫn giữ token xác nhận CŨ
+    của chính nó, không hề hay biết — nếu script chỉ gọi `distrust()` mà
+    không ghi gì vào Redis, app có thể phục vụ giá CŨ tới hết TTL dù dòng mới
+    đã nằm trong Mongo. `upsert_many` phải gọi thêm `refresh_cache()` sau
+    `distrust()` với lỗi thường — thao tác đó GHI ĐÈ Redis bằng token của
+    SCRIPT, khiến app (token khác) coi lần đọc sau là cache miss và tự đọc
+    lại Mongo, không cần biết gì về script.
+
+    Mô phỏng "hai tiến trình" bằng cách tráo `_PROCESS_ID`/`_confirmed`/
+    `_key_version` của `app.infrastructure.redis` — chỉ Redis giả (`fake_redis`)
+    là CHUNG giữa hai "tiến trình", đúng như Redis thật."""
+    await catalog.list()  # "app" đã đọc ấm, xác nhận bằng token của chính nó
+
+    real_find_one_and_update = catalog.repo.collection.find_one_and_update
+    calls = {"n": 0}
+
+    async def flaky(*args, **kwargs):
+        calls["n"] += 1
+        if calls["n"] == 2:
+            raise RuntimeError("mongo lỗi giữa chừng")
+        return await real_find_one_and_update(*args, **kwargs)
+
+    monkeypatch.setattr(catalog.repo.collection, "find_one_and_update", flaky)
+
+    app_process_id = redis_module._PROCESS_ID
+    app_confirmed = dict(redis_module._confirmed)
+    app_key_version = dict(redis_module._key_version)
+    redis_module._PROCESS_ID = "script-process"
+    redis_module._confirmed = {}
+    redis_module._key_version = {}
+    try:
+        with pytest.raises(RuntimeError):
+            await catalog.upsert_many(
+                [gel(price=777000), _haircut(price=999000)], overwrite=True
+            )
+    finally:
+        redis_module._PROCESS_ID = app_process_id
+        redis_module._confirmed = app_confirmed
+        redis_module._key_version = app_key_version
+
+    # "App" vẫn tưởng khoá của nó còn xác nhận (script không đổi gì trong bộ
+    # nhớ của app) — nhưng Redis giờ mang token của script, nên app phải miss
+    # và đọc lại Mongo, thấy đúng dòng script vừa ghi được.
+    [cached_gel] = await catalog.search("sơn gel")
+    assert cached_gel.price_min == 777000
 
 
 async def test_lookup_survives_a_failing_catalogue_load(catalog, fake_redis, ids, monkeypatch):

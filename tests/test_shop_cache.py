@@ -228,22 +228,27 @@ async def test_shop_cache_is_scoped_by_database(test_db, fake_redis):
 async def test_mongo_write_cancelled_inside_update_one_distrusts_the_key(
     test_db, fake_redis, monkeypatch
 ):
-    """Ruling B (Task 3 review round 1): `update_one` bị cancel giữa chừng —
-    `except BaseException: distrust(key); raise` phải chạy, để lần đọc kế
-    không tin thẳng bản Redis còn sót lại (nếu có), dù Mongo chưa chắc đã ghi
-    được gì."""
+    """Ruling B (Task 3 review round 1), siết lại ở review round 2 (finding
+    2): bản cũ của test này mock hẳn `update_one` nên Mongo KHÔNG BAO GIỜ đổi
+    — test đó qua kể cả khi `distrust()` là no-op, vì bản "rảnh" cũ và Mongo
+    thật (chưa ai sửa) tình cờ khớp nhau. Ở đây Mongo THẬT SỰ ghi "bận" xong
+    rồi coroutine mới bị cancel — chỉ `distrust()` hoạt động đúng mới khiến
+    lần đọc sau thấy "bận" thay vì bản "rảnh" cũ còn xác nhận trong Redis."""
     svc = ShopService(test_db)
     await svc.set_free()  # có một bản cache "rảnh" đã xác nhận trong Redis
 
-    async def cancelled_update_one(*args, **kwargs):
-        raise asyncio.CancelledError()
+    real_update_one = svc.status.update_one
 
-    monkeypatch.setattr(svc.status, "update_one", cancelled_update_one)
+    async def commits_then_cancels(*args, **kwargs):
+        await real_update_one(*args, **kwargs)  # Mongo THẬT SỰ ghi "bận" xong
+        raise asyncio.CancelledError()  # nhưng coroutine bị huỷ NGAY SAU ĐÓ
+
+    monkeypatch.setattr(svc.status, "update_one", commits_then_cancels)
 
     with pytest.raises(asyncio.CancelledError):
         await svc.set_busy(30)
 
-    # Mongo thực ra KHÔNG đổi (lệnh bị cancel) — khoá phải hết được xác nhận
-    # để lần đọc kế gọi lại Mongo thay vì tin thẳng bản Redis cũ.
+    # Mongo ĐÃ ghi "bận" — khoá phải hết được xác nhận để lần đọc sau thấy
+    # đúng, không phải bản "rảnh" cũ còn xác nhận trong Redis.
     status = await svc.get_status()
-    assert status.is_busy is False  # đúng với Mongo thật (chưa ai cập nhật được)
+    assert status.is_busy is True
