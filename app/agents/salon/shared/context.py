@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Awaitable, Callable
 from copy import deepcopy
 from datetime import date, datetime, timedelta
 from typing import Literal
@@ -540,6 +541,30 @@ class SnapshotHolder:
         # DB đổi (vd hai tool cùng vòng, một cái vừa duyệt đề xuất) không được
         # thành bối cảnh của cả lượt — đọc lại tới khi không ai báo cũ giữa chừng.
         self._generation = 0
+        # L0 trí nhớ dài hạn (Task 4): `salon_memories` không đổi giữa lượt
+        # (chỉ `consolidate_memory` ghi, chạy TRƯỚC Orchestrator) nên
+        # `mark_stale()` KHÔNG xoá `_memory_loaded` — khác `_snapshot`.
+        self._memory_loaded = False
+        self._memory_text: str | None = None
+        # Nhiều agent con/vòng gọi model cùng lượt có thể gọi `memory_once`
+        # đồng thời — khoá để `loader()` chạy nhiều nhất một lần dù bị vào
+        # cùng lúc, không chỉ tuần tự.
+        self._memory_lock = asyncio.Lock()
+
+    async def memory_once(self, loader: Callable[[], Awaitable[str | None]]) -> str | None:
+        """Gọi `loader()` tối đa một lần cho cả lượt. `loader()` ném ngoại lệ
+        thì KHÔNG đánh dấu đã nạp — ngoại lệ bay ra cho caller, vòng gọi model
+        sau trong cùng lượt được thử lại (store vừa lỗi tạm thời có thể sống
+        lại giữa chừng)."""
+        if self._memory_loaded:
+            return self._memory_text
+        async with self._memory_lock:
+            if self._memory_loaded:
+                return self._memory_text
+            text = await loader()
+            self._memory_text = text
+            self._memory_loaded = True
+        return self._memory_text
 
     async def current(self) -> TurnSnapshot:
         while self._snapshot is None:
