@@ -475,13 +475,15 @@ async def cache_delete(key: str) -> None:
 
 
 async def counter_hit(key: str, window_s: int) -> Optional[int]:
-    """Cộng 1 vào bộ đếm lời gọi AI trong giờ (Task 5), trả số mới. `SET key 0
-    EX window NX` rồi `INCR key` trong MỘT `pipeline(transaction=True)` — khoá
-    không bao giờ tồn tại mà thiếu hạn (NX không đụng TTL của khoá đã có, nên
-    lần gọi sau không gia hạn). Đang nghỉ, lỗi kết nối, hay bị cancel → `None`,
-    nơi gọi tự quay về đếm bằng MongoDB. Giá trị đọc được không phải số
-    nguyên (`ResponseError`/WRONGTYPE — dữ liệu hỏng) cũng trả `None` nhưng
-    KHÔNG tính là Redis hỏng, giống cách `cache_get_or_load` xử lý lỗi decode."""
+    """Cộng 1 vào bộ đếm lời gọi AI trong giờ (Task 5), trả số mới. MỘT
+    `pipeline(transaction=True)`: `SET key 0 EX window NX`, `INCR key`, rồi
+    `EXPIRE key window NX` — lệnh `EXPIRE NX` thứ ba chỉ để VÁ một khoá lỡ
+    không có hạn (khoá đã có hạn thì NX không đụng vào), không đổi số trả về
+    (`results[1]`, kết quả của INCR). Đang nghỉ hay lỗi kết nối → `None`, nơi
+    gọi tự quay về đếm bằng MongoDB; `CancelledError` ném lại, không trả
+    `None`. Giá trị đọc được không phải số nguyên (`ResponseError`/WRONGTYPE,
+    `UnicodeDecodeError` — dữ liệu hỏng) cũng trả `None` nhưng KHÔNG tính là
+    Redis hỏng, giống cách `cache_get_or_load` xử lý lỗi decode."""
     client = _readable_client()
     if client is None:
         return None
@@ -489,11 +491,12 @@ async def counter_hit(key: str, window_s: int) -> Optional[int]:
         async with client.pipeline(transaction=True) as pipe:
             pipe.set(key, 0, ex=window_s, nx=True)
             pipe.incr(key)
+            pipe.expire(key, window_s, nx=True)
             results = await pipe.execute()
     except asyncio.CancelledError:
         raise
-    except ResponseError as exc:
-        logger.warning("counter_hit_bad_value", key=key, error_type=type(exc).__name__)
+    except (ResponseError, UnicodeDecodeError) as exc:
+        logger.warning("counter_hit_rejected", key=key, error_type=type(exc).__name__)
         return None
     except Exception as exc:
         logger.warning("counter_hit_failed", key=key, error_type=type(exc).__name__)
@@ -515,6 +518,9 @@ async def counter_get(key: str) -> Optional[int]:
         value = await client.get(key)
     except asyncio.CancelledError:
         raise
+    except (ResponseError, UnicodeDecodeError) as exc:
+        logger.warning("counter_get_rejected", key=key, error_type=type(exc).__name__)
+        return None
     except Exception as exc:
         logger.warning("counter_get_failed", key=key, error_type=type(exc).__name__)
         _mark_failure()
