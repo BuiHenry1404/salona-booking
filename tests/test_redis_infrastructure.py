@@ -105,9 +105,13 @@ class _RecordingLogger:
 
     def __init__(self):
         self.calls: list[tuple[str, dict]] = []
+        self.info_calls: list[tuple[str, dict]] = []
 
     def warning(self, event, **kwargs):
         self.calls.append((event, kwargs))
+
+    def info(self, event, **kwargs):
+        self.info_calls.append((event, kwargs))
 
 
 @pytest.fixture(autouse=True)
@@ -1080,3 +1084,56 @@ async def test_make_token_includes_the_key():
     token_b = redis_module._make_token("memory:db:B", 1)
     assert token_a != token_b
     assert ":memory:db:A:" in f":{token_a}:"
+
+
+async def test_logs_redis_paused_once_when_pause_starts(fake_redis, monkeypatch):
+    clock = _FakeClock()
+    monkeypatch.setattr(redis_module, "_now", clock)
+    recorder = _RecordingLogger()
+    monkeypatch.setattr(redis_module, "logger", recorder)
+    await put("k", "seed", 60, encode=lambda v: v)
+    fake_redis.fail = True
+
+    async def loader():
+        return "mongo-value"
+
+    for _ in range(5):
+        await redis_module.cache_get_or_load(
+            "k", 60, loader, encode=lambda v: v, decode=lambda v: v
+        )
+        clock.advance(1)
+
+    paused_events = [c for c in recorder.calls if c[0] == "redis_paused"]
+    assert len(paused_events) == 1
+    assert paused_events[0][1]["seconds"] == redis_module._COOLDOWN_SECONDS
+
+
+async def test_logs_redis_resumed_once_after_first_success_following_pause(
+    fake_redis, monkeypatch
+):
+    clock = _FakeClock()
+    monkeypatch.setattr(redis_module, "_now", clock)
+    recorder = _RecordingLogger()
+    monkeypatch.setattr(redis_module, "logger", recorder)
+    await put("k", "seed", 60, encode=lambda v: v)
+    fake_redis.fail = True
+
+    async def loader():
+        return "mongo-value"
+
+    for _ in range(3):
+        await redis_module.cache_get_or_load(
+            "k", 60, loader, encode=lambda v: v, decode=lambda v: v
+        )
+        clock.advance(1)
+    assert any(c[0] == "redis_paused" for c in recorder.calls)
+
+    clock.advance(31)
+    fake_redis.fail = False
+    for _ in range(3):
+        await redis_module.cache_get_or_load(
+            "k", 60, loader, encode=lambda v: v, decode=lambda v: v
+        )
+
+    resumed_events = [c for c in recorder.info_calls if c[0] == "redis_resumed"]
+    assert len(resumed_events) == 1

@@ -65,6 +65,11 @@ _MIN_FAILURE_SPAN_SECONDS = 2.0
 _consecutive_failures = 0
 _first_failure_time: Optional[float] = None
 _cooldown_until: Optional[float] = None
+# `True` từ lúc `redis_paused` được log tới khi lệnh Redis ĐẦU TIÊN sau đó
+# thành công — cho `_mark_success` biết có cần log `redis_resumed` hay không,
+# đúng một lần, kể cả khi lượt nghỉ tự hết hạn (qua `_readable_client`)
+# trước khi có lệnh nào thật sự chạy lại.
+_pause_notified = False
 
 # Id ngẫu nhiên của TIẾN TRÌNH này — phần đầu token gắn vào mỗi giá trị ghi
 # Redis. Một GET chỉ được tin khi token đọc được khớp đúng `_confirmed[key]`:
@@ -106,10 +111,12 @@ def get_redis() -> Optional["redis_asyncio.Redis"]:
 
 
 def _start_cooldown() -> None:
-    global _cooldown_until, _consecutive_failures, _first_failure_time
+    global _cooldown_until, _consecutive_failures, _first_failure_time, _pause_notified
     _cooldown_until = _now() + _COOLDOWN_SECONDS
     _consecutive_failures = 0
     _first_failure_time = None
+    logger.warning("redis_paused", seconds=_COOLDOWN_SECONDS)
+    _pause_notified = True
 
 
 def _is_paused() -> bool:
@@ -138,10 +145,13 @@ def _mark_failure() -> None:
 
 
 def _mark_success() -> None:
-    global _consecutive_failures, _first_failure_time, _cooldown_until
+    global _consecutive_failures, _first_failure_time, _cooldown_until, _pause_notified
     _consecutive_failures = 0
     _first_failure_time = None
     _cooldown_until = None
+    if _pause_notified:
+        logger.info("redis_resumed")
+        _pause_notified = False
 
 
 def _readable_client() -> Optional["redis_asyncio.Redis"]:
@@ -286,7 +296,7 @@ async def cache_get_or_load(
             cached = await client.get(key)
         except Exception as exc:
             logger.warning(
-                "shop_cache_get_failed", key=key, error_type=type(exc).__name__
+                "redis_cache_get_failed", key=key, error_type=type(exc).__name__
             )
             _mark_failure()
             get_failed = True
@@ -299,7 +309,7 @@ async def cache_get_or_load(
                         return decode(payload)
                     except Exception as exc:
                         logger.warning(
-                            "shop_cache_decode_failed",
+                            "redis_cache_decode_failed",
                             key=key,
                             error_type=type(exc).__name__,
                         )
@@ -327,7 +337,7 @@ async def cache_get_or_load(
     try:
         encoded = encode(value)
     except Exception as exc:
-        logger.warning("shop_cache_encode_failed", key=key, error_type=type(exc).__name__)
+        logger.warning("redis_cache_encode_failed", key=key, error_type=type(exc).__name__)
         _finish_write(key, version, token, succeeded=False)
         return value
 
@@ -338,7 +348,7 @@ async def cache_get_or_load(
         raise
     except Exception as exc:
         logger.warning(
-            "shop_cache_set_failed", key=key, error_type=type(exc).__name__
+            "redis_cache_set_failed", key=key, error_type=type(exc).__name__
         )
         _mark_failure()
         _finish_write(key, version, token, succeeded=False)
@@ -389,7 +399,7 @@ async def cache_refresh(
         _finish_write(key, version, token, succeeded=False)
         raise
     except Exception as exc:
-        logger.warning("shop_cache_refresh_load_failed", key=key, error_type=type(exc).__name__)
+        logger.warning("redis_cache_refresh_load_failed", key=key, error_type=type(exc).__name__)
         _finish_write(key, version, token, succeeded=False)
         return False
 
@@ -409,7 +419,7 @@ async def cache_refresh(
     try:
         encoded = encode(value)
     except Exception as exc:
-        logger.warning("shop_cache_encode_failed", key=key, error_type=type(exc).__name__)
+        logger.warning("redis_cache_encode_failed", key=key, error_type=type(exc).__name__)
         _finish_write(key, version, token, succeeded=False)
         return False
 
@@ -419,7 +429,7 @@ async def cache_refresh(
         _finish_write(key, version, token, succeeded=False)
         raise
     except Exception as exc:
-        logger.warning("shop_cache_refresh_set_failed", key=key, error_type=type(exc).__name__)
+        logger.warning("redis_cache_refresh_set_failed", key=key, error_type=type(exc).__name__)
         _mark_failure()
         _finish_write(key, version, token, succeeded=False)
         return False
@@ -492,11 +502,12 @@ async def counter_get(key: str) -> Optional[int]:
 def reset_redis_for_tests() -> None:
     """Xoá cache lười, trạng thái nghỉ, `_confirmed` và `_key_version` để test
     đổi `settings.redis_url` rồi gọi lại `get_redis()`/`ping_redis()` từ đầu."""
-    global _client, _attempted, _consecutive_failures, _first_failure_time, _cooldown_until
+    global _client, _attempted, _consecutive_failures, _first_failure_time, _cooldown_until, _pause_notified
     _client = None
     _attempted = False
     _consecutive_failures = 0
     _first_failure_time = None
     _cooldown_until = None
+    _pause_notified = False
     _confirmed.clear()
     _key_version.clear()
