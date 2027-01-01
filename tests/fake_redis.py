@@ -6,6 +6,19 @@ import asyncio
 
 from redis.exceptions import ResponseError
 
+from app.infrastructure import redis as redis_module
+
+
+async def put(key: str, value, ttl_s: int = 60, encode=str) -> bool:
+    """Ghi `value` vào cache với một token xác nhận THẬT, qua `cache_refresh`
+    (đường ghi còn lại của module, không phải gọi thẳng `store` của Redis
+    giả) — dùng để seed hoặc mô phỏng một lần ghi cạnh tranh trong test."""
+
+    async def loader():
+        return value
+
+    return await redis_module.cache_refresh(key, ttl_s, loader, encode=encode)
+
 
 def stored_payload(raw: str) -> str:
     """`app.infrastructure.redis` ghi mỗi giá trị dạng `"<token>\\n<payload>"`

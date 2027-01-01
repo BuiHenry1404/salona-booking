@@ -1,4 +1,4 @@
-"""Cache Redis cho trạng thái/giờ mở cửa tiệm (Task 11).
+"""Cache Redis cho trạng thái/giờ mở cửa tiệm.
 
 Quy tắc controller: cache DỮ LIỆU THÔ (document Mongo), không cache view đã
 tính (`minutes_left` tính từ `busy_until` sẽ cũ dần nếu cache luôn cả nó) —
@@ -13,10 +13,9 @@ import pytest
 
 from app.core.clock import now_utc
 from app.infrastructure import redis as redis_module
-from app.infrastructure.redis import cache_set
 from app.services import shop as shop_module
 from app.services.shop import ShopService, shop_hours_key, shop_status_key
-from tests.fake_redis import stored_payload
+from tests.fake_redis import put, stored_payload
 
 pytestmark = pytest.mark.asyncio
 
@@ -130,16 +129,16 @@ async def test_set_hours_writes_through_new_hours_without_mongo_reload(test_db, 
 
 
 async def test_admin_write_landing_last_wins_over_a_stale_concurrent_load(test_db, fake_redis):
-    """`set_busy` dùng `cache_refresh` (Task 3 review round 1): đọc LẠI Mongo
-    ngay lúc ghi Redis, không dùng giá trị tự tính sẵn. Một bản đọc CŨ
-    (`cache_set` trực tiếp, mô phỏng một `get_status()` khác đọc Mongo lúc
-    tiệm còn rảnh rồi tự ghi cache) hoàn tất TRƯỚC `set_busy()` không còn là
-    "thắng nhờ tới sau cùng" nữa — `set_busy()` LUÔN đọc đúng Mongo mới nhất
-    tại thời điểm nó ghi, nên cache luôn đúng bất kể thứ tự."""
+    """`set_busy` dùng `cache_refresh`: đọc LẠI Mongo ngay lúc ghi Redis,
+    không dùng giá trị tự tính sẵn. Một bản đọc CŨ (ghi thẳng vào cache, mô
+    phỏng một `get_status()` khác đọc Mongo lúc tiệm còn rảnh rồi tự ghi
+    cache) hoàn tất TRƯỚC `set_busy()` không còn là "thắng nhờ tới sau cùng"
+    nữa — `set_busy()` LUÔN đọc đúng Mongo mới nhất tại thời điểm nó ghi, nên
+    cache luôn đúng bất kể thứ tự."""
     svc = ShopService(test_db)
     stale_raw = {"is_busy": False, "busy_until": None}
     # Bản đọc cũ (từ trước khi set_busy chạy) "hoàn tất" và tự ghi cache trước.
-    await cache_set(shop_status_key(test_db.name), stale_raw, 30, encode=json.dumps)
+    await put(shop_status_key(test_db.name), stale_raw, 30, encode=json.dumps)
 
     status = await svc.set_busy(30)  # ghi Mongo rồi cache_refresh đọc lại Mongo
 
@@ -228,12 +227,11 @@ async def test_shop_cache_is_scoped_by_database(test_db, fake_redis):
 async def test_mongo_write_cancelled_inside_update_one_distrusts_the_key(
     test_db, fake_redis, monkeypatch
 ):
-    """Ruling B (Task 3 review round 1), siết lại ở review round 2 (finding
-    2): bản cũ của test này mock hẳn `update_one` nên Mongo KHÔNG BAO GIỜ đổi
-    — test đó qua kể cả khi `distrust()` là no-op, vì bản "rảnh" cũ và Mongo
-    thật (chưa ai sửa) tình cờ khớp nhau. Ở đây Mongo THẬT SỰ ghi "bận" xong
-    rồi coroutine mới bị cancel — chỉ `distrust()` hoạt động đúng mới khiến
-    lần đọc sau thấy "bận" thay vì bản "rảnh" cũ còn xác nhận trong Redis."""
+    """Mock hẳn `update_one` nên Mongo KHÔNG BAO GIỜ đổi sẽ khiến test này qua
+    kể cả khi `distrust()` là no-op, vì bản "rảnh" cũ và Mongo thật (chưa ai
+    sửa) tình cờ khớp nhau. Ở đây Mongo THẬT SỰ ghi "bận" xong rồi coroutine
+    mới bị cancel — chỉ `distrust()` hoạt động đúng mới khiến lần đọc sau thấy
+    "bận" thay vì bản "rảnh" cũ còn xác nhận trong Redis."""
     svc = ShopService(test_db)
     await svc.set_free()  # có một bản cache "rảnh" đã xác nhận trong Redis
 
