@@ -23,7 +23,7 @@ Conversational booking platform for a nail & hair salon. Customers book and mana
 <a href="docs/images/architecture-light.svg">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/images/architecture-dark.svg">
-    <img src="docs/images/architecture-light.svg" alt="Salona production architecture: the React web UI runs in the browser and calls the API and chat through nginx into a single FastAPI app; data lives in MongoDB with a Redis cache; external services are Azure OpenAI, Telegram, Cloudflare R2 and Let's Encrypt">
+    <img src="docs/images/architecture-light.svg" alt="Salona target production architecture: the React web UI runs in the browser and calls the API and chat through nginx into a single FastAPI app; data lives in MongoDB with a Redis cache; external services are Azure OpenAI, Telegram, Cloudflare R2 and Let's Encrypt">
   </picture>
 </a>
 
