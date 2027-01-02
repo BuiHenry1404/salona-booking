@@ -162,6 +162,13 @@ def _qualifies_for_promotion(outcome: PendingOutcome) -> bool:
     )
 
 
+def _invalid_reason(checked: dict) -> str:
+    """A stopped service comes first: another time would only be refused again."""
+    if "service_ids" in checked["invalid_fields"]:
+        return "service_ids"
+    return checked.get("held_reason") or checked["invalid_fields"][0]
+
+
 async def _validate_skipped_prefix(
     validator: ProposalValidator,
     user: User,
@@ -187,7 +194,7 @@ async def _validate_skipped_prefix(
             continue
         checked = await validator.validate(user, item, asked_at=asked_at)
         if checked["status"] == "invalid":
-            reason = checked.get("held_reason") or checked["invalid_fields"][0]
+            reason = _invalid_reason(checked)
             nearest = [Moment(**m) for m in (checked.get("nearest") or [])]
             recovered.append(
                 PromotionFailure(
@@ -273,7 +280,7 @@ async def promote_next_requests(
                 continue
             checked = await validator.validate(user, head, asked_at=asked_at)
             if checked["status"] == "invalid":
-                reason = checked.get("held_reason") or checked["invalid_fields"][0]
+                reason = _invalid_reason(checked)
                 nearest = [Moment(**m) for m in (checked.get("nearest") or [])]
                 failures.append(
                     PromotionFailure(

@@ -12,7 +12,7 @@ from app.services.appointment import AppointmentService
 from tests.salon.booking.test_queue import _create_card, _req, _run_decision
 from tests.salon.booking.test_queue import ids as ids  # noqa: F401
 from tests.salon.booking.test_queue import scope as scope  # noqa: F401
-from tests.salon.subagents import tomorrow_at
+from tests.salon.subagents import a_user, tomorrow_at
 
 
 async def _switch_off(scope, service_id: str) -> None:  # noqa: F811
@@ -119,5 +119,20 @@ async def test_second_booking_of_a_stopped_service_is_not_blamed_on_the_time(sco
 
     reply = _reply(res.outcome)
     assert res.next_proposal is None and await _booked(scope) == []
+    assert "chưa làm được vì dịch vụ đã tạm ngừng" in reply
+    assert "giờ khác" not in reply
+
+
+async def test_stopped_service_is_named_before_a_taken_slot(scope, ids):  # noqa: F811
+    """Both wrong at once: a new time would only be refused again."""
+    card = await _create_card(scope, _req(ids, "one", 15), _req(ids, "two", 16))
+    await _switch_off(scope, ids["Sơn gel"])
+    other = await a_user(scope["db"], phone="0987654321")
+    await AppointmentService(scope["db"]).create(other, tomorrow_at(16), None)
+
+    res = await _run_decision(scope, str(card.id), "approve")
+
+    assert [f.reason for f in res.outcome.promotion_failures] == ["service_ids"]
+    reply = _reply(res.outcome)
     assert "chưa làm được vì dịch vụ đã tạm ngừng" in reply
     assert "giờ khác" not in reply
