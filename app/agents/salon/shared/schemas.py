@@ -133,4 +133,6 @@ class PendingOutcome(BaseModel):
     # Dịch vụ của đề xuất được quyết định — sau khi duyệt, đề xuất hết
     # `pending` nên snapshot không còn nó; câu "đã đặt" đọc dịch vụ từ đây.
     service_ids: list[str] = []
+    # Tên dịch vụ đã tắt, khi `reason="service_unavailable"`.
+    unavailable_services: list[str] = []
     promotion_failures: list[PromotionFailure] = []

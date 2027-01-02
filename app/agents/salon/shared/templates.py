@@ -18,6 +18,13 @@ FAILED_NO_PHONE_REPLY = "Dạ {at} em chưa ghi được, {address} nhắn lại
 FAILED_NEAREST_LEAD = "Dạ {at} vừa có người đặt mất rồi ạ."
 NEAREST_OFFER = "Còn trống {nearest}, {address} nhắn em giờ muốn đặt nhé."
 FAILED_NEAREST_REPLY = f"{FAILED_NEAREST_LEAD} {NEAREST_OFFER}"
+SERVICE_STOPPED_REPLY = {
+    "book": "Dạ dịch vụ {services} hiện đã tạm ngừng nên em chưa đặt lịch {at} được ạ. {address} chọn giúp em dịch vụ khác nhé.",
+    "move": (
+        "Dạ dịch vụ {services} hiện đã tạm ngừng nên em chưa dời lịch sang {at} được, lịch cũ vẫn giữ nguyên ạ. "
+        "{address} chọn giúp em dịch vụ khác nhé."
+    ),
+}
 REJECTED_REPLY = "Dạ vâng, em bỏ lịch {at} rồi ạ. {address} muốn giờ khác thì nhắn em nhé."
 REJECTED_CANCEL_REPLY = "Dạ vâng, em giữ nguyên lịch {at} cho {address} ạ."
 DONE_REPLY = {
@@ -114,6 +121,10 @@ def _promotion_failure_sentences(outcome: PendingOutcome, *, address: str, today
             parts.append(
                 f"Yêu cầu {act}{at_part} chưa làm được{why}, còn trống {opts}, {address} chọn giờ khác giúp em nhé."
             )
+        elif pf.reason == "service_ids":
+            parts.append(
+                f"Yêu cầu {act}{at_part} chưa làm được vì dịch vụ đã tạm ngừng, {address} chọn dịch vụ khác giúp em nhé."
+            )
         else:
             parts.append(f"Yêu cầu {act}{at_part} chưa làm được, {address} nhắn lại giờ khác giúp em nhé.")
     return parts
@@ -131,6 +142,9 @@ def button_reply(outcome: PendingOutcome, *, address: str, shop_phone: str | Non
         base = FAILED_NEAREST_REPLY.format(at=at, nearest=nearest, address=address)
     elif outcome.outcome == "failed" and outcome.reason == "slot_taken" and outcome.kind != "cancel":
         base = FAILED_NEAREST_LEAD.format(at=at) + f" {address} nhắn em giờ khác nhé."
+    elif outcome.outcome == "failed" and outcome.reason == "service_unavailable":
+        base = SERVICE_STOPPED_REPLY["move" if outcome.kind == "move" else "book"].format(
+            services=_services(outcome.unavailable_services) or "này", at=at, address=address)
     elif outcome.outcome in ("failed", "not_approvable"):
         base = _failed(at, address=address, shop_phone=shop_phone)
     else:

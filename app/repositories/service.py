@@ -63,21 +63,21 @@ class ServiceRepository(BaseRepository[Service]):
         docs = await self._find_docs_by_ids(ids)
         return {str(doc["_id"]): Service(**doc) for doc in docs}
 
-    async def find_valid_by_ids(self, ids: Sequence[str]) -> dict[str, Service]:
+    async def find_valid_by_ids(self, ids: Sequence[str], *, session=None) -> dict[str, Service]:
         """Như `find_by_ids` nhưng bỏ qua (và log) dòng không dựng được
         `Service` thay vì ném — dùng cho tra cứu chỉ để hiển thị
         (`ServiceCatalogService.lookup_by_ids`), nơi một id hỏng không được
         làm mất tên các id lành khác."""
-        docs = await self._find_docs_by_ids(ids)
+        docs = await self._find_docs_by_ids(ids, session=session)
         return {str(s.id): s for s in self._rows_to_services(docs)}
 
-    async def _find_docs_by_ids(self, ids: Sequence[str]) -> list[dict]:
+    async def _find_docs_by_ids(self, ids: Sequence[str], *, session=None) -> list[dict]:
         valid_oids = [
             ObjectId(i) for i in ids if isinstance(i, str) and ObjectId.is_valid(i)
         ]
         if not valid_oids:
             return []
-        cursor = self.collection.find({"_id": {"$in": valid_oids}})
+        cursor = self.collection.find({"_id": {"$in": valid_oids}}, session=session)
         return await cursor.to_list(length=None)
 
     def _rows_to_services(self, docs: list[dict]) -> list[Service]:

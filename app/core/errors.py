@@ -55,6 +55,18 @@ class ForbiddenError(AppError):
     message = "Không có quyền"
 
 
+class ServiceUnavailableError(AppError):
+    """Dịch vụ bị tắt (hoặc xoá) sau khi thẻ đề xuất đã hiện. `names`: tên các
+    dịch vụ đã tắt; dịch vụ đã xoá khỏi danh mục thì không còn tên."""
+
+    status_code = 409
+    message = "Dịch vụ này hiện đã tạm ngừng"
+
+    def __init__(self, names: list[str] | None = None):
+        self.names = list(names or [])
+        super().__init__(f"Dịch vụ {', '.join(self.names)} hiện đã tạm ngừng" if self.names else None)
+
+
 class UnknownServiceError(AppError):
     status_code = 400
     message = "Dịch vụ không có trong danh mục"

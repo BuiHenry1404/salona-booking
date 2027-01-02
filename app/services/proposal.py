@@ -370,9 +370,14 @@ class ProposalService:
             if p.kind == "cancel":
                 await self.appointments.cancel(user, p.appointment_id, session=session)
                 return current
+            # Không đổi dịch vụ thì kiểm dịch vụ của lịch cũ, như lúc tạo thẻ.
+            await self.appointments.catalog.ensure_active(p.service_ids or current.service_ids, session=session)
             return await self.appointments.reschedule(
                 user, p.appointment_id, p.start_at, p.note, service_ids=p.service_ids or None,
                 checked_duration=p.duration_minutes, session=session)
+        # `checked_duration` làm `create` bỏ qua danh mục, nên dịch vụ bị tắt sau
+        # khi thẻ hiện phải được kiểm lại ở đây.
+        await self.appointments.catalog.ensure_active(p.service_ids or [], session=session)
         return await self.appointments.create(
             user, p.start_at, p.note, service_ids=p.service_ids,
             checked_duration=p.duration_minutes, session=session)

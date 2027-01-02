@@ -25,7 +25,7 @@ from app.agents.salon.shared.schemas import (
     PendingView,
 )
 from app.core.clock import ensure_aware, to_local
-from app.core.errors import SlotTakenError
+from app.core.errors import ServiceUnavailableError, SlotTakenError
 from app.core.logging import get_logger
 from app.core.vi_format import format_vi_datetime
 from app.models.proposal import Proposal
@@ -178,7 +178,7 @@ async def apply_decision(
         return await _record_failure(
             db, user, pending, exc.result, turn_id=turn_id, thread_id=thread_id, asked_at=asked_at,
             ledger=ledger, log_extra=log_extra,
-            slot_taken=isinstance(exc.__cause__, SlotTakenError), require_pending=require_pending,
+            cause=exc.__cause__, require_pending=require_pending,
         )
 
     if notices:
@@ -190,16 +190,20 @@ async def apply_decision(
 async def _record_failure(
     db: AsyncIOMotorDatabase, user: User, pending: PendingView, result: ApprovalResult, *,
     turn_id: str, thread_id: str, asked_at: datetime, ledger: TurnLedger, log_extra: dict,
-    slot_taken: bool, require_pending: bool,
+    cause: BaseException | None, require_pending: bool,
 ) -> PendingOutcome:
     """Transaction duyệt đã abort sạch (`ApprovalFailed`, vd giờ vừa bị người
     khác lấy) — đọc 3 mốc trống gần nhất NGOÀI transaction, rồi ghi `failed`
     (+ `retime_revision` nếu `slot_taken`) + quyết định ledger trong một transaction RIÊNG."""
     error = result.error or ""
     proposal = result.proposal
+    slot_taken = isinstance(cause, SlotTakenError)
+    stopped = isinstance(cause, ServiceUnavailableError)
     nearest = await _nearest_free_moments(db, proposal) if slot_taken and proposal is not None else []
     outcome = _outcome("failed", pending, error=result.error, nearest=nearest,
-                       reason="slot_taken" if slot_taken else None)
+                       reason="slot_taken" if slot_taken else "service_unavailable" if stopped else None)
+    if stopped:
+        outcome.unavailable_services = cause.names
     retime_rev = (
         build_retime_revision(
             proposal,

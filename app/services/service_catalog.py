@@ -5,7 +5,7 @@ from typing import Literal, Optional
 from motor.motor_asyncio import AsyncIOMotorDatabase
 
 from app.core.config import settings
-from app.core.errors import UnknownServiceError
+from app.core.errors import ServiceUnavailableError, UnknownServiceError
 from app.core.logging import get_logger
 from app.core.text import normalize_for_match, strip_diacritics
 from app.infrastructure.redis import cache_get_or_load, cache_refresh, distrust
@@ -150,6 +150,17 @@ class ServiceCatalogService:
                 raise UnknownServiceError()
             result.append(service)
         return result
+
+    async def ensure_active(self, ids: Sequence[str], *, session=None) -> None:
+        """Ném `ServiceUnavailableError` nếu có dịch vụ đã tắt hoặc không còn.
+        Luôn đọc thẳng MongoDB: đây là bước kiểm lại ngay trước khi ghi lịch."""
+        if not ids:
+            return
+        wanted = [canonical_service_id(s) for s in ids]
+        found = await self.repo.find_valid_by_ids(wanted, session=session)
+        stopped = [s for s in wanted if s not in found or not found[s].active]
+        if stopped:
+            raise ServiceUnavailableError([found[s].name for s in stopped if s in found])
 
     async def search_with_match(self, text: str) -> list[tuple[Service, MatchType]]:
         """Chỉ dịch vụ đang hoạt động; so khớp cụm từ liên tiếp theo ranh giới
